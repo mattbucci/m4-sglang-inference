@@ -146,5 +146,65 @@ for rejected in (1, 3):
     check(f"trimming {rejected} rows equals a run without them", maxdiff(after, ref_after) < 1e-4, maxdiff(after, ref_after))
     check(f"offsets equal after trimming {rejected}", all(int(a[0].offset) == int(b[0].offset) for a, b in zip(cache, ref_cache)))
 
+print("6. shared steps keep the context fed")
+from sglang.srt.hardware_backend.mlx.inkling2_batch import NativeBatch, NativeCacheMap  # noqa: E402
+
+prompts = {"p": [5, 17, 3, 99, 42, 7, 64, 11, 23], "q": [8, 90, 31, 2, 77, 14, 50, 12, 6, 19, 44, 3, 70]}
+solo_ctx, shared_ctx, caches, nxt = {}, {}, {}, {}
+for rid, p in prompts.items():
+    c = target.make_cache()
+    out = target(mx.array([p], dtype=mx.int32), cache=c)
+    ctx = dd.DSparkContext(draft)
+    ctx.commit(capture.taps(), 0)
+    solo_ctx[rid], shared_ctx[rid], caches[rid] = ctx, ctx.snapshot(), c
+    nxt[rid] = int(mx.argmax(out[0, -1]))
+# Solo reference: each request's next three tokens, committing its own taps.
+import copy as _copy  # noqa: E402
+solo_tokens = {}
+for rid in prompts:
+    c = _copy.deepcopy(caches[rid])
+    tok, pos, toks = nxt[rid], len(prompts[rid]), []
+    for _ in range(3):
+        out = target(mx.array([[tok]], dtype=mx.int32), cache=c)
+        solo_ctx[rid].commit(capture.taps(), pos)
+        pos += 1
+        tok = int(mx.argmax(out[0, -1]))
+        toks.append(tok)
+    solo_tokens[rid] = toks
+r = object.__new__(MlxModelRunner)
+r.model = target
+r._native_cache_only = True
+r._dspark = draft
+r._dspark_capture = capture
+r._dspark_ctx = dict(shared_ctx)
+r._native_batch = NativeBatch()
+r._req_caches = NativeCacheMap(r._native_batch, {rid: caches[rid] for rid in prompts})
+toks = {rid: [] for rid in prompts}
+for step in range(3):
+    order = ["q", "p"] if step % 2 else ["p", "q"]
+    inputs = mx.array([[nxt[rid]] for rid in order], dtype=mx.int32)
+    logits, _ = r._native_batch_decode(order, inputs)
+    picks = [int(t) for t in mx.argmax(logits, axis=-1).tolist()]
+    for rid, t in zip(order, picks):
+        nxt[rid] = t
+        toks[rid].append(t)
+check("shared-step tokens equal solo", toks == solo_tokens, (toks, solo_tokens))
+check("each context is fed through the shared steps",
+      all(r._dspark_ctx[rid].fed == len(prompts[rid]) + 3 for rid in prompts),
+      {rid: r._dspark_ctx[rid].fed for rid in prompts})
+for rid in prompts:
+    d = max(maxdiff(a[0], b[0]) for a, b in zip(r._dspark_ctx[rid].layers, solo_ctx[rid].layers))
+    check(f"{rid}: the fed context equals one fed by solo steps", d < 1e-4, d)
+    check(f"{rid}: it proposes what the solo context proposes",
+          r._dspark_ctx[rid].propose(nxt[rid], 3) == solo_ctx[rid].propose(nxt[rid], 3))
+r._dspark_commit("p", r._dspark_ctx["p"].fed + 2, capture.taps()[:1])
+check("a gap drops the context instead of raising", "p" not in r._dspark_ctx)
+
+r._lookup_state, r._lookup_off = {}, set()
+r._lookup_decode_start(req_ids=["p", "q"], plain_logits=True)
+check("a shared step pauses lookup decode (the next lone step may reopen it)", not r._lookup_off)
+r._lookup_decode_start(req_ids=["p", "q"], plain_logits=False)
+check("logit edits, logprobs or hooks still end it", r._lookup_off == {"p", "q"})
+
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)

@@ -1,0 +1,85 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 369b78d..cdf9fc1 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -2665,7 +2665,11 @@ class MlxModelRunner:
+         for i, (input_ids, cache) in enumerate(zip(input_ids_by_request, caches)):
+             if req_ids is not None:
+                 self._restore_position_delta(req_ids[i])
++            feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
++            start = self._first_attention_cache(cache).offset if feed_draft else 0
+             model_output = self.model(input_ids, cache=cache)
++            if feed_draft:
++                self._dspark_commit_shared({req_ids[i]: start}, [req_ids[i]])
+             logits = self._extract_logits(model_output)
+             lazy_logits_list.append(logits[:, -1, :])
+         return (
+@@ -2794,7 +2798,10 @@ class MlxModelRunner:
+             if rid not in batch:
+                 own = dict.__getitem__(self._req_caches, rid)
+                 self._req_caches.admit(rid, self._first_attention_cache(own).offset)
++        starts = dict(batch.offsets)
+         logits = batch.forward(self.model, req_ids, inputs)
++        if self._dspark is not None:
++            self._dspark_commit_shared(starts, batch.req_ids)
+         return logits, [[AttentionOffsetCache(offset=batch.offsets[rid])] for rid in req_ids]
+ 
+     def _maybe_load_dspark(self) -> None:
+@@ -2853,8 +2860,21 @@ class MlxModelRunner:
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or start == 0:
+             ctx = self._dspark_ctx[req_id] = DSparkContext(self._dspark)
++        elif start > ctx.fed:
++            # Positions were decoded without their taps: the request drafts no more.
++            self._dspark_ctx.pop(req_id)
++            return
+         ctx.commit(taps, start)
+ 
++    def _dspark_commit_shared(self, starts: dict[str, int], order: list[str]) -> None:
++        """Commit each row of a several-request forward's taps (rows in ``order``,
++        row ``i`` decoding at position ``starts[order[i]]``) to its request's
++        draft context, so drafting resumes when the request decodes alone."""
++        taps = self._dspark_capture.taps()
++        for i, rid in enumerate(order):
++            if rid in self._dspark_ctx:
++                self._dspark_commit(rid, starts[rid], taps[i : i + 1])
++
+     def _native_mark(self, cache: list[Any]) -> list[tuple]:
+         """What a drafting forward on native caches may need to put back.
+ 
+@@ -3140,8 +3160,10 @@ class MlxModelRunner:
+         logits hook, ends lookup decode for its requests.
+         """
+         if len(req_ids) != 1 or not plain_logits:
++            # Sharing a step pauses lookup decode (DSpark keeps its context fed,
++            # see _dspark_commit_shared); logit edits, logprobs and hooks end it.
+             for rid in req_ids:
+-                self._lookup_leave(rid)
++                self._lookup_leave(rid, resumable=plain_logits)
+             return None, None
+         rid = req_ids[0]
+         state = self._lookup_state.get(rid)
+@@ -3273,17 +3295,20 @@ class MlxModelRunner:
+                 )
+         return [state.stream[first]]
+ 
+-    def _lookup_leave(self, req_id: str, finishing: bool = False) -> bool:
++    def _lookup_leave(
++        self, req_id: str, finishing: bool = False, resumable: bool = False
++    ) -> bool:
+         """End lookup decode for a request.
+ 
+         Puts its caches where the ordinary loop keeps them, holding every
+         token but the newest one the scheduler was handed, and drops the
+         verified tokens not handed out yet. Returns False when a hybrid's
+         recurrent state cannot be put there; the caller skips the radix
+-        insert then.
++        insert then. A ``resumable`` leave (the request shares a step with
++        others) lets its next lone step open lookup decode again.
+         """
+         state = self._lookup_close(req_id)
+-        if state is not None or not finishing:
++        if (state is not None or not finishing) and not resumable:
+             # Whatever decodes this request next is the ordinary loop.
+             self._lookup_off.add(req_id)
+         if state is None:
