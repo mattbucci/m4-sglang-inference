@@ -1,0 +1,147 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 4082a4e..85a5fd3 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -262,6 +262,7 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    _dspark_context_cls = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
+     # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
+@@ -2861,12 +2862,22 @@ class MlxModelRunner:
+         draft_dir = os.environ.get("SGLANG_MLX_DSPARK_DRAFT")
+         if not draft_dir:
+             return
++        from sglang.srt.hardware_backend.mlx.qwen_dspark_draft import is_speculators_dspark
++
++        if is_speculators_dspark(draft_dir):
++            self._load_speculators_dspark(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+-        from sglang.srt.hardware_backend.mlx.dspark_draft import TapCapture, load_dspark
++        from sglang.srt.hardware_backend.mlx.dspark_draft import (
++            DSparkContext,
++            TapCapture,
++            load_dspark,
++        )
+ 
+         self._dspark = load_dspark(draft_dir, self.model)
++        self._dspark_context_cls = DSparkContext
+         self._dspark_capture = TapCapture(self.model, self._dspark.config.target_layer_ids)
+         self._lookup_rows = self._dspark.config.block_size
+         # Drafts per forward. Each extra verify row reads more distinct experts
+@@ -2891,6 +2902,34 @@ class MlxModelRunner:
+                 self._dspark_drafts,
+             )
+ 
++    def _load_speculators_dspark(self, draft_dir: str) -> None:
++        """A speculators-format DSpark draft (qwen_dspark_draft.py) on the target's
++        own decoder layers: taps from the layers it names, the target's embedding
++        and LM head, verify rows of the anchor plus up to ``block_size`` drafts."""
++        from sglang.srt.hardware_backend.mlx.qwen_dspark_draft import (
++            LayerTapCapture,
++            QwenDSparkContext,
++            load_qwen_dspark,
++        )
++
++        embed, _, lm_head = self._extract_model_components()
++        self._dspark = load_qwen_dspark(draft_dir, embed=embed, lm_head=lm_head)
++        self._dspark_context_cls = QwenDSparkContext
++        capture_ids = self._dspark.config.capture_layer_ids
++        self._dspark_capture = LayerTapCapture(list(self._cache_layout.layers), capture_ids)
++        block = self._dspark.config.block_size
++        self._lookup_rows = block + 1
++        self._dspark_drafts = min(
++            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", block)), block
++        )
++        logger.info(
++            "MLX DSpark draft enabled (speculators format): %s, %d drafts per "
++            "step, taps after layers %s",
++            draft_dir,
++            self._dspark_drafts,
++            capture_ids,
++        )
++
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+         context is not committed through the token before it."""
+@@ -2906,13 +2945,11 @@ class MlxModelRunner:
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+         """Add a forward's taps (the newest forward's by default) to the request's draft context."""
+-        from sglang.srt.hardware_backend.mlx.dspark_draft import DSparkContext
+-
+         if taps is None:
+             taps = self._dspark_capture.taps()
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or start == 0:
+-            ctx = self._dspark_ctx[req_id] = DSparkContext(self._dspark)
++            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
+         elif start > ctx.fed:
+             # Positions were decoded without their taps: the request drafts no more.
+             self._dspark_ctx.pop(req_id)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+index a16e356..cb96627 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+@@ -242,7 +242,12 @@ class QwenDSparkContext:
+ 
+     def commit(self, taps: mx.array, start: int) -> None:
+         """Add taps ``[1, n, n_aux * hidden]`` of positions ``start..``;
+-        positions before ``fed`` are skipped."""
++        positions before ``fed`` are skipped. An empty context may start past
++        position 0 (a prefix-cache hit has no taps for the cached prefix): the
++        draft reads only the newest ``W - 1`` rows, so it starts with a shorter
++        window."""
++        if self.layers is None and start > self.fed:
++            self.fed = start
+         skip = self.fed - start
+         if skip < 0:
+             raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
+@@ -296,3 +301,42 @@ def load_qwen_dspark(draft_dir: str | Path, *, embed: Any, lm_head: Any, quantiz
+         )
+     mx.eval(model.parameters())
+     return model.bind(embed=embed, lm_head=lm_head)
++
++
++class LayerTapCapture:
++    """Record the outputs of chosen decoder layers on every forward.
++
++    Each listed layer instance gets a subclass whose ``__call__`` keeps its
++    output (the residual stream after the layer, before any norm); ``taps``
++    concatenates the newest forward's outputs in ascending layer order. The
++    runner's draft hooks read ``records_windows`` (no conv windows here).
++    """
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, layers: list[Any], capture_ids: list[int]):
++        self.order = sorted(capture_ids)
++        self.captured: dict[int, mx.array] = {}
++        capture = self
++        for idx in self.order:
++            layer = layers[idx]
++            base = type(layer)
++
++            def call(self, *args, _base=base, _idx=idx, **kwargs):
++                out = _base.__call__(self, *args, **kwargs)
++                capture.captured[_idx] = out
++                return out
++
++            layer.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        """``[B, rows, n_taps * hidden]`` for the newest forward."""
++        return mx.concatenate([self.captured[i] for i in self.order], axis=-1)
++
++
++def is_speculators_dspark(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("speculators_model_type") == "dspark"

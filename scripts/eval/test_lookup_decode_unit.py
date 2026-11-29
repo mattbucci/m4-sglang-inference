@@ -20,7 +20,8 @@ tokens with a chosen error; the index and the length policy are tested apart.
   4. Release: the auxiliary-state store and the row release settle first; a
      hybrid that cannot be settled reports it.
   5. Routing: image, multi-request, logit-edit and logprob steps keep the
-     ordinary loop; lookup steps are never chained.
+     ordinary loop (a multi-request step pauses lookup decode, so a request
+     alone again resumes it); lookup steps are never chained.
   6. Sampling: a seeded request draws the ordinary loop's tokens under every
      draft pattern; an unseeded one draws each token from the distribution
      of its own position (with a control that reads the row before).
@@ -493,12 +494,14 @@ def test_routing(r, name, ids, ref, other_ids):
         joined = [step(r, ["a", "b"]) for _ in range(4)]
         alone = [step(r, ["a"]) for _ in range(3)]
     check(
-        f"{name}: a step of two requests ends lookup decode for both",
-        r._lookup_off >= {"a", "b"} and not r._lookup_state and not any(p.no_chain or p.lookup for p, _ in joined + alone),
+        f"{name}: a step of two requests drafts for neither and pauses lookup decode",
+        not any(p.no_chain or p.lookup for p, _ in joined) and not ({"a", "b"} & r._lookup_off),
     )
+    check(f"{name}: the request decoding alone again resumes lookup decode", "a" in r._lookup_state and any(p.lookup for p, _ in alone))
     check(f"{name}: the first request keeps its tokens through the switch", r._req_token_ids["a"][len(ids):] == ref[: n + 7], f"{n} tokens before the switch")
     check(f"{name}: the joining request decodes its own tokens", r._req_token_ids["b"][len(other_ids):] == other_ref[:5])
-    check(f"{name}: caches are level with the tokens after the switch", cache_a[r._cache_layout.first_attention_layer_index].offset == len(r._req_token_ids["a"]) - 1)
+    r._lookup_leave("a")
+    check(f"{name}: caches are level with the tokens once lookup is settled", cache_a[r._cache_layout.first_attention_layer_index].offset == len(r._req_token_ids["a"]) - 1)
     drop(r, "a")
     drop(r, "b")
 

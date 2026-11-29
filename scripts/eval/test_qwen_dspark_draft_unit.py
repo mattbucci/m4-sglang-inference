@@ -225,6 +225,11 @@ def main():
     except ValueError:
         check("a gap is refused", True)
 
+    late = qd.QwenDSparkContext(model)
+    late.commit(mx.array(taps[4:])[None], 4)
+    check("an empty context may start past position 0 (prefix-cache hit)", late.fed == 9)
+    check("its window holds the rows it was given", late.layers[0][0].shape[2] == 5)
+
     print("5. shorter blocks")
     full = one.propose(17, 4)
     check("a block of n slots gives the first n proposals", all(one.propose(17, n) == full[:n] for n in (1, 2, 3)))
