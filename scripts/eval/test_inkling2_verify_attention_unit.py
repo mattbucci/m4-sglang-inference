@@ -7,8 +7,11 @@ Inkling's shapes (24 query heads, 8 KV heads, head 128, relative extent 1024).
   1. Full-attention visits: 2 to 16 query rows over 4K and 33K keys match mlx-lm's
      float32 reference as closely as its own relative_attention kernel does.
   2. Sliding visits (window 1024, keys = the window plus the new rows) likewise.
-  3. Shapes below MLX's two-pass threshold, a batch of two or one row are declined
-     (None), so the caller keeps its own kernel.
+  3. Shapes below MLX's two-pass threshold, and one row on a shallow or sliding visit,
+     are declined (None), so the caller keeps its own kernel.
+  4. Deep full-attention visits: the depth-aware block count (no slice over
+     DEEP_SLICE keys, never fewer than MLX's), and a one-row step over 16K and 70K
+     keys taken by the kernel matches the reference.
 
   python scripts/eval/test_inkling2_verify_attention_unit.py
 """
@@ -80,8 +83,22 @@ check("keys below the two-pass threshold", rows_attention(q, small, small, mx.ze
                                                            mx.zeros((1, 4, HQ), mx.bfloat16), scale=SCALE, window=0) is None)
 one = mx.zeros((1, HQ, 1, D), dtype=mx.bfloat16)
 big = mx.zeros((1, HKV, 4096, D), dtype=mx.bfloat16)
-check("one row", rows_attention(one, big, big, mx.zeros((1, 1, HQ, R), mx.bfloat16),
-                                mx.zeros((1, 1, HQ), mx.bfloat16), scale=SCALE, window=0) is None)
+check("one row on a shallow visit", rows_attention(one, big, big, mx.zeros((1, 1, HQ, R), mx.bfloat16),
+                                                   mx.zeros((1, 1, HQ), mx.bfloat16), scale=SCALE, window=0) is None)
+win = mx.zeros((1, HKV, 1025, D), dtype=mx.bfloat16)
+check("one row on a sliding visit", rows_attention(one, win, win, mx.zeros((1, 1, HQ, R), mx.bfloat16),
+                                                   mx.zeros((1, 1, HQ), mx.bfloat16), scale=SCALE, window=1024) is None)
+
+print("4. deep full-attention visits")
+from sglang.srt.hardware_backend.mlx import inkling2_verify_attention as va  # noqa: E402
+
+check("128K keys: 1,024 blocks of 128 keys", va.deep_blocks(131072, 64) == 1024, va.deep_blocks(131072, 64))
+check("below the deep threshold MLX's count stands", va.deep_blocks(4096, 64) == 64)
+check("never fewer blocks than MLX's", va.deep_blocks(9000, 512) == 512)
+for keys in (16384, 70000):
+    e_got, e_stock = case(keys, 1, 0)
+    check(f"one row over {keys} keys with deep blocks", e_got is not None and e_got <= max(2 * e_stock, 2e-2),
+          (e_got, e_stock))
 
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)

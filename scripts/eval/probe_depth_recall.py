@@ -78,10 +78,14 @@ def build_prompt(label: int, seed: int):
     return prompt, codes, realized
 
 
+EXTRA = {}
+
+
 def run_rung(base_url: str, label: int, seed: int, tag: str, outdir: str,
              max_tokens: int = 200) -> dict:
     prompt, codes, realized = build_prompt(label, seed)
     body = json.dumps({
+        **EXTRA,
         "model": "default",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
@@ -138,7 +142,11 @@ def main() -> int:
                    help="Receipt tag (KV dtype / config arm)")
     p.add_argument("--outdir", default="benchmarks/quality/depth-recall")
     p.add_argument("--max-tokens", type=int, default=200)
+    p.add_argument("--extra", default="{}",
+                   help='JSON merged into each request, e.g. {"reasoning_effort": "none"} for Inkling, '
+                        'whose thinking enable_thinking does not switch')
     args = p.parse_args()
+    EXTRA.update(json.loads(args.extra))
 
     import os
     os.makedirs(args.outdir, exist_ok=True)

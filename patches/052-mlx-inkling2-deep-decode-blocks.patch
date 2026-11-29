@@ -1,0 +1,97 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+@@ -13,6 +13,7 @@ after an MLX pin change.
+ 
+ from __future__ import annotations
+ 
++import math
+ import os
+ from functools import cache
+ 
+@@ -20,6 +21,14 @@ import mlx.core as mx
+ 
+ # Lightning MTP copy blocks verify up to 16 rows.
+ MAX_ROWS = 16
++# One-row steps on full-attention visits past DEEP_MIN_KEYS keys split them into
++# slices of at most DEEP_SLICE keys. MLX keeps 64 blocks for a 3-way GQA row on
++# this GPU class at every depth (2,048-key slices at 128K), and the first pass loses
++# byte rate once a slice passes about 192 keys (sdpa_blocks.py): one visit at 128K
++# 3.98 -> 2.81 ms. Verify blocks keep MLX's count, where more blocks measured flat
++# to slower. SGLANG_MLX_INKLING_DEEP_BLOCKS=0 keeps one-row steps on mlx-lm's path.
++DEEP_SLICE = 128
++DEEP_MIN_KEYS = 8192
+ # Rows one simdgroup carries; more cost occupancy on M1-class GPUs.
+ SHARED_MAX_ROWS = 4
+ _TK = 4
+@@ -378,18 +387,38 @@ def _blocks(n_keys: int, gqa: int) -> int:
+     return blocks
+ 
+ 
++@cache
++def _deep_blocks_on() -> bool:
++    return os.environ.get("SGLANG_MLX_INKLING_DEEP_BLOCKS", "1") != "0"
++
++
++def deep_blocks(n_keys: int, stock: int) -> int:
++    """Block count for a full-attention visit over ``n_keys`` keys: MLX's own
++    ``stock`` count, or more so that no slice exceeds DEEP_SLICE keys. An operator's
++    MLX_SDPA_BLOCKS pin wins."""
++    if not _deep_blocks_on() or os.environ.get("MLX_SDPA_BLOCKS") or n_keys < DEEP_MIN_KEYS:
++        return stock
++    return max(stock, 32 * math.ceil(n_keys / (DEEP_SLICE * 32)))
++
++
+ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+     """The row-exact verify rows of ``banded_sink_attention`` in one launch.
+ 
+     Returns ``[1, Hq, L, D]``, or None when some row would not take MLX's
+-    two-pass kernel, so the caller keeps its per-row loop.
++    two-pass kernel, so the caller keeps its per-row loop. One row (a plain
++    decode step) is taken only on a deep full-attention visit, where the
++    depth-aware block count beats MLX's.
+     """
+     b, hq, length, d = q.shape
+     hkv, s = k.shape[1], k.shape[2]
++    one_row_deep = (
++        length == 1 and not window and _deep_blocks_on() and s >= DEEP_MIN_KEYS
++        and not os.environ.get("MLX_SDPA_BLOCKS")
++    )
+     if (
+         mx.default_device() != mx.gpu
+         or b != 1
+-        or not 1 < length <= MAX_ROWS
++        or not (1 < length <= MAX_ROWS or one_row_deep)
+         or hq % hkv
+         or d % 32
+         or v.shape[-1] != d
+@@ -413,6 +442,8 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+         return None
+     blocks = blocks.pop()
+     windowed = any(lo_rows)
++    if one_row_deep:
++        blocks = deep_blocks(n_rows[0], blocks)
+     dt = q.dtype
+     out_shapes = [
+         (b * hq * length * blocks * d,),
+@@ -479,8 +510,9 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+ 
+ 
+ def patch_inkling2_attention(model) -> int:
+-    """Route verify blocks (2 to MAX_ROWS rows) of every Inkling 2 attention visit
+-    through ``rows_attention``; other shapes, and blocks it declines, keep mlx-lm's call.
++    """Route verify blocks (2 to MAX_ROWS rows) of every Inkling 2 attention visit,
++    and one-row steps on deep full-attention visits, through ``rows_attention``;
++    other shapes, and blocks it declines, keep mlx-lm's call.
+     Returns the number of attention modules patched."""
+     patched = 0
+     for _, module in model.named_modules():
+@@ -492,7 +524,7 @@ def patch_inkling2_attention(model) -> int:
+ 
+         def _attention(self, query, key, value, position_bias, sinks, cache, _base=base):
+             length = query.shape[2]
+-            if 1 < length <= MAX_ROWS and query.shape[0] == 1:
++            if 1 <= length <= MAX_ROWS and query.shape[0] == 1:
+                 out = rows_attention(
+                     query, key, value, position_bias, sinks,
+                     scale=self.scaling, window=self.sliding_window or 0,
