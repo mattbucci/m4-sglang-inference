@@ -59,7 +59,7 @@ across all 12 ecosystems in the 26-instance test set.**
 | 4 | `flint` (Recursive Flint 40B-A2.5B oQ8e) | Trained for coding agents, but under omp it never ends its turn: 26-instance sealed cell, bash-only at 64K, 5/26 non-empty with every instance at the 1800 s cap (13 h), 0/26 on the local scorer; on 14 of the 21 empties it never attempts an edit. | engagement 5/26; local 0/26 |
 | 5 | `coder-30b` (Qwen3-Coder-30B-A3B-DWQ) | Best static HumanEval (95) and decode speed; use for direct chat-completion codegen. Under omp it writes 25/26 patches (24 on the file qwen36 patches) but one resolves; under opencode the loop gives up after one `glob`. | omp: engagement 25/26, local 1/26 |
 | 6 | `qwen3-moe`, `nemotron-30b` | Fast decode, but under omp most sessions end without an edit: 11/26 and 10/26 non-empty patches. | local 1/26 each |
-| 7 | `gemma4-31b` | Top MMLU (92). Blocked at boot; zero tokens under opencode tool-call prompts when it did run. | 0 tool calls |
+| 7 | `gemma4-31b`, `gemma4` | Top MMLU (92). Both pass their gates on patch 042 (32K, radix cache on); no omp cell on this rig yet. | no cell |
 
 Session endurance, the append-turn cost and the radix prefix cache on hybrids:
 [docs/long-context.md](long-context.md).

@@ -217,8 +217,7 @@ patches 030–032 take a further 1.2–1.35 ms off each step on qwen36 (95.9 /
 
 ## Known gaps
 
-Tracked as [GitHub issues](https://github.com/mattbucci/m4-sglang-inference/issues). `gemma4` (the 26B MoE)
-shares the 042 attention path with `gemma4-31b` but has not run its gates on this stack.
+Tracked as [GitHub issues](https://github.com/mattbucci/m4-sglang-inference/issues).
 
 ## Apply / sanity check
 

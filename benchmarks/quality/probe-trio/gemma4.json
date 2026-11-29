@@ -1,7 +1,39 @@
 {
   "preset": "gemma4",
-  "timestamp": "2026-10-31T01:06:34",
-  "server": "failed_to_boot",
-  "error": "AttributeError: 'LanguageModel' object has no attribute 'lm_head' (hardware_backend/mlx/model_runner.py:_extract_model_components) \u2014 boots past the former sliding-window gap on v0.5.23 (window map resolves), then the hybrid-component extraction fails: mlx-vlm 0.6.5's Gemma 4 attention is not recognized by the duck-typed attention contract, so its layers are treated as auxiliary state and the runner looks for lm_head/args on the mlx-vlm LanguageModel.",
-  "log": "/tmp/probe-trio-logs/gemma4.log"
+  "model": "mlx-community/gemma-4-26b-a4b-it-4bit",
+  "timestamp": "2026-11-28T19:45:00",
+  "stack": "v0.5.23 + patches 002-043, preset CTX=32768 MAX_RUNNING=2 CHUNKED=1024, radix cache on",
+  "probes": {
+    "validator": {
+      "verdict": "3/3",
+      "detail": "basic, tool_call, thinking (answer_ok, request without enable_thinking)"
+    },
+    "thinking": {
+      "verdict": "THINKING VERIFIED"
+    },
+    "codegen": {
+      "verdict": "STRONG",
+      "score": "8/8"
+    },
+    "vision": {
+      "verdict": "STRONG"
+    },
+    "defaults": {
+      "verdict": "STRONG",
+      "score": "8/8"
+    },
+    "depth_recall": {
+      "8416_tokens": "6/6 in 15 s",
+      "31992_tokens": "6/6 in 69 s cold, 6/6 in 2 s on the radix hit",
+      "receipts": "benchmarks/quality/depth-recall/rung*-gemma4-26b*-seed42.json"
+    },
+    "concurrent_greedy": {
+      "verdict": "2/4 equal to serial; both divergences at top-2 ties (logprob -0.693 / -0.693 and -0.86 / -0.985), the one-row vs several-row kernel class"
+    },
+    "decode": {
+      "1025_tokens": "52.8 tok/s, TTFT 1.57 s",
+      "8465_tokens": "40.8 tok/s, TTFT 14.07 s",
+      "note": "display awake, indicative"
+    }
+  }
 }

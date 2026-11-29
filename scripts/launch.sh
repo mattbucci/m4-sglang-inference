@@ -135,38 +135,25 @@ apply_preset() {
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
         gemma4)
-            # Gemma4ForConditionalGeneration — architecturally supports
-            # IMAGE + VIDEO + AUDIO, but the mlx-community 4bit checkpoint
-            # is missing preprocessor_config.json so SGLang can't load any
-            # of the multimodal processors. Text-only for now; multimodal
-            # needs a re-upload from the original Gemma weights with the
-            # preprocessor + audio config.
+            # Gemma 4 26B-A4B MoE + vision, on the same attention path as
+            # gemma4-31b (patch 042: the full-attention layers take their values
+            # from the key projection; the pool holds the full-attention layers
+            # only, which is what lets the radix cache run).
             # --reasoning-parser gemma4 matches both sister teams' convention:
             # without it, chat_template_kwargs={"enable_thinking": true}
             # output stays as a raw <think>...</think> block in content
-            # instead of being split into reasoning_content. Required for
-            # downstream probes / evals to see the parsed thinking trace.
-            # --tool-call-parser gemma4 matches both sister teams — Gemma 4
-            # emits `<|tool>` tags which need the gemma4 parser to surface as
-            # tool_calls[] instead of plain assistant text.
-            MODEL="${MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
-            CTX=4096; MAX_RUNNING=4; CHUNKED=2048
-            REASONING="--reasoning-parser gemma4"
-            # --disable-radix-cache is REQUIRED — Gemma 4 has heterogeneous
-            # per-layer attention shapes (25 sliding @ (8,256) + 5 full @
-            # (2,512)). MlxKVPool is sized for ONE shape sampled from layer 0
-            # (sliding), but only full-attention layers write to the pool
-            # (sliding layers stay on native RotatingKVCache). First
-            # full-attention prefill broadcasts (2,128) packed-KV into
-            # (1,8,64) pool slots and crashes with ValueError. See
-            # patches/RADIX_CACHE_GEMMA4_ROOT_CAUSE.md for the full trace and
-            # fix-A/B/C options. Workaround applies to both 26B and 31B.
+            # instead of being split into reasoning_content.
+            # --tool-call-parser gemma4: Gemma 4 emits `<|tool_call>` tags.
             # --enable-multimodal: patch 002 forces multimodal=False by default;
-            # patch 014 unblocked the processor construction (Gemma4ImageOnlyProcessor
-            # bypasses missing preprocessor_config.json / video_preprocessor_config.json)
-            # but the SGLang multimodal gate still drops image bytes without this flag.
-            # Same pattern as Qwen3.5/3.6 + Devstral.
-            EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --disable-radix-cache --tool-call-parser gemma4"
+            # patch 014's Gemma4ImageOnlyProcessor stands in for the missing
+            # preprocessor_config.json / video_preprocessor_config.json.
+            MODEL="${MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
+            # 32K context, radix cache on, pool capped at CTX * MAX_RUNNING
+            # tokens; 1024-token chunks as on gemma4-31b.
+            CTX=32768; MAX_RUNNING=2; CHUNKED=1024
+            MAX_TOTAL_FROM_CTX=1
+            REASONING="--reasoning-parser gemma4"
+            EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser gemma4"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
         gemma4-31b)
