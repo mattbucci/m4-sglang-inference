@@ -24,6 +24,11 @@ output is by construction the coda on the first pass's state.
      kept rows; DSpark's taps are the stock model's and every visit records its
      conv windows; the prefix cache entry survives its request and serves a
      prompt that extends it like a cold run.
+  7. Lazy reference visits: inside a thinking block they do not run and the
+     logits are the eager model's; the block's close runs them over the whole
+     block and its guided logits equal the eager model's; rejected rows, a
+     catch-up that then loses rows, and a prefix entry taken inside a block all
+     leave the state of the kept rows.
 
   python scripts/eval/test_inkling2_loopcd_unit.py
 """
@@ -119,11 +124,10 @@ shift = got[0, 0, :FIRST_CONTROL] - want[0, 0, :FIRST_CONTROL]
 check("ordinary tokens are the guided logits up to a constant", np.ptp(shift) < 1e-3, np.ptp(shift))
 
 print("2. thinking flags")
-f = lambda ids, before: lc.thinking_flags(tok(ids), before, first_control=FIRST_CONTROL,
-                                          thinking_token=THINKING).tolist()[0]
+f = lambda ids, before: list(lc.scan_thinking(ids, before, first_control=FIRST_CONTROL, thinking_token=THINKING))
 check("open, inside, closed by the next control token",
       f([5, THINKING, 7, 8, CLOSE, 9], False) == [False, True, True, True, False, False])
-check("carried in from the previous forward", f([5, 6, CLOSE, 7], mx.array([[True]])) == [True, True, False, False])
+check("carried in from the previous forward", f([5, 6, CLOSE, 7], True) == [True, True, False, False])
 check("a control token that is not the thinking token does not open one", f([CLOSE, 5], False) == [False, False])
 
 print("3. install")
@@ -202,8 +206,8 @@ model(tok(rows[:2]), cache=straight)
 after_straight = model(tok([9]), cache=straight)
 check("a trimmed verify suffix leaves the state of a forward of the kept rows",
       err(after_trim, after_straight) < 1e-3, err(after_trim, after_straight))
-check("the thinking flag is the last kept row's", trimmed[-1].flags[0].tolist() == [[True]]
-      and straight[-1].flags[0].tolist() == [[True]], trimmed[-1].flags[0].tolist())
+check("the thinking flags are the kept rows'", trimmed[-1].slots[0] == ((True,),)
+      and straight[-1].slots[0] == ((True,),), (trimmed[-1].slots[0], straight[-1].slots[0]))
 unguided = stock(tok([9]), cache=(lambda c: (stock(tok(head + rows[:2]), cache=c), c)[1])(stock.make_cache()))
 check("so the next token decodes unguided, as inside a thinking block", err(after_trim, unguided) < 1e-3,
       err(after_trim, unguided))
@@ -212,6 +216,9 @@ model(tok(head + [4, 5]), cache=outside)
 plain = stock(tok([9]), cache=(lambda c: (stock(tok(head + [4, 5]), cache=c), c)[1])(stock.make_cache()))
 check("while outside one the same step is guided", err(model(tok([9]), cache=outside), plain) > 1e-2,
       err(model(tok([9]), cache=outside), plain))
+for t in ([CLOSE], [9]):
+    a, b = model(tok(t), cache=trimmed), model(tok(t), cache=straight)
+check("and the block's close is guided alike on both (visits run then, or already run)", err(a, b) < 1e-3, err(a, b))
 stock_capture = TapCapture(stock, [2, 5, visits])
 model(tok(prompt), cache=runner._new_native_cache())
 stock(tok(prompt), cache=stock.make_cache())
@@ -233,6 +240,75 @@ cold = model(tok(long_prompt[:20] + tail), cache=runner._new_native_cache())[:, 
 check("the prefix cache entry serves a prompt that extends it like a cold run", err(hit, cold) < 1e-3, err(hit, cold))
 again = model(tok(tail), cache=runner._native_restore_prefix())
 check("and serves again", err(again, hit) < 1e-5, err(again, hit))
+
+print("7. reference visits put off through a thinking block")
+eager = patched(weights, lazy=False)
+lazy_cache, eager_cache = model.make_cache(), eager.make_cache()
+model(tok(head), cache=lazy_cache)
+eager(tok(head), cache=eager_cache)
+ref_offset = lambda c: int(c[visits][0].offset)
+pending_rows = lambda c: sum(h.shape[1] for h, _ in c[-1].slots[1])
+worst, offsets, pendings = 0.0, [], []
+for t in ([THINKING], [5], [6], [7]):
+    worst = max(worst, err(model(tok(t), cache=lazy_cache), eager(tok(t), cache=eager_cache)))
+    offsets.append(ref_offset(lazy_cache))
+    pendings.append(pending_rows(lazy_cache))
+check("inside the block the logits are the eager model's", worst < 1e-4, worst)
+check("the reference visits do not run there", offsets == [len(head)] * 4 and pendings == [1, 2, 3, 4], (offsets, pendings))
+check("nor are they recorded for the trim", visits not in capture.windows and len(capture.windows) == visits,
+      sorted(capture.windows))
+worst = 0.0
+for t in ([CLOSE], [9], [10]):
+    worst = max(worst, err(model(tok(t), cache=lazy_cache), eager(tok(t), cache=eager_cache)))
+check("the block's close runs them over the whole block: guided logits equal the eager model's", worst < 1e-3, worst)
+check("and the reference caches are current again", ref_offset(lazy_cache) == ref_offset(eager_cache)
+      and pending_rows(lazy_cache) == 0, (ref_offset(lazy_cache), ref_offset(eager_cache), pending_rows(lazy_cache)))
+
+# A verify block inside the thinking block, two of its four rows rejected.
+a = runner._new_native_cache()
+model(tok(head), cache=a)
+model(tok([THINKING, 5, 6, 7]), cache=a)
+runner._native_trim(cache=a, windows=capture.windows, rows=4, rejected=2)
+b = eager.make_cache()
+eager(tok(head), cache=b)
+eager(tok([THINKING, 5]), cache=b)
+check("rejected rows leave the put-off state too", pending_rows(a) == 2 and a[-1].slots[0] == ((True, True),),
+      (pending_rows(a), a[-1].slots[0]))
+worst = 0.0
+for t in ([CLOSE], [9]):
+    worst = max(worst, err(model(tok(t), cache=a), eager(tok(t), cache=b)))
+check("and the block closes like a forward of the kept rows", worst < 1e-3, worst)
+
+# A verify block that closes the thinking block, catching up two put-off rows, then loses two rows.
+a = runner._new_native_cache()
+model(tok(head), cache=a)
+for t in ([THINKING], [5]):
+    model(tok(t), cache=a)
+model(tok([6, CLOSE, 8, 9]), cache=a)
+runner._native_trim(cache=a, windows=capture.windows, rows=4, rejected=2)
+b = eager.make_cache()
+eager(tok(head), cache=b)
+for t in ([THINKING], [5], [6], [CLOSE]):
+    eager(tok(t), cache=b)
+worst = 0.0
+for t in ([4], [9]):
+    worst = max(worst, err(model(tok(t), cache=a), eager(tok(t), cache=b)))
+check("a block that caught up and then lost rows leaves the kept rows' state", worst < 1e-3, worst)
+
+# The prefix cache entry taken inside a thinking block carries the put-off rows.
+a = runner._new_native_cache()
+seq = head + [THINKING, 5, 6]
+model(tok(head), cache=a)
+for t in ([THINKING], [5], [6]):
+    model(tok(t), cache=a)
+runner._native_save_prefix("b", seq, a)
+for t in ([7], [CLOSE], [9]):
+    last_a = model(tok(t), cache=a)
+restored = runner._native_restore_prefix()
+for t in ([7], [CLOSE], [9]):
+    last_r = model(tok(t), cache=restored)
+check("a prefix entry taken inside a block serves its close", err(last_a, last_r) < 1e-4 and pending_rows(restored) == 0,
+      err(last_a, last_r))
 
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)

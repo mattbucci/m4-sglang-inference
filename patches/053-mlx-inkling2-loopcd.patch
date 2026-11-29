@@ -2,7 +2,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/
 new file mode 100644
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,337 @@
 +# The guide and the reference-visit layout are ported from oMLX (jundot/omlx, Apache-2.0),
 +# omlx/patches/inkling2/loopcd.py and model.py.
 +"""LoopCD-Logits for looped Inkling 2 checkpoints, on mlx-lm's Inkling model.
@@ -22,9 +22,12 @@ new file mode 100644
 +
 +With thinking excluded (the default; the paper's author recommends it for
 +coding agents) positions inside a thinking block decode unguided and control
-+tokens keep the final pass's probabilities. Whether a position is inside a
-+thinking block is carried per request in a last cache-list entry
-+(:class:`ThinkingEntry`), as the flags of the newest forward's rows.
++tokens keep the final pass's probabilities. The request's cache list then ends
++with a :class:`ThinkingEntry`. A decode-shaped forward whose rows all lie in a
++thinking block skips its reference visits and keeps the first pass's state
++instead; the next forward that needs a guided row runs the reference visits
++over the kept rows and its own in one block, so a thinking token costs what it
++costs without LoopCD.
 +"""
 +
 +from __future__ import annotations
@@ -42,55 +45,65 @@ new file mode 100644
 +# Inkling's control alphabet starts here; <|content_thinking|> opens a thinking block.
 +FIRST_CONTROL_TOKEN = 199_998
 +THINKING_TOKEN = 200_008
++# Forwards of more rows are prompt chunks and run their reference visits inline.
++LAZY_MAX_ROWS = 16
++# Arbitrary bound on rows whose first-pass state is kept (about 40 KB a row on Inkling 2 Mini).
++LAZY_MAX_PENDING = 4096
++
++
++def scan_thinking(
++    tokens: list[int], before: bool, *, first_control: int, thinking_token: int
++) -> tuple[bool, ...]:
++    """Per input position, whether the token it predicts lies in a thinking block:
++    the last control token up to and including it opens one. ``before`` is the
++    flag in force ahead of ``tokens``."""
++    flags = []
++    for token in tokens:
++        if token >= first_control:
++            before = token == thinking_token
++        flags.append(before)
++    return tuple(flags)
 +
 +
 +class ThinkingEntry:
-+    """A request's thinking flags, as the last entry of its cache list.
++    """A request's thinking state, as the last entry of its cache list.
 +
-+    Shaped like a visit's entry (a key-less full-attention cache, then a one-slot
-+    state list) so the native-cache code that walks the list (mark, restore, the
-+    prefix cache) carries it. The slot holds the flags of the newest forward's
-+    rows, ``[B, rows]`` bool; the last one is in force for the next forward.
++    Shaped like a visit's entry (a key-less full-attention cache, then a state
++    list) so the native-cache code that walks the list (mark, restore, the
++    prefix cache) carries it. The slots:
++
++      0  the flags of the newest forward's rows, one tuple per batch row
++      1  the first-pass ``(hidden, block_states)`` of forwards that skipped
++         their reference visits, oldest first
++      2  whether the newest forward ran its reference visits
 +    """
 +
 +    def __init__(self):
 +        self._kv = SimpleNamespace(keys=None, values=None, offset=0)
-+        self._flags = SimpleNamespace(cache=[None])
++        self._state = SimpleNamespace(cache=[None, (), True])
 +
 +    def __getitem__(self, idx):
-+        return (self._kv, self._flags)[idx]
++        return (self._kv, self._state)[idx]
 +
 +    @property
-+    def flags(self) -> list:
-+        return self._flags.cache
++    def slots(self) -> list:
++        return self._state.cache
 +
 +    @property
 +    def state(self) -> list:
-+        return self._flags.cache
++        return self._state.cache
 +
 +
-+def trim_thinking(cache: list[Any], keep: int) -> None:
-+    """Cut the newest forward's flags to its first ``keep`` rows."""
-+    flags = cache[-1].flags
-+    flags[0] = flags[0][:, :keep]
-+
-+
-+def thinking_flags(
-+    tokens: mx.array, before, *, first_control: int, thinking_token: int
-+) -> mx.array:
-+    """Per input position, whether the token it predicts lies in a thinking block.
-+
-+    A position is in a thinking block when the last control token up to and
-+    including it opens one. ``before`` is the flag in force ahead of ``tokens``
-+    (a bool, or ``[B, 1]``). Returns ``[B, L]`` bool.
-+    """
-+    position = mx.arange(tokens.shape[1])
-+    is_control = tokens >= first_control
-+    last_control = mx.cummax(mx.where(is_control, position, -1), axis=1)
-+    opens_thinking = mx.take_along_axis(
-+        tokens == thinking_token, mx.maximum(last_control, 0), axis=1
-+    )
-+    return mx.where(last_control < 0, before, opens_thinking)
++def trim_thinking(cache: list[Any], *, rows: int, rejected: int) -> None:
++    """Cut the last ``rejected`` rows of the newest ``rows``-row forward from the
++    request's thinking state."""
++    slots = cache[-1].slots
++    keep = rows - rejected
++    slots[0] = tuple(flags[:keep] for flags in slots[0])
++    if not slots[2]:
++        # The forward kept its rows for later reference visits: they are the last chunk.
++        *older, (hidden, blocks) = slots[1]
++        slots[1] = tuple(older) + ((hidden[:, :keep], blocks[:, :, :keep]),)
 +
 +
 +def _top_two_margin(logits: mx.array) -> mx.array:
@@ -129,23 +142,18 @@ new file mode 100644
 +    return _keep_control_probabilities(final, guided, first_control)
 +
 +
-+def _thinking_state(cache: list[Any] | None) -> list | None:
-+    """The request's flag slot, when its cache list carries one."""
-+    if cache is None or not isinstance(cache[-1], ThinkingEntry):
-+        return None
-+    return cache[-1].flags
-+
-+
 +def patch_inkling2_loopcd(
 +    model: Any,
 +    *,
 +    guide_thinking: bool = False,
++    lazy: bool = True,
 +    strength: float = MAX_STRENGTH,
 +    first_control: int = FIRST_CONTROL_TOKEN,
 +    thinking_token: int = THINKING_TOKEN,
 +) -> bool:
 +    """Install LoopCD on an mlx-lm Inkling 2 model. Returns False for a model with
-+    fewer than two passes or no coda.
++    fewer than two passes or no coda. ``lazy`` lets forwards inside a thinking
++    block put off their reference visits (thinking excluded only).
 +
 +    The loop runner mirrors mlx-lm's ``TextModel._run_loop``; before the swap is
 +    kept, the patched model must reproduce the stock hidden states bit for bit,
@@ -165,19 +173,22 @@ new file mode 100644
 +    if num_reference < 1:
 +        return False
 +    lm_base, model_base = type(language_model), type(model)
-+    newest: dict[str, Any] = {"reference": None, "reference_logits": None}
++    # The forward in progress: what the call asks of the loop, and what the loop hands back.
++    newest: dict[str, Any] = {
++        "skip": False, "pending": (), "reference": None, "first_pass": None, "reference_logits": None,
++    }
 +
 +    def _run_loop(self, hidden_states, cache, conv_mask):
 +        caches = iter(list(cache) + [None] * max(0, self.loopcd_num_visits - len(cache)))
 +
-+        def run(layers, hidden_states, block_states, bank=None):
++        def run(layers, hidden_states, block_states, bank=None, mask=conv_mask):
 +            for i, layer in enumerate(layers):
 +                messages = None if bank is None else self.message_input(bank, i)
 +                hidden_states, block_states = layer(
 +                    hidden_states,
 +                    block_states,
 +                    cache=next(caches),
-+                    conv_mask=conv_mask,
++                    conv_mask=mask,
 +                    messages=messages,
 +                )
 +            return hidden_states, block_states
@@ -199,11 +210,21 @@ new file mode 100644
 +            if loop_pass == 0:
 +                first_pass = (hidden_states, block_states)
 +        out = run(self.layers[core.stop :], hidden_states, block_states)
++        if newest["skip"]:
++            newest["first_pass"] = first_pass
++            return out
 +        # The reference visits: the coda on the first pass's state, on the cache
-+        # entries after the ordinary ones, then the model's own readout.
-+        ref_states, ref_blocks = run(self.layers[core.stop :], *first_pass)
-+        normed = unweighted_rms_norm(ref_states.astype(mx.float32))
-+        reference = self.final_input(ref_blocks, normed)[..., 0, :]
++        # entries after the ordinary ones, then the model's own readout. Rows
++        # earlier forwards put off go first, in the same block.
++        ref_states, ref_blocks = first_pass
++        rows, mask = ref_states.shape[1], conv_mask
++        if newest["pending"]:
++            ref_states = mx.concatenate([h for h, _ in newest["pending"]] + [ref_states], axis=1)
++            ref_blocks = mx.concatenate([b for _, b in newest["pending"]] + [ref_blocks], axis=2)
++            mask = None
++        ref_states, ref_blocks = run(self.layers[core.stop :], ref_states, ref_blocks, mask=mask)
++        normed = unweighted_rms_norm(ref_states[:, -rows:].astype(mx.float32))
++        reference = self.final_input(ref_blocks[:, :, -rows:], normed)[..., 0, :]
 +        newest["reference"] = self.norm(reference).astype(ref_states.dtype)
 +        return out
 +
@@ -221,33 +242,54 @@ new file mode 100644
 +        if pixel_values is not None:
 +            assert input_embeddings is None, "Pass pixel_values or input_embeddings."
 +            input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)
-+        hidden_states = self.model.language_model(
-+            inputs, cache=cache, input_embeddings=input_embeddings
-+        )
-+        reference, newest["reference"] = newest["reference"], None
-+        thinking = None
++        entry = cache[-1] if cache is not None and isinstance(cache[-1], ThinkingEntry) else None
++        flags, skip, pending = None, False, ()
 +        if not guide_thinking:
-+            slot = _thinking_state(cache)
-+            before = False
-+            if slot is not None and slot[0] is not None:
-+                before = slot[0][:, -1:]
-+            thinking = thinking_flags(
-+                inputs, before, first_control=first_control, thinking_token=thinking_token
++            # Token values decide whether the reference visits run, so they are read
++            # here: a chained step's input is evaluated before its graph is built.
++            token_rows = inputs.tolist()
++            held = entry.slots[0] if entry is not None else None
++            before = [f[-1] for f in held] if held else [False] * len(token_rows)
++            flags = tuple(
++                scan_thinking(r, b, first_control=first_control, thinking_token=thinking_token)
++                for r, b in zip(token_rows, before)
 +            )
-+            if slot is not None:
-+                slot[0] = thinking
++            if entry is not None:
++                pending = entry.slots[1]
++                rows = len(token_rows[0])
++                needed = not flags[0][-1] if last_only else not all(flags[0])
++                skip = (
++                    lazy
++                    and len(token_rows) == 1
++                    and rows <= LAZY_MAX_ROWS
++                    and not needed
++                    and sum(h.shape[1] for h, _ in pending) + rows <= LAZY_MAX_PENDING
++                )
++        newest["skip"], newest["pending"] = skip, pending
++        try:
++            hidden_states = self.model.language_model(
++                inputs, cache=cache, input_embeddings=input_embeddings
++            )
++            reference, first_pass = newest["reference"], newest["first_pass"]
++        finally:
++            newest.update(skip=False, pending=(), reference=None, first_pass=None)
++        if entry is not None:
++            entry.slots[0] = flags
++            entry.slots[1] = pending + (first_pass,) if skip else ()
++            entry.slots[2] = not skip
 +        if last_only:
-+            hidden_states, reference = hidden_states[:, -1:], reference[:, -1:]
-+            thinking = None if thinking is None else thinking[:, -1:]
-+        reference_logits = _logits(self, reference)
++            hidden_states = hidden_states[:, -1:]
++        final = _logits(self, hidden_states)
++        if skip:
++            # Every row lies in a thinking block: the final pass's logits as they are.
++            newest["reference_logits"] = None
++            return final
++        reference_logits = _logits(self, reference[:, -1:] if last_only else reference)
 +        newest["reference_logits"] = reference_logits
-+        return guide(
-+            _logits(self, hidden_states),
-+            reference_logits,
-+            thinking,
-+            strength=strength,
-+            first_control=first_control,
-+        )
++        thinking = None
++        if flags is not None:
++            thinking = mx.array([f[-1:] if last_only else f for f in flags])
++        return guide(final, reference_logits, thinking, strength=strength, first_control=first_control)
 +
 +    def make_cache(self):
 +        window = self.args.text.sliding_window_size
@@ -330,7 +372,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
              self._cache_layout = self._native_cache_layout()
              self._maybe_patch_inkling2_verify()
          else:
-@@ -527,6 +535,40 @@ class MlxModelRunner:
+@@ -527,6 +535,47 @@ class MlxModelRunner:
              return True
          return False
  
@@ -340,7 +382,9 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
 +        SGLANG_MLX_INKLING_LOOPCD=1 contrasts the last loop pass with the first when
 +        choosing each token (hardware_backend/mlx/inkling2_loopcd.py);
 +        SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING=1 guides thinking blocks and control
-+        tokens too; SGLANG_MLX_INKLING_LOOPCD_STRENGTH sets the maximum strength.
++        tokens too; SGLANG_MLX_INKLING_LOOPCD_STRENGTH sets the maximum strength;
++        SGLANG_MLX_INKLING_LOOPCD_LAZY=0 runs the reference visits on every token
++        of a thinking block instead of once when it closes.
 +        """
 +        if os.environ.get("SGLANG_MLX_INKLING_LOOPCD", "0") != "1":
 +            return
@@ -356,7 +400,10 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
 +
 +        guide_thinking = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING", "0") == "1"
 +        strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", MAX_STRENGTH))
-+        if not patch_inkling2_loopcd(self.model, guide_thinking=guide_thinking, strength=strength):
++        lazy = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_LAZY", "1") != "0"
++        if not patch_inkling2_loopcd(
++            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength
++        ):
 +            logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
 +            return
 +        self._model_last_kw = {"last_only": True}
@@ -365,13 +412,15 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
 +            "MLX Inkling 2 LoopCD enabled: %d reference visits, maximum strength %.2f, thinking %s",
 +            language_model.loopcd_num_visits - len(language_model.layer_visits),
 +            strength,
-+            "guided" if guide_thinking else "excluded",
++            "guided"
++            if guide_thinking
++            else "excluded" + (" (reference visits put off to the block's end)" if lazy else ""),
 +        )
 +
      def _maybe_patch_inkling2_verify(self) -> None:
          """Verify-shape kernels for blocks of a few rows: NVFP4 experts (patch 047,
          SGLANG_MLX_INKLING_VERIFY_EXPERTS=0 keeps gather_qmm) and split-KV attention
-@@ -2023,7 +2065,7 @@ class MlxModelRunner:
+@@ -2023,7 +2072,7 @@ class MlxModelRunner:
              # Headless trunk unavailable: run the full model, but keep the
              # discarded token on argmax — sampling here would consume RNG
              # state and make final output depend on prefill chunking.
@@ -380,7 +429,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
              logits = self._extract_logits(model_output)
              return mx.argmax(logits[:, -1, :], axis=-1), None
          logits = self._last_position_logits(input_ids, cache)
-@@ -2047,7 +2089,7 @@ class MlxModelRunner:
+@@ -2047,7 +2096,7 @@ class MlxModelRunner:
          if self._trunk is not None and input_ids.shape[1] > 1:
              self._trunk(input_ids[:, :-1], cache=cache)
              input_ids = input_ids[:, -1:]
@@ -389,14 +438,36 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
          return self._extract_logits(model_output)
  
      def _select_tokens_with_logprobs(
-@@ -2717,6 +2759,10 @@ class MlxModelRunner:
-         the kernel - 1 rows of its window that end at the last kept row.
+@@ -2714,10 +2763,19 @@ class MlxModelRunner:
+         A full-attention cache lowers its offset. A rotating window after a
+         multi-row update holds its newest window - 1 old rows plus the new rows,
+         so cutting the tail leaves the state of a shorter update. A conv state is
+-        the kernel - 1 rows of its window that end at the last kept row.
++        the kernel - 1 rows of its window that end at the last kept row. A visit
++        the forward did not run (LoopCD's reference visits inside a thinking
++        block) has no window record and is left alone; one that ran over more
++        rows (those visits catching up) loses the same tail.
          """
-         keep = rows - rejected
+-        keep = rows - rejected
 +        if self._loopcd_thinking:
-+            # The last entry is the request's thinking flags, not a visit.
-+            trim_thinking(cache, keep)
++            # The last entry is the request's thinking state, not a visit.
++            trim_thinking(cache, rows=rows, rejected=rejected)
 +            cache = cache[:-1]
++        tail = windows[0][0].shape[1] - rows
          for visit, entry in enumerate(cache):
++            if visit not in windows:
++                continue
              kv, conv = entry[0], entry[1]
              kv.offset -= rejected
+             if hasattr(kv, "_idx"):
+@@ -2726,8 +2784,8 @@ class MlxModelRunner:
+                 kv.values = kv.values[..., :length, :]
+                 kv._idx = length
+             for i, window in enumerate(windows[visit]):
+-                n = window.shape[1] - rows
+-                conv.cache[i] = window[:, keep : keep + n]
++                start = window.shape[1] - tail - rejected
++                conv.cache[i] = window[:, start : start + tail]
+ 
+     def _native_restore(self, cache: list[Any], saved: list[tuple]) -> None:
+         for entry, ((keys, values, offset, idx), conv_state) in zip(cache, saved):

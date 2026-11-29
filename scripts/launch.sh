@@ -440,7 +440,8 @@ apply_preset() {
             # (the Inkling 2 image processor is not ported). enable_thinking does not
             # switch its thinking; reasoning_effort does ("none" to "max", default 0.9).
             # SGLANG_MLX_INKLING_LOOPCD=1 (patch 053, off by default) decodes with
-            # LoopCD: the last loop pass contrasted with the first, 10-17 % slower.
+            # LoopCD: the last loop pass contrasted with the first, outside thinking
+            # blocks; thinking tokens cost the same, guided ones about 14 % more.
             # DSpark draft (patches 046-047): intuit/Inkling-2-Mini-dspark, three drafts
             # per verify forward (each extra verify row reads more experts on this
             # MoE); greedy decode 30.6 -> 42.3 tok/s at 1K, 16.9 -> 20.8 at 131K

@@ -26,44 +26,74 @@
     "ttft_s": 79.0
    }
   },
-  "stock-dspark": {
+  "loopcd-lazy-plain": {
    "1024": {
     "prompt_tokens": 1096,
-    "decode_tok_s": 40.64,
-    "ttft_s": 2.4
+    "decode_tok_s": 27.44,
+    "ttft_s": 2.9
    },
    "32768": {
-    "prompt_tokens": 29554,
-    "decode_tok_s": 29.93,
-    "ttft_s": 75.3
+    "prompt_tokens": 29561,
+    "decode_tok_s": 26.21,
+    "ttft_s": 82.8
    }
   },
-  "loopcd-dspark": {
+  "stock-dspark-b": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 39.31,
+    "ttft_s": 2.6
+   },
+   "32768": {
+    "prompt_tokens": 29561,
+    "decode_tok_s": 26.39,
+    "ttft_s": 82.2
+   }
+  },
+  "loopcd-lazy-dspark-b": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 39.19,
+    "ttft_s": 2.9
+   },
+   "32768": {
+    "prompt_tokens": 29561,
+    "decode_tok_s": 26.37,
+    "ttft_s": 85.8
+   }
+  },
+  "loopcd-eager-dspark-b": {
    "1024": {
     "prompt_tokens": 1096,
     "decode_tok_s": 33.84,
     "ttft_s": 2.9
    },
    "32768": {
-    "prompt_tokens": 29554,
-    "decode_tok_s": 25.53,
-    "ttft_s": 82.5
+    "prompt_tokens": 29561,
+    "decode_tok_s": 22.92,
+    "ttft_s": 85.7
    }
   }
  },
- "note_decode": "the bench replies are thinking, which the default leaves unguided, so its DSpark counts equal the stock arm's; the reference visits run either way",
- "gates_loopcd_dspark": {
+ "arms": {
+  "stock-dspark-b / loopcd-lazy-dspark-b / loopcd-eager-dspark-b": "back to back on identical prompt text (the bench reads repo docs, so arms taken across a doc edit differ); DSpark default; identical forward counts in all three (99 at 1.1K, 127 + 1 at 29.6K)",
+  "stock-plain / loopcd-plain (eager) / loopcd-lazy-plain": "no DSpark; the lazy arm ran after a doc edit (29,561 against 29,554 prompt tokens)",
+  "note": "the bench replies are thinking; lazy = reference visits put off to the thinking block's end (the default), eager = SGLANG_MLX_INKLING_LOOPCD_LAZY=0"
+ },
+ "thinking_share_of_agentic_output": "83.8 % of the characters Inkling wrote in the 26-instance omp cell are thinking, 14.5 % tool-call arguments, 1.7 % text (evals/swebench/runs/inkling2-26inst-omp-2026-11-29/sessions)",
+ "gates_loopcd_lazy_dspark": {
   "validate_capabilities": "3/3",
   "probe_thinking": "THINKING VERIFIED",
-  "probe_codegen": "8/8 STRONG at max_tokens 2048 (5/8 at the probe's 400: reasoning takes the budget, as on the stock preset)",
-  "probe_defaults": "STRONG"
+  "probe_codegen": "8/8 STRONG at max_tokens 2048",
+  "probe_defaults": "STRONG",
+  "sampled tool call": "bash {\"command\": \"pwd && ls -la\"} after 351 characters of thinking"
  },
- "prefix_cache_follow_up_18k": {
-  "turn1_ttft_s": 48.42,
-  "turn2_ttft_s": 0.98,
-  "cached": "18,282 of 18,445 prompt tokens"
+ "prefix_cache_follow_up_18k_lazy": {
+  "turn1_ttft_s": 52.28,
+  "turn2_ttft_s": 0.91,
+  "cached": "18,277 of 18,440 prompt tokens"
  },
- "dspark_on_guided_replies": [
+ "dspark_on_guided_replies_eager": [
   "299 tokens from 108 drafting forwards, 191 of 323 drafted tokens kept",
   "299 tokens from 113 drafting and 1 replay-only forwards, 185 of 339 drafted tokens kept"
  ],
