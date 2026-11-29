@@ -12,9 +12,10 @@
 #       patch-013 fabrication class);
 #   (c) every patch FAILS `git apply --check` on the live (already-patched)
 #       tree (rerun safety — a patch that still applies twice is mis-anchored);
-#   (d) upstream's MLX unit tests (test/registered/unit/hardware_backend/mlx)
-#       pass on the live tree (patch 051 updates the fakes our patches outgrew).
-#       GATE_UPSTREAM_TESTS=0 skips it (needs the conda env with mlx).
+#   (d) upstream's model-free MLX unit tests (the stage-a-unit-test-mlx files
+#       under test/registered/unit/hardware_backend/mlx) pass offline on the live
+#       tree, as upstream's own stage-a lane runs them; stage-b files load HF
+#       checkpoints and are left out. GATE_UPSTREAM_TESTS=0 skips the gate.
 #
 # Usage:
 #   scripts/test_patch_gates.sh                     # gates for the live stack
@@ -79,16 +80,19 @@ echo "gate (c): $C_OK/$N correctly fail on the patched tree"
 D_SKIP="${GATE_UPSTREAM_SKIP:-}"
 if [ "${GATE_UPSTREAM_TESTS:-1}" = 1 ] && python -c "import mlx.core" 2>/dev/null; then
   D_OK=0; D_N=0
+  D_LOG=$(mktemp)
   for t in "$SGLANG_DIR"/test/registered/unit/hardware_backend/mlx/test_*.py; do
     case " $D_SKIP " in *" $(basename "$t") "*) continue ;; esac
+    grep -q 'suite="stage-a-unit-test-mlx"' "$t" || continue
     D_N=$((D_N+1))
-    if (cd "$(dirname "$t")" && HF_HUB_OFFLINE=1 python "$(basename "$t")" >/dev/null 2>&1); then
+    if (cd "$(dirname "$t")" && HF_HUB_OFFLINE=1 python "$(basename "$t")" >"$D_LOG" 2>&1); then
       D_OK=$((D_OK+1))
     else
-      echo "  GATE-D FAIL: $(basename "$t")"; FAIL=1
+      echo "  GATE-D FAIL: $(basename "$t")"; tail -20 "$D_LOG" | sed 's/^/    /'; FAIL=1
     fi
   done
-  echo "gate (d): $D_OK/$D_N upstream MLX unit test files pass${D_SKIP:+ (skipped: $D_SKIP)}"
+  rm -f "$D_LOG"
+  echo "gate (d): $D_OK/$D_N upstream model-free MLX unit test files pass${D_SKIP:+ (skipped: $D_SKIP)}"
 else
   echo "gate (d): skipped (GATE_UPSTREAM_TESTS=0 or no mlx in this python)"
 fi
