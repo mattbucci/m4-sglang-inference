@@ -69,6 +69,7 @@ def tokenize(port, model, msgs, tools):
     body = {"model": model, "messages": msgs, "tools": tools, "tool_choice": "auto", "max_tokens": 1}
     if CTK:
         body["chat_template_kwargs"] = CTK
+    body.update(EXTRA)
     return json.load(post(port, body, False))["usage"]["prompt_tokens"]
 
 
@@ -93,6 +94,7 @@ def cut_to_tokens(port, model, base, rest, tools, target):
 
 
 CTK = {}
+EXTRA = {}
 
 
 def stream_call(port, model, msgs, tools, tool_choice, max_tokens):
@@ -101,6 +103,7 @@ def stream_call(port, model, msgs, tools, tool_choice, max_tokens):
     if CTK:
         body["chat_template_kwargs"] = CTK
     t0, ttft, usage, text, finish = time.time(), None, None, [], None
+    thinking = []
     with post(port, body, True) as r:
         for line in r:
             if not line.startswith(b"data: ") or line.startswith(b"data: [DONE]"):
@@ -113,6 +116,8 @@ def stream_call(port, model, msgs, tools, tool_choice, max_tokens):
                     ttft = time.time() - t0
                 if delta.get("content"):
                     text.append(delta["content"])
+                if delta.get("reasoning_content"):
+                    thinking.append(delta["reasoning_content"])
                 finish = ch.get("finish_reason") or finish
             if d.get("usage"):
                 usage = d["usage"]
@@ -120,11 +125,13 @@ def stream_call(port, model, msgs, tools, tool_choice, max_tokens):
             "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
             "completion_tokens": usage["completion_tokens"],
             "ttft_s": round(ttft, 2) if ttft is not None else None,
-            "wall_s": round(time.time() - t0, 2), "finish": finish, "content": "".join(text)}
+            "wall_s": round(time.time() - t0, 2), "finish": finish, "content": "".join(text),
+            "reasoning": "".join(thinking)}
 
 
 def grade(c):
     loop = (len(c) > 600 and any(c.count(c[k:k + 60]) >= 5 for k in range(0, len(c) - 60, 200)))
+    # Empty means no answer text; a sample may still have spent its budget thinking.
     return {"structured": "## Goal" in c and "## Next Steps" in c,
             "markup": any(t in c for t in MARKUP), "loop": loop, "empty": not c.strip()}
 
@@ -140,10 +147,12 @@ def main():
     ap.add_argument("--handoff-prompt", default=str(HERE / "omp_handoff_prompt.txt"))
     ap.add_argument("--chat-template-kwargs", default="{}",
                     help='JSON sent on every request, e.g. {"preserve_thinking": true}')
+    ap.add_argument("--extra", default="{}", help='JSON merged into the handoff requests, e.g. {"temperature": 0.7}')
     ap.add_argument("--tag", default="")
     ap.add_argument("--out")
     a = ap.parse_args()
     CTK.update(json.loads(a.chat_template_kwargs))
+    EXTRA.update(json.loads(a.extra))
 
     model = json.load(urllib.request.urlopen(f"http://127.0.0.1:{a.port}/v1/models"))["data"][0]["id"]
     rest, names = load_messages(Path(a.session))

@@ -164,6 +164,18 @@ off_shared = common_prefix(pturn.prompt_ids, off.prompt_ids)
 check("patch off: the handoff leaves the prompt inside the system turn", off_shared < 16, f"shared {off_shared}")
 check("patch off: nothing banned", not off_req.logit_bias)
 
+inkling = cached_tokenizer("mlx-community/Inkling-2-Mini-4bit")
+if inkling is not None:
+    print("2b. a format decided at the message header (Inkling 2)")
+    ichat = make_chat("inkling2", inkling)
+    ichat.tokenizer_manager.server_args.reasoning_parser = "inkling"
+    ireq, ihand = render(ichat, CONV + [HANDOFF], "none")
+    constraint = ihand.tool_call_constraint
+    check("inkling2: the tools stay in the prompt", "bash" in inkling.decode(ihand.prompt_ids))
+    check("inkling2: sampled under the no-call structural tag", constraint is not None and constraint[0] == "structural_tag",
+          constraint and constraint[0])
+    check("inkling2: no logit ban beside the tag", not ireq.logit_bias, ireq.logit_bias)
+
 print("3. fallback")
 fb_req, fb = render(make_chat("mistral", qwen), CONV + [HANDOFF], "none")
 check("a plain-text opener drops the tools as upstream", "<tools>" not in qwen.decode(fb.prompt_ids) and not fb_req.logit_bias)

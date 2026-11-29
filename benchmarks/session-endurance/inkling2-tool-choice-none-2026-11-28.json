@@ -1,0 +1,49 @@
+{
+ "what": "omp handoff (tool_choice none) on inkling2: no-call structural tag with the tools kept (patch 049, from R9700 140) against upstream's tool drop",
+ "date": "2026-11-28",
+ "server": "inkling2 preset (DSpark on, native prefix cache), CTX=65536",
+ "session": "evals/swebench/runs/qwen36-omp-final-26inst-2026-11-12/sessions/pydata__xarray-3364/2026-11-13T05-35-32-174Z_01a1d367-694e-70fa-a79d-362c794af2a3.jsonl",
+ "conversation_tokens": 18712,
+ "patch_049": {
+  "prefix": {
+   "agent_turn_auto": {
+    "prompt_tokens": 18712,
+    "cached_tokens": null,
+    "completion_tokens": 64,
+    "ttft_s": 0.37,
+    "wall_s": 2.26,
+    "finish": "length"
+   },
+   "handoff_none": {
+    "prompt_tokens": 19067,
+    "cached_tokens": null,
+    "completion_tokens": 64,
+    "ttft_s": 1.4,
+    "wall_s": 3.7,
+    "finish": "length"
+   }
+  },
+  "handoff_ttft_s": 1.4,
+  "native_prefix_cache": "18,696 of 19,067 tokens",
+  "handoff_4096_tokens_4_samples": {
+   "structured": 0,
+   "markup": 0,
+   "loop": 1,
+   "empty": 1,
+   "length": 4
+  },
+  "behaviour": "text messages announcing a tool call the grammar rules out, repeated to the cap"
+ },
+ "upstream_tools_dropped": {
+  "handoff_ttft_s": 46.65,
+  "handoff_4096_tokens_3_samples": {
+   "structured": 0,
+   "markup": 0,
+   "loop": 0,
+   "empty": 3,
+   "length": 3
+  },
+  "behaviour": "no answer text within the cap (the probe did not yet record reasoning, so thinking is the likely sink)"
+ },
+ "verdict": "prefix reuse 1.4 s against 46.7 s first token; handoff quality inconclusive at a 4,096-token budget on this probe (qwen36 history, minimal system prompt, temperature 1.0); the R9700 measured 7-8 of 8 structured under the grammar on real Inkling omp sessions with a 32K budget"
+}

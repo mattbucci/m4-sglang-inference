@@ -1,0 +1,147 @@
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -367,6 +367,13 @@ class BaseFormatDetector(ABC):
+         constraints and parse the model's native output format instead."""
+         return False
+ 
++    @classmethod
++    def tool_choice_none_structural_tag(cls) -> Optional[StructuralTag]:
++        """A constraint that rules out tool calls. When set, a
++        ``tool_choice="none"`` request keeps its tools in the prompt (the same
++        prefix as its tool turns) and samples under this tag instead."""
++        return None
++
+     @classmethod
+     def parses_without_tools(cls) -> bool:
+         """Return True if tool-call markup is parsed even when a request
+diff --git a/python/sglang/srt/function_call/inkling_detector.py b/python/sglang/srt/function_call/inkling_detector.py
+--- a/python/sglang/srt/function_call/inkling_detector.py
++++ b/python/sglang/srt/function_call/inkling_detector.py
+@@ -16,6 +16,8 @@ from sglang.srt.function_call.core_types import (
+ from sglang.srt.parser.inkling_tokenizer import (
+     CONTENT_INVOKE_TOOL_JSON,
+     CONTENT_INVOKE_TOOL_TEXT,
++    CONTENT_TEXT,
++    CONTENT_THINKING,
+     END_MESSAGE,
+     INKLING_CONTROL_TOKENS,
+     INKLING_SPECIAL_TOKEN_IDS,
+@@ -47,6 +49,52 @@ class InklingDetector(BaseFormatDetector):
+         self._stream_call_index = 0
+         self._raw_passthrough = False
+ 
++    @classmethod
++    def tool_choice_none_structural_tag(cls) -> StructuralTag:
++        """Every model message must open with a thinking or text kind.
++
++        A call is decided at the header: ``<|message_model|>`` followed by a
++        tool name. A tool-heavy context with its tools stripped still draws
++        calls, which reach the client as raw markup, and banning only the
++        invoke kinds leaves a headed message the parser drops.
++        """
++        ids = INKLING_SPECIAL_TOKEN_IDS
++        invoke = [ids[CONTENT_INVOKE_TOOL_JSON], ids[CONTENT_INVOKE_TOOL_TEXT]]
++        return StructuralTag.model_validate(
++            {
++                "type": "structural_tag",
++                "format": {
++                    "type": "token_triggered_tags",
++                    "trigger_tokens": [ids[MESSAGE_MODEL]],
++                    "exclude_tokens": invoke,
++                    "tags": [
++                        {
++                            "type": "tag",
++                            "begin": {"type": "token", "token": ids[MESSAGE_MODEL]},
++                            "content": {
++                                "type": "sequence",
++                                "elements": [
++                                    {
++                                        "type": "or",
++                                        "elements": [
++                                            {"type": "token", "token": ids[CONTENT_THINKING]},
++                                            {"type": "token", "token": ids[CONTENT_TEXT]},
++                                        ],
++                                    },
++                                    {
++                                        "type": "any_tokens",
++                                        "exclude_tokens": [ids[END_MESSAGE], ids[MESSAGE_MODEL]]
++                                        + invoke,
++                                    },
++                                ],
++                            },
++                            "end": {"type": "token", "token": ids[END_MESSAGE]},
++                        }
++                    ],
++                },
++            }
++        )
++
+     def has_tool_call(self, text: str) -> bool:
+         return self.bot_token in text or CONTENT_INVOKE_TOOL_TEXT in text
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1816,22 +1816,27 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+     def _tools_kept_under_tool_choice_none(
+         self, request: ChatCompletionRequest
+-    ) -> Optional[list[dict]]:
+-        """The tools to render for a tool_choice "none" request, or None to drop them.
+-
+-        Kept tools hold the prompt on the cached conversation's prefix; the
+-        format's call opener is banned through logit_bias so no call starts.
+-        Tool-call parsing stays off, as upstream does for "none".
++    ) -> tuple[Optional[list[dict]], Optional[tuple]]:
++        """The tools to render for a tool_choice "none" request (None drops them)
++        and the constraint to sample under (None for none).
++
++        Kept tools hold the prompt on the cached conversation's prefix. A format
++        whose call is decided at a message header (Inkling) gives a structural tag
++        that rules calls out; otherwise the call opener is banned through
++        logit_bias. Tool-call parsing stays off, as upstream does for "none".
+         """
+         if not (_TOOL_CHOICE_NONE_KEEPS_TOOLS and self.tool_call_parser):
+-            return None
++            return None, None
+         detector_class = FunctionCallParser.ToolCallParserEnum.get(
+             self.tool_call_parser
+         )
+         if detector_class is None or issubclass(
+             detector_class, ResponseTemplateToolDetector
+         ):
+-            return None
++            return None, None
++        none_tag = detector_class.tool_choice_none_structural_tag()
++        if none_tag is not None:
++            return [item.model_dump() for item in request.tools], ("structural_tag", none_tag)
+         if self.tool_call_parser not in self._tool_call_opener_cache:
+             detector = FunctionCallParser(
+                 [], self.tool_call_parser, tokenizer=self.tokenizer_manager.tokenizer
+@@ -1841,12 +1846,12 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+         opener_ids = self._tool_call_opener_cache[self.tool_call_parser]
+         if not opener_ids:
+-            return None
++            return None, None
+         bias = dict(request.logit_bias or {})
+         for token_id in opener_ids:
+             bias[str(token_id)] = _TOOL_CALL_OPENER_BIAS
+         request.logit_bias = bias
+-        return [item.model_dump() for item in request.tools]
++        return [item.model_dump() for item in request.tools], None
+ 
+     def _requires_response_template_detokenization(
+         self, request: ChatCompletionRequest
+@@ -1931,7 +1936,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         tool_call_stop = None
+         required_parsed_natively = glm_constraint
+         if effective_tools and request.tool_choice == "none" and request.tools:
+-            tools = self._tools_kept_under_tool_choice_none(request)
++            tools, none_constraint = self._tools_kept_under_tool_choice_none(request)
++            if none_constraint is not None:
++                tool_call_constraint = none_constraint
+         if effective_tools and request.tool_choice != "none":
+             request.skip_special_tokens = False
+             if not isinstance(request.tool_choice, str):
