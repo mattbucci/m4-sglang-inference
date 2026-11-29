@@ -30,6 +30,10 @@
 # generation_config.json (patch 041). The server fills them into the chat
 # request fields a client leaves unset; a checkpoint that ships the file
 # keeps its own. SAMPLING_FALLBACK= (empty) leaves the OpenAI defaults.
+#
+# TEMPLATE_KWARGS: JSON chat-template kwargs the server applies to every request
+# (--default-chat-template-kwargs); a request's own kwargs win key by key.
+# TEMPLATE_KWARGS= (empty) passes none.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,6 +70,12 @@ CHUNKED="${CHUNKED:-4096}"
 # Generation config of the Qwen3 and Qwen3.5 base models (Qwen/Qwen3-32B,
 # Qwen/Qwen3-30B-A3B, Qwen/Qwen3.5-27B), for conversions that dropped it.
 QWEN3_SAMPLING='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}'
+# Qwen3.6/3.8 templates drop the think block of every assistant turn before the
+# last user message unless this is set, so a new user message (an agent's handoff
+# or a typed follow-up) re-renders the whole agentic history and misses the cache:
+# 55K-token handoff on qwen36, 120 s to the first token without it, 1.3 s with it
+# (benchmarks/session-endurance/tool-choice-none-handoff-2026-11-28.json).
+PRESERVE_THINKING='{"preserve_thinking": true}'
 CHAT_TEMPLATE=""
 REASONING=""
 WARMUP=""
@@ -316,6 +326,7 @@ apply_preset() {
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             CTX=32768; MAX_RUNNING=1; CHUNKED=4096
             REASONING="--reasoning-parser qwen3"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder"
             WARMUP="--skip-server-warmup"
             ;;
@@ -334,6 +345,7 @@ apply_preset() {
             # "completeMemory() prepare count underflow", macOS 26.2).
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
             REASONING="--reasoning-parser qwen3"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder"
             WARMUP="--skip-server-warmup"
             ;;
@@ -570,6 +582,7 @@ CMD=(python3 -m sglang.launch_server
 [[ -n "$WARMUP" ]] && CMD+=($WARMUP)
 [[ -n "$AUX_SLOTS" && "$HYBRID_AUX" == 1 ]] && CMD+=(--max-mamba-cache-size "$AUX_SLOTS")
 [[ -n "${SAMPLING_FALLBACK:-}" ]] && CMD+=(--sampling-defaults-fallback "$SAMPLING_FALLBACK")
+[[ -n "${TEMPLATE_KWARGS:-}" ]] && CMD+=(--default-chat-template-kwargs "$TEMPLATE_KWARGS")
 # Hybrid presets keep the pipelined (overlap) decode loop under the radix
 # cache (patch 028): 5-25 % more decode tok/s than the normal loop, with a
 # finish-time checkpoint that resumes bit-equal to it on every preset

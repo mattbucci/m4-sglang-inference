@@ -39,6 +39,14 @@ across all 12 ecosystems in the 26-instance test set.**
   9–10 h where qwen36's took 87 min at 13 vs 57 tok/s decode
   (`evals/swebench/runs/{qwopus38-27b-coder-flash,qwen38-27b-community}-26inst-sealed-2026-11-02/`;
   both exports await Docker scoring).
+- **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
+  (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
+  keeps the tools in that prompt, and the `qwen36` / `qwen36-27b` presets pass
+  `preserve_thinking`, without which the handoff's user message re-renders every agent turn:
+  a 55K-token handoff on qwen36 reaches its first token in 1.3 s instead of 120 s, 6/6
+  handoffs structured
+  ([receipt](../benchmarks/session-endurance/tool-choice-none-handoff-2026-11-28.json)). A
+  typed follow-up in an interactive omp session goes through the same template path.
 - **Calibration:** the engagement-to-resolve gap is the model characterization. qwen36
   patches look right (correct file, valid syntax, usually no regressions) but miss the
   semantic intent in most cases. Trust it for first-pass exploration; verify with tests.
