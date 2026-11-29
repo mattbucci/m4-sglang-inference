@@ -8,7 +8,7 @@ work is not queued here; it lives in [GitHub issues](https://github.com/mattbucc
 | M4-E | [In-house qwen36 MLX 4-bit with exclusions](07-qwen36-inhouse-mlx4bit-exclusions.md) | Ties the community 4-bit build on teacher-forced NLL and KL to the 8-bit reference, so it is opt-in via `MODEL=` and the community build is the default (`docs/quality.md`). |
 | M4-P | [MLX decode micro-experiments](11-mlx-decode-micro-experiments.md) | Patches 029 to 035 and 040 and `MLX_MAX_MB_PER_BUFFER=200`; fused decode launches are on in `qwen36` (`patches/README.md`). Open levers: issues #25, #27, #28, #29. |
 | M4-F | [Flint against the published M4 Pro engines](12-flint-published-parity.md) | Patches 036 to 039; decode is 78 to 84 % of Kapitsa through 128K and ahead of rec at 128K (`docs/flint.md`, `docs/performance-ceiling.md`). Open lever: issue #26. |
-| M4-Q | [Inkling-2-Mini DSpark on the MLX native-cache path](13-inkling2-dspark-mlx.md) | v1 landed opt-in (patch 046): 3 drafts read 36.3 against 32.0 tok/s greedy, 32.4 against 31.1 sampled; each extra verify row reads more experts on this MoE. Open (issue #39): a verify-shape expert kernel and a cheaper draft. |
+| M4-Q | [Inkling-2-Mini DSpark on the MLX native-cache path](13-inkling2-dspark-mlx.md) | Done (patches 046-047): DSpark is the `inkling2` default; with verify-shape kernels it beats plain decode at every depth (30.6 to 42.3 tok/s at 1K, 16.9 to 20.8 at 131K). |
 
 The box serves one model at a time, so any spec that needs a server needs an exclusive
 serving window.

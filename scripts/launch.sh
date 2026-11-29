@@ -394,9 +394,13 @@ apply_preset() {
             # cache mode), so one request at a time and no radix cache; text only
             # (the Inkling 2 image processor is not ported). Thinking is always on;
             # its switch is reasoning_effort ("none" to "max", default 0.9).
-            # DSpark draft (patch 046), opt-in: SGLANG_MLX_DSPARK_DRAFT=<snapshot of
-            # intuit/Inkling-2-Mini-dspark> SGLANG_MLX_DSPARK_DRAFTS=3 reads 36.3
-            # against 32.0 tok/s greedy and 32.4 against 31.1 sampled.
+            # DSpark draft (patches 046-047): intuit/Inkling-2-Mini-dspark, three drafts
+            # per verify forward (each extra verify row reads more experts on this
+            # MoE); greedy decode 30.6 -> 42.3 tok/s at 1K, 16.9 -> 20.8 at 131K
+            # (benchmarks/dspark/). DSPARK_DRAFT= (empty) runs without it; a local
+            # directory with mtp.safetensors + config.json also works.
+            DSPARK_DRAFT="${DSPARK_DRAFT-intuit/Inkling-2-Mini-dspark}"
+            export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
             CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
@@ -533,6 +537,16 @@ CHAT_TEMPLATE=$(eval echo "$CHAT_TEMPLATE")
 # --- Setup environment ---
 activate_venv
 setup_mlx_env
+
+# DSpark draft: resolve a repo id to its cached snapshot (fetched once, ~0.6 GB).
+if [[ -n "${DSPARK_DRAFT:-}" && -z "${SGLANG_MLX_DSPARK_DRAFT:-}" ]]; then
+    if [[ -d "$DSPARK_DRAFT" ]]; then
+        SGLANG_MLX_DSPARK_DRAFT="$DSPARK_DRAFT"
+    else
+        SGLANG_MLX_DSPARK_DRAFT=$(python3 -c 'import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], allow_patterns=["mtp.safetensors", "config.json"]))' "$DSPARK_DRAFT")
+    fi
+    export SGLANG_MLX_DSPARK_DRAFT
+fi
 
 # Check memory pressure before launching large models
 MEM_GB=$(get_memory_gb)

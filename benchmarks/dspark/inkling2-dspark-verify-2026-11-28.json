@@ -1,0 +1,115 @@
+{
+ "what": "Inkling-2-Mini DSpark verification at depth: verify-shape kernels (patch 047) and plain vs DSpark decode to 131K",
+ "date": "2026-11-28",
+ "target_forward_ms_by_rows": {
+  "experts_kernel_only_relative_attention": {
+   "1024": {
+    "1": 35.7,
+    "2": 48.4,
+    "4": 60.6,
+    "8": 89.4
+   },
+   "32768": {
+    "1": 43.6,
+    "2": 87.7,
+    "4": 101.5,
+    "8": 123.5
+   },
+   "65536": {
+    "1": 52.8,
+    "2": 126.0,
+    "4": 140.8,
+    "8": 167.9
+   },
+   "131072": {
+    "1": 62.5,
+    "2": 208.3,
+    "4": 221.4,
+    "8": 246.9
+   }
+  },
+  "experts_kernel_plus_split_kv_verify_attention": {
+   "1024": {
+    "1": 34.0,
+    "2": 42.1,
+    "4": 58.6,
+    "8": 93.1
+   },
+   "32768": {
+    "1": 41.3,
+    "2": 48.2,
+    "4": 67.1,
+    "8": 111.4
+   },
+   "65536": {
+    "1": 45.9,
+    "2": 56.1,
+    "4": 83.7,
+    "8": 132.4
+   },
+   "131072": {
+    "1": 67.3,
+    "2": 68.3,
+    "4": 101.7,
+    "8": 184.0
+   }
+  },
+  "note": "raw mlx-lm forwards on the inkling2 env, rewound between runs; context prefilled in 2,048-token chunks"
+ },
+ "expert_kernel": "bit-exact with gather_qmm on the real NVFP4 stacks for 2-16 rows (scripts/eval/test_inkling2_verify_experts_unit.py); one row stays on gather_qmm (kernel 35.8 vs 34.3 ms there)",
+ "verify_attention": "matches mlx-lm's float32 reference as closely as its relative_attention kernel at 4K/33K keys and 1024-key windows (scripts/eval/test_inkling2_verify_attention_unit.py)",
+ "server_decode_256_greedy_tokens_by_prompt_tokens": {
+  "37726": {
+   "plain": {
+    "decode_tok_s": 26.44,
+    "ttft_s": 103.1
+   },
+   "dspark": {
+    "decode_tok_s": 28.12,
+    "ttft_s": 99.9
+   }
+  },
+  "80282": {
+   "plain": {
+    "decode_tok_s": 21.38,
+    "ttft_s": 247.1
+   },
+   "dspark": {
+    "decode_tok_s": 28.22,
+    "ttft_s": 243.5
+   }
+  },
+  "130838": {
+   "plain": {
+    "decode_tok_s": 16.94,
+    "ttft_s": 468.3
+   },
+   "dspark": {
+    "decode_tok_s": 20.84,
+    "ttft_s": 466.8
+   }
+  }
+ },
+ "server_drafted_tokens_kept_dspark": [
+  "255 tokens from 117 drafting, 0 replay-only and 0 ordinary forwards, 138 of 349 drafted tokens kept, 0 rows replayed",
+  "255 tokens from 97 drafting, 0 replay-only and 0 ordinary forwards, 158 of 291 drafted tokens kept, 0 rows replayed",
+  "255 tokens from 109 drafting, 0 replay-only and 0 ordinary forwards, 146 of 325 drafted tokens kept, 0 rows replayed"
+ ],
+ "server_decode_1k_sweep_with_expert_kernel_and_faster_draft": {
+  "3": 42.26,
+  "4": 40.05,
+  "5": 37.38,
+  "plain": 30.63
+ },
+ "draft_ms_7_proposals": {
+  "before": 10.2,
+  "after": 8.4
+ },
+ "gates_shipped_config": {
+  "validator": "3/3",
+  "thinking": "VERIFIED",
+  "codegen": "8/8 at 2048 tokens",
+  "defaults": "8/8"
+ },
+ "cross_rig_reference": "3090 a974ebb: same intuit draft as the inkling2-mini default, 64.9/62.2/54.2/46.8 -> 199.7/111.4/95.4/83.6 tok/s at 1K/32K/131K/250K"
+}

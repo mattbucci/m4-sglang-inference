@@ -67,24 +67,26 @@ validator 3/3, thinking VERIFIED, codegen 8/8 (2,048-token cap), defaults 8/8, g
 with the plain arm, and the sampled agentic turns' text distribution unchanged (patch 040's
 acceptance rule).
 
-## Results (v1, patch 046)
+## Results (patches 046 and 047)
 
-- Acceptance outside the server: intuit draft accept length 4.06 (vLLM H200 4.36), bundled 3.26 (3.81); a draft
-  block costs 10.2 ms.
-- Target forward cost on this MoE grows with verify rows: 34.0 / 51.9 / 68.6 / 100.2 ms for 1 / 2 / 4 / 8 rows at
-  1K, because each extra row reads more distinct experts. Short drafts win.
+- Acceptance outside the server: intuit draft accept length 4.06 (vLLM H200 4.36), bundled 3.26 (3.81); a block
+  of seven proposals costs 8.4 ms (8-bit folded Markov matrix, compiled Markov step).
 - Rollback: the oMLX bounded sliding state is not needed. After a multi-row update mlx-lm's rotating window holds
   its newest window - 1 old rows plus the new rows, so its tail cuts exactly; the conv state is cut from the window
   the layer computed (recorded by the tap capture); full-attention KV lowers its offset. Replaying the kept rows
-  instead cost more than it saved (26.7 tok/s at 3 drafts).
-- Server, greedy 256-token decode: 36.3 tok/s with 3 drafts against 32.0 plain (+13 %); 33.6 / 31.5 / 29.0 with
-  4 / 5 / 7. Sampled as omp sends it (temperature 1.0): 32.4 against 31.1. Gates pass with the draft on.
-- Receipt: `benchmarks/dspark/inkling2-dspark-2026-11-28.json`.
+  instead was slower than plain decode.
+- Verification at depth: a verify block ran prefill-shaped paths (per-pair expert gathers, mlx-lm's
+  `relative_attention`), so 1 / 2 / 4 rows took 62.5 / 208.3 / 221.4 ms at 128K and drafting lost past ~32K, as
+  the sister rigs found. Patch 047 (expert-order NVFP4 gathers, split-KV attention per row, both from oMLX) brings
+  that to 67.3 / 68.3 / 101.7 ms.
+- Served, 256 greedy tokens, plain against DSpark (3 drafts): 30.6 against 42.3 tok/s at 1K, 26.4 against 28.1 at
+  37.7K, 21.4 against 28.2 at 80.3K, 16.9 against 20.8 at 130.8K. Gates pass with the draft on. The `inkling2`
+  preset ships it.
+- Receipts: `benchmarks/dspark/`.
 
 ## Disposition
 
-v1 landed opt-in (patch 046). Open levers: a verify-shape expert kernel so a several-row verify reads each expert
-once (oMLX `verify_experts.py`, which also speeds one-row decode), and a cheaper draft (compile the block, quantise
-the Markov matrix). [Issue #39](https://github.com/mattbucci/m4-sglang-inference/issues/39); the rest of the
-native-cache gaps (radix cache, image input, batched decode):
-[issue #40](https://github.com/mattbucci/m4-sglang-inference/issues/40).
+Done: DSpark is the `inkling2` default and decodes faster than plain at every depth measured (1K to 131K).
+Remaining levers, not blocking: row-exact projections so greedy verify text equals the one-row path bit for bit,
+and an eight-row verify cheap enough for longer drafts. The rest of the native-cache gaps (radix cache, image
+input, batched decode): [issue #40](https://github.com/mattbucci/m4-sglang-inference/issues/40).
