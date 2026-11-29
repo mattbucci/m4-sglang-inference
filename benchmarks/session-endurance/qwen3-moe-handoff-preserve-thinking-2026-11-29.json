@@ -1,0 +1,34 @@
+{
+ "what": "omp handoff (tool_choice none) on qwen3-moe after an agent run whose turns carry reasoning: preset template with preserve_thinking (issue #38) against the checkpoint's own behaviour",
+ "date": "2026-11-29",
+ "server": "qwen3-moe preset, radix cache on",
+ "session": "evals/swebench/runs/qwen36-omp-final-26inst-2026-11-12/sessions/pydata__xarray-3364/2026-11-13T05-35-32-174Z_01a1d367-694e-70fa-a79d-362c794af2a3.jsonl",
+ "reasoning_fill": "I should check the relevant code before changing anything.",
+ "preserve_thinking": {
+  "conversation_tokens": 16809,
+  "handoff_prompt_tokens": 17119,
+  "handoff_ttft_s": 1.33,
+  "handoff_cached_tokens": "16,807 of 17,119 (server log #cached-token)",
+  "handoff_tally_2_samples_2048_tokens": {
+   "structured": 2,
+   "markup": 0,
+   "loop": 0,
+   "empty": 0,
+   "length": 0
+  }
+ },
+ "checkpoint_template_behaviour (TEMPLATE_KWARGS empty)": {
+  "conversation_tokens": 16809,
+  "handoff_prompt_tokens": 16657,
+  "handoff_ttft_s": 34.68,
+  "handoff_cached_tokens": "the reasoning of every assistant turn is dropped and the handoff re-prefills",
+  "handoff_tally_2_samples_2048_tokens": {
+   "structured": 2,
+   "markup": 0,
+   "loop": 0,
+   "empty": 0,
+   "length": 0
+  }
+ },
+ "note": "the session was recorded with thinking off, so --fill-reasoning gives each assistant turn a reasoning line; without it both arms reuse the same prefix (16,639 cached) because there is no reasoning to drop"
+}

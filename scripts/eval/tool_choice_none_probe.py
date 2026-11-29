@@ -148,6 +148,9 @@ def main():
     ap.add_argument("--chat-template-kwargs", default="{}",
                     help='JSON sent on every request, e.g. {"preserve_thinking": true}')
     ap.add_argument("--extra", default="{}", help='JSON merged into the handoff requests, e.g. {"temperature": 0.7}')
+    ap.add_argument("--fill-reasoning", default="",
+                    help="reasoning text given to every assistant turn that has none (a session recorded "
+                         "with thinking off carries no reasoning for a template to drop)")
     ap.add_argument("--tag", default="")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -156,6 +159,10 @@ def main():
 
     model = json.load(urllib.request.urlopen(f"http://127.0.0.1:{a.port}/v1/models"))["data"][0]["id"]
     rest, names = load_messages(Path(a.session))
+    if a.fill_reasoning:
+        for m in rest:
+            if m["role"] == "assistant" and not m.get("reasoning_content"):
+                m["reasoning_content"] = a.fill_reasoning
     schema = {"type": "object", "properties": {"command": {"type": "string"}, "path": {"type": "string"},
                                                "pattern": {"type": "string"}, "content": {"type": "string"}}}
     tools = [{"type": "function", "function": {"name": n, "description": f"The {n} tool.", "parameters": schema}}
@@ -166,7 +173,8 @@ def main():
     conv, n_conv = cut_to_tokens(a.port, model, base, rest, tools, a.tokens)
     msgs = base + conv
     handoff = msgs + [{"role": "user", "content": Path(a.handoff_prompt).read_text()}]
-    rec = {"tag": a.tag, "model": model, "chat_template_kwargs": CTK, "session": a.session, "messages": len(msgs), "tools": len(tools),
+    rec = {"tag": a.tag, "model": model, "chat_template_kwargs": CTK, "fill_reasoning": a.fill_reasoning,
+           "session": a.session, "messages": len(msgs), "tools": len(tools),
            "conversation_tokens": n_conv}
     print(f"{model}: {len(msgs)} messages, {len(tools)} tools, {n_conv} conversation tokens", flush=True)
 
