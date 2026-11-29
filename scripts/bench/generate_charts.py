@@ -95,8 +95,7 @@ MODELS = {
     "qwen36": _model(
         "Qwen3.6-35B-A3B 4-bit (MoE + DeltaNet)", "moe", "4bit", "blue", "o", baseline="qwen36",
         cold=[f"{_FLINT}/quiet-rearm/q36-deep-preset-a.json", f"{_FLINT}/quiet-rearm/q36-deep-preset-b.json"],
-        streams=[f"{_RERUN}/qwen36.streams-p1.json", f"{_RERUN}/qwen36.streams-p2.json"],
-        results="qwen36-35b-a3b-4bit"),
+        streams=[f"{_RERUN}/qwen36.streams-p1.json", f"{_RERUN}/qwen36.streams-p2.json"]),
     "coder-30b": _model("Coder-30B-A3B 4-bit DWQ (MoE)", "moe", "4bit", "green", "^",
                         baseline="coder-30b", results="coder-30b-4bit", cold=[f"{_RERUN}/coder.json"],
                         streams=[f"{_RERUN}/coder.streams-p1.json", f"{_RERUN}/coder.streams-p2.json"]),
@@ -117,7 +116,7 @@ MODELS = {
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",
-                       baseline="devstral", results="devstral-24b-4bit",
+                       baseline="devstral",
         streams=[f"{_STAGEB}/ab-devstral-base-a.streams.json", f"{_STAGEB}/ab-devstral-base-b.streams.json"]),
     "qwen36-27b": _model(
         "Qwen3.6-27B 4-bit (DeltaNet)", "dense", "4bit", "blue", "P", baseline="qwen36-27b",
