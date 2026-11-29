@@ -1,0 +1,690 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
+@@ -0,0 +1,429 @@
++"""Inkling 2 DSpark block drafter for the MLX native-cache path.
++
++Ported from oMLX (jundot/omlx, Apache-2.0): the draft model of
++``omlx/patches/inkling2/dspark.py`` and the one-request case of the block
++forward in ``omlx/speculative/dflash/drafter.py``.
++
++The draft reads four taps of the target per committed position: the partial
++attention-residual sums entering layer visits ``target_layer_ids[:-1]`` (a
++looped core counts every pass as a visit) and the final-norm output. Each draft
++layer mixes the taps with its own softmax weights and projects them to context
++K/V. A block is the newest token (the anchor) plus ``block_size - 1`` mask
++rows; it attends to the newest ``sliding_window_size - 1`` context positions and
++to itself in both directions, and the mask rows propose through the target's
++LM head plus an RNN Markov bias, left to right.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import sys
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++
++logger = logging.getLogger(__name__)
++
++DRAFT_FILENAME = "mtp.safetensors"
++# Draft projections run as 8-bit affine, as in oMLX: every cycle reads them all,
++# and the target verifies every proposal, so only proposal quality is at stake.
++_DRAFT_QUANT = {"group_size": 64, "bits": 8}
++
++
++class DSparkConfig:
++    """``mtp_config`` plus the target fields the draft needs."""
++
++    def __init__(self, config: dict):
++        text, mtp = config["text_config"], config["mtp_config"]
++        if mtp.get("q_bias") or mtp.get("o_bias"):
++            raise ValueError("DSpark draft with projection biases is not supported")
++        if mtp.get("markov_head_type") != "rnn_hidden":
++            raise ValueError(f"unsupported Markov head {mtp.get('markov_head_type')!r}")
++        self.hidden_size = int(mtp["hidden_size"])
++        self.num_hidden_layers = int(mtp["num_hidden_layers"])
++        self.num_attention_heads = int(mtp["num_attention_heads"])
++        self.num_key_value_heads = int(mtp["num_key_value_heads"])
++        self.head_dim = int(mtp["head_dim"])
++        self.intermediate_size = int(mtp["intermediate_size"])
++        self.rms_norm_eps = float(mtp.get("rms_norm_eps", 1e-6))
++        self.rope_theta = float(mtp.get("rope_theta", 1e6))
++        self.sliding_window = int(mtp["sliding_window_size"])
++        self.block_size = int(mtp["block_size"])
++        self.markov_rank = int(mtp["markov_rank"])
++        self.target_layer_ids = [int(i) for i in mtp["target_layer_ids"]]
++        self.vocab_size = int(text["vocab_size"])
++        self.unpadded_vocab_size = int(text.get("unpadded_vocab_size") or self.vocab_size)
++        self.final_logit_softcapping = float(text.get("final_logit_softcapping") or 0.0)
++
++    @property
++    def context_positions(self) -> int:
++        """Context positions every draft layer sees: the newest window - 1."""
++        return self.sliding_window - 1
++
++
++def _mix_rmsnorm(context: mx.array, alpha: mx.array, weight: mx.array, eps: float):
++    """Softmax-weighted sum of the taps, RMS-normalised; ``context`` is ``[1, n, T*H]``."""
++    b, n, width = context.shape
++    taps = alpha.shape[0]
++    x = context.reshape(b, n, taps, width // taps).astype(mx.float32)
++    mixed = mx.sum(x * alpha.astype(mx.float32)[:, None], axis=2)
++    return mx.fast.rms_norm(mixed, weight.astype(mx.float32), eps).astype(context.dtype)
++
++
++class DraftAttention(nn.Module):
++    def __init__(self, cfg: DSparkConfig):
++        super().__init__()
++        h, hd = cfg.hidden_size, cfg.head_dim
++        self.n_heads, self.n_kv_heads, self.head_dim = (
++            cfg.num_attention_heads,
++            cfg.num_key_value_heads,
++            hd,
++        )
++        self.scale = hd**-0.5
++        self.q_proj = nn.Linear(h, self.n_heads * hd, bias=False)
++        self.k_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.v_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.o_proj = nn.Linear(self.n_heads * hd, h, bias=False)
++        self.k_proj_ctx = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.v_proj_ctx = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.q_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++        self.k_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++        self.k_norm_ctx = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++
++
++class DraftMLP(nn.Module):
++    def __init__(self, hidden: int, inter: int):
++        super().__init__()
++        self.gate_proj = nn.Linear(hidden, inter, bias=False)
++        self.up_proj = nn.Linear(hidden, inter, bias=False)
++        self.down_proj = nn.Linear(inter, hidden, bias=False)
++
++    def __call__(self, x):
++        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
++
++
++class DraftLayer(nn.Module):
++    def __init__(self, cfg: DSparkConfig):
++        super().__init__()
++        h = cfg.hidden_size
++        self.self_attn = DraftAttention(cfg)
++        self.mlp = DraftMLP(h, cfg.intermediate_size)
++        self.input_layernorm = nn.RMSNorm(h, eps=cfg.rms_norm_eps)
++        self.post_attention_layernorm = nn.RMSNorm(h, eps=cfg.rms_norm_eps)
++        self.dflare_norm = nn.RMSNorm(h, eps=cfg.rms_norm_eps)
++
++
++class MarkovHead(nn.Module):
++    """RNN Markov head: a per-step bias over the vocabulary, ``lm_head(hidden_out(latent))``.
++
++    ``lm_head @ hidden_out`` is folded once at bind time into a ``[V, rank]``
++    matrix, so a step reads that instead of the full LM head.
++    """
++
++    def __init__(self, cfg: DSparkConfig):
++        super().__init__()
++        r, h = cfg.markov_rank, cfg.hidden_size
++        self.rank = r
++        self.markov_w1 = nn.Embedding(cfg.vocab_size, r)
++        self.rnn_proj = nn.Linear(2 * r + 2 * h, 3 * r, bias=True)
++        self.hidden_out = nn.Linear(r, h, bias=True)
++        self.dflare_norm = nn.RMSNorm(h, eps=cfg.rms_norm_eps)
++        self._eps = cfg.rms_norm_eps
++        self._softcap = cfg.final_logit_softcapping
++        self._vocab_bias = (
++            mx.where(mx.arange(cfg.vocab_size) < cfg.unpadded_vocab_size, 0.0, -mx.inf).astype(
++                mx.float32
++            )
++            if cfg.unpadded_vocab_size < cfg.vocab_size
++            else None
++        )
++        self._fold_weight = None
++        self._fold_bias = None
++
++    def fold(self, lm_head: nn.Module) -> None:
++        """Fold the target LM head into the latent projection, a chunk at a time."""
++        quantized = isinstance(lm_head, nn.QuantizedLinear)
++        proj = self.hidden_out.weight.astype(mx.float32)
++        bias = self.hidden_out.bias.astype(mx.float32)
++        packed_biases = lm_head.get("biases") if quantized else None
++        rows, biases = [], []
++        for start in range(0, lm_head.weight.shape[0], 16384):
++            chunk = slice(start, start + 16384)
++            head = lm_head.weight[chunk]
++            if quantized:
++                head = mx.dequantize(
++                    head,
++                    lm_head.scales[chunk],
++                    None if packed_biases is None else packed_biases[chunk],
++                    lm_head.group_size,
++                    lm_head.bits,
++                    mode=getattr(lm_head, "mode", "affine"),
++                )
++            head = head.astype(mx.float32)
++            rows.append((head @ proj).astype(mx.bfloat16))
++            biases.append((head @ bias).astype(mx.bfloat16))
++            mx.eval(rows[-1], biases[-1])
++        self._fold_weight = mx.concatenate(rows, axis=0)
++        self._fold_bias = mx.concatenate(biases, axis=0)
++        mx.eval(self._fold_weight, self._fold_bias)
++
++    def propose(
++        self,
++        base_logits: mx.array,
++        draft_hidden: mx.array,
++        newest_context: mx.array,
++        alpha: mx.array,
++        anchor: mx.array,
++    ) -> list[mx.array]:
++        """Greedy proposals for the mask rows, left to right; each is a lazy ``(1,)``."""
++        dtype = draft_hidden.dtype
++        rows_f = _mix_rmsnorm(newest_context, alpha, self.dflare_norm.weight, self._eps)[0]
++        state = mx.zeros((1, self.rank), dtype=dtype)
++        prev = anchor.reshape(-1)
++        r = self.rank
++        out = []
++        for step in range(base_logits.shape[1]):
++            inputs = mx.concatenate(
++                [
++                    state,
++                    self.markov_w1(prev).astype(dtype),
++                    draft_hidden[:, step].astype(dtype),
++                    rows_f.astype(dtype),
++                ],
++                axis=-1,
++            )
++            proj = self.rnn_proj(inputs).astype(mx.float32)
++            gate = mx.sigmoid(proj[:, :r]).astype(dtype)
++            state = (gate * state).astype(dtype) + (
++                (1.0 - gate) * mx.tanh(proj[:, r : 2 * r]).astype(dtype)
++            ).astype(dtype)
++            latent = mx.tanh(proj[:, 2 * r :]).astype(dtype)
++            logits = base_logits[:, step].astype(mx.float32) + (
++                latent @ self._fold_weight.T + self._fold_bias
++            ).astype(mx.float32)
++            if self._softcap:
++                logits = mx.tanh(logits / self._softcap) * self._softcap
++            if self._vocab_bias is not None:
++                logits = logits + self._vocab_bias
++            prev = mx.argmax(logits, axis=-1)
++            out.append(prev)
++        return out
++
++
++class DSparkModel(nn.Module):
++    def __init__(self, cfg: DSparkConfig):
++        super().__init__()
++        self.config = cfg
++        self.layers = [DraftLayer(cfg) for _ in range(cfg.num_hidden_layers)]
++        self.norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.mask_embed = mx.zeros((cfg.hidden_size,))
++        self.fuse_weight = mx.zeros((cfg.num_hidden_layers + 1, len(cfg.target_layer_ids)))
++        self.markov_head = MarkovHead(cfg)
++        self.rope = nn.RoPE(cfg.head_dim, traditional=False, base=cfg.rope_theta)
++        self._embed = None
++        self._lm_head = None
++        self._alphas = None
++
++    def bind(self, target: nn.Module) -> "DSparkModel":
++        """Share the target's normalised embedding and LM head."""
++        language_model = target.model.language_model
++        self._embed = language_model.embed
++        self._lm_head = target.lm_head
++        self._alphas = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(
++            mx.bfloat16
++        )
++        self.markov_head.fold(target.lm_head)
++        mx.eval(self._alphas)
++        return self
++
++    def project_context(self, taps: mx.array, start: int) -> list[tuple[mx.array, mx.array]]:
++        """Per draft layer, context K/V ``[1, kv_heads, n, head_dim]`` for taps at ``start``."""
++        out = []
++        for index, layer in enumerate(self.layers):
++            attn = layer.self_attn
++            mixed = _mix_rmsnorm(
++                taps, self._alphas[index], layer.dflare_norm.weight, self.config.rms_norm_eps
++            )
++            n = taps.shape[1]
++            keys = attn.k_norm_ctx(
++                attn.k_proj_ctx(mixed).reshape(1, n, attn.n_kv_heads, attn.head_dim)
++            ).transpose(0, 2, 1, 3)
++            values = attn.v_proj_ctx(mixed).reshape(1, n, attn.n_kv_heads, attn.head_dim)
++            out.append((self.rope(keys, offset=start), values.transpose(0, 2, 1, 3)))
++        return out
++
++    def draft(
++        self,
++        anchor: int,
++        position: int,
++        context: list[tuple[mx.array, mx.array]],
++        newest_taps: mx.array,
++    ) -> list[mx.array]:
++        """Proposals for the ``block_size - 1`` positions after ``anchor`` at ``position``."""
++        cfg = self.config
++        block = cfg.block_size
++        anchor_arr = mx.array([anchor], dtype=mx.int32)
++        h = self._embed(anchor_arr[None])
++        h = mx.concatenate(
++            [h, mx.broadcast_to(self.mask_embed.astype(h.dtype), (1, block - 1, h.shape[-1]))],
++            axis=1,
++        )
++        for layer, (ctx_keys, ctx_values) in zip(self.layers, context):
++            attn = layer.self_attn
++            residual = h
++            x = layer.input_layernorm(h)
++            queries = attn.q_norm(
++                attn.q_proj(x).reshape(1, block, attn.n_heads, attn.head_dim)
++            ).transpose(0, 2, 1, 3)
++            keys = attn.k_norm(
++                attn.k_proj(x).reshape(1, block, attn.n_kv_heads, attn.head_dim)
++            ).transpose(0, 2, 1, 3)
++            values = attn.v_proj(x).reshape(1, block, attn.n_kv_heads, attn.head_dim).transpose(
++                0, 2, 1, 3
++            )
++            queries = self.rope(queries, offset=position)
++            keys = self.rope(keys, offset=position)
++            keys = mx.concatenate([ctx_keys, keys], axis=2)
++            values = mx.concatenate([ctx_values, values], axis=2)
++            # Non-causal: every block row sees all kept context and the whole block.
++            attended = mx.fast.scaled_dot_product_attention(
++                queries, keys, values, scale=attn.scale
++            )
++            attended = attended.transpose(0, 2, 1, 3).reshape(1, block, -1)
++            h = residual + attn.o_proj(attended)
++            h = h + layer.mlp(layer.post_attention_layernorm(h))
++        draft_hidden = self.norm(h)[:, 1:]
++        base_logits = self._lm_head(draft_hidden)
++        return self.markov_head.propose(
++            base_logits, draft_hidden, newest_taps, self._alphas[-1], anchor_arr
++        )
++
++
++def load_dspark(draft_dir: str | Path, target: nn.Module) -> DSparkModel:
++    """Load ``<draft_dir>/mtp.safetensors`` (config from ``<draft_dir>/config.json``) and bind it."""
++    path = Path(draft_dir)
++    cfg = DSparkConfig(json.loads((path / "config.json").read_text()))
++    model = DSparkModel(cfg)
++    model.load_weights(list(mx.load(str(path / DRAFT_FILENAME)).items()), strict=True)
++    nn.quantize(
++        model,
++        **_DRAFT_QUANT,
++        class_predicate=lambda p, m: isinstance(m, nn.Linear) and p.startswith("layers."),
++    )
++    mx.eval(model.parameters())
++    return model.bind(target)
++
++
++class TapCapture:
++    """Records the target's DSpark taps on every forward, by counting layer visits.
++
++    Installs by class swap on the target's decoder layers (a looped core's
++    layers are shared across passes, so the visit count, not the layer, names a
++    tap) and on its language model, whose output is the final-norm tap.
++    """
++
++    def __init__(self, target: nn.Module, target_layer_ids: list[int]):
++        self.visit_ids = set(target_layer_ids[:-1])
++        self.final_id = target_layer_ids[-1]
++        self.order = list(target_layer_ids)
++        self.visit = 0
++        self.captured: dict[int, mx.array] = {}
++        # Per visit, the four conv windows (state + this forward's rows), in call order.
++        self.windows: dict[int, list[mx.array]] = {}
++        language_model = target.model.language_model
++        num_visits = len(language_model.layer_visits)
++        if self.final_id != num_visits:
++            raise ValueError(
++                f"draft taps end at visit {self.final_id}, target has {num_visits} visits"
++            )
++        capture = self
++        for layer in {id(l): l for l in language_model.layers}.values():
++            base = type(layer)
++            if getattr(base, "_dspark_capture", False):
++                continue
++
++            def call(self, hidden_states, *args, _base=base, **kwargs):
++                visit = capture.visit
++                capture.visit += 1
++                if visit in capture.visit_ids:
++                    capture.captured[visit] = hidden_states
++                return _base.__call__(self, hidden_states, *args, **kwargs)
++
++            layer.__class__ = type(base.__name__, (base,), {"__call__": call, "_dspark_capture": True})
++        # The decoder layer keeps the last kernel-1 rows of each conv window via
++        # the module function _conv_state; recording the window lets a rejected
++        # draft suffix be cut from the conv state without replaying the kept rows.
++        layers_module = sys.modules[type(language_model.layers[0]).__mro__[1].__module__]
++        conv_state = getattr(layers_module, "_conv_state", None)
++        if conv_state is not None and not getattr(conv_state, "_dspark_capture", False):
++
++            def recording_conv_state(window, lengths, n, _orig=conv_state):
++                capture.windows.setdefault(capture.visit - 1, []).append(window)
++                return _orig(window, lengths, n)
++
++            recording_conv_state._dspark_capture = True
++            layers_module._conv_state = recording_conv_state
++        self.records_windows = conv_state is not None
++        lm_base = type(language_model)
++
++        def lm_call(self, *args, _base=lm_base, **kwargs):
++            capture.visit = 0
++            capture.captured = {}
++            capture.windows = {}
++            out = _base.__call__(self, *args, **kwargs)
++            capture.captured[capture.final_id] = out
++            return out
++
++        language_model.__class__ = type(lm_base.__name__, (lm_base,), {"__call__": lm_call})
++
++    def taps(self) -> mx.array:
++        """The newest forward's taps, ``[1, rows, len(taps) * hidden]``."""
++        return mx.concatenate([self.captured[i] for i in self.order], axis=-1)
++
++
++class DSparkContext:
++    """One request's draft context: per-layer K/V of the newest committed positions."""
++
++    def __init__(self, model: DSparkModel):
++        self.model = model
++        self.fed = 0
++        self.layers: list[tuple[mx.array, mx.array]] | None = None
++        self.newest_taps: mx.array | None = None
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add the taps of positions ``start ..``; positions before ``fed`` are skipped."""
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        taps = taps[:, skip:]
++        start += skip
++        keep = self.model.config.context_positions
++        if taps.shape[1] > keep:
++            start += taps.shape[1] - keep
++            taps = taps[:, -keep:]
++        projected = self.model.project_context(taps, start)
++        if self.layers is None:
++            self.layers = projected
++        else:
++            self.layers = [
++                (
++                    mx.concatenate([k0, k1], axis=2)[:, :, -keep:],
++                    mx.concatenate([v0, v1], axis=2)[:, :, -keep:],
++                )
++                for (k0, v0), (k1, v1) in zip(self.layers, projected)
++            ]
++        self.newest_taps = taps[:, -1:]
++        self.fed = start + taps.shape[1]
++
++    def propose(self, anchor: int, count: int) -> list[int]:
++        """Up to ``count`` greedy proposals after ``anchor``, which sits at position ``fed``."""
++        if self.layers is None or count <= 0:
++            return []
++        proposals = self.model.draft(anchor, self.fed, self.layers, self.newest_taps)
++        tokens = mx.concatenate(proposals[:count])
++        return [int(t) for t in tokens.tolist()]
+diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+--- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
++++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+@@ -239,3 +239,11 @@ class LookupStep(msgspec.Struct):
+     drafts: tuple[int, ...] = ()
+     # The token was verified by an earlier forward; nothing ran.
+     queued: bool = False
++    # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
++    taps: Any = None
++    start: int = 0
++    num_inputs: int = 0
++    # Native caches: the forward's conv windows per visit and its row count, so
++    # a rejected draft suffix is cut in place instead of replayed.
++    windows: Any = None
++    rows: int = 0
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -225,6 +225,9 @@ class MlxModelRunner:
+     _has_snapshot_state = False
+     # Model runs on its own mlx-lm cache list (see _attention_not_discoverable).
+     _native_cache_only = False
++    # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
++    _dspark = None
++    _dspark_capture = None
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -436,6 +439,12 @@ class MlxModelRunner:
+         # req_id -> _req_rope_delta as a Python int, read once per request.
+         self._req_position_delta: dict[str, int] = {}
+         self._lookup_rows = self._lookup_rows_from_env()
++        # DSpark draft (SGLANG_MLX_DSPARK_DRAFT, native cache mode): its block
++        # drives the lookup-decode verify loop in place of n-gram drafts.
++        self._dspark = None
++        self._dspark_capture = None
++        self._dspark_ctx: dict[str, Any] = {}
++        self._maybe_load_dspark()
+         # req_id -> (stop token ids, stream length limit), from prefill.
+         self._lookup_limits: dict[str, tuple[frozenset, int]] = {}
+         # req_id -> the stream of a request decoding with lookup drafts.
+@@ -1883,10 +1892,17 @@ class MlxModelRunner:
+ 
+     def _forward_lazy_token(self, input_ids, cache, needs_logits, req_id, *args, **kw):
+         """``_forward_prompt_chunk``, then keep the request's mRoPE delta."""
++        start = (
++            int(self._first_attention_cache(cache).offset)
++            if self._dspark is not None
++            else 0
++        )
+         out = self._forward_prompt_chunk(
+             input_ids, cache, needs_logits, req_id, *args, **kw
+         )
+         self._keep_position_delta(req_id)
++        if self._dspark is not None:
++            self._dspark_commit(req_id, start)
+         return out
+ 
+     def _forward_prompt_chunk(
+@@ -2393,11 +2409,106 @@ class MlxModelRunner:
+         )
+         return rows
+ 
++    def _maybe_load_dspark(self) -> None:
++        draft_dir = os.environ.get("SGLANG_MLX_DSPARK_DRAFT")
++        if not draft_dir:
++            return
++        if not self._native_cache_only:
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
++            return
++        from sglang.srt.hardware_backend.mlx.dspark_draft import TapCapture, load_dspark
++
++        self._dspark = load_dspark(draft_dir, self.model)
++        self._dspark_capture = TapCapture(self.model, self._dspark.config.target_layer_ids)
++        self._lookup_rows = self._dspark.config.block_size
++        # Drafts per forward. Each extra verify row reads more distinct experts
++        # on a routed MoE, so fewer than block_size - 1 can be faster.
++        self._dspark_drafts = min(
++            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", self._lookup_rows - 1)),
++            self._lookup_rows - 1,
++        )
++        logger.info(
++            "MLX DSpark draft enabled: %s, block %d, taps at visits %s",
++            draft_dir,
++            self._dspark.config.block_size,
++            self._dspark.config.target_layer_ids,
++        )
++
++    def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
++        """DSpark proposals after the stream's newest token, or none when its
++        context is not committed through the token before it."""
++        ctx = self._dspark_ctx.get(req_id)
++        if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
++            return []
++        return ctx.propose(stream[-1], min(self._dspark_drafts, room))
++
++    def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
++        """Add a forward's taps (the newest forward's by default) to the request's draft context."""
++        from sglang.srt.hardware_backend.mlx.dspark_draft import DSparkContext
++
++        if taps is None:
++            taps = self._dspark_capture.taps()
++        ctx = self._dspark_ctx.get(req_id)
++        if ctx is None or start == 0:
++            ctx = self._dspark_ctx[req_id] = DSparkContext(self._dspark)
++        ctx.commit(taps, start)
++
++    def _native_mark(self, cache: list[Any]) -> list[tuple]:
++        """What a drafting forward on native caches may need to put back.
++
++        A full-attention cache only needs its offset; a rotating window and the
++        conv states are rebound by multi-row updates, so holding the arrays keeps
++        their old values without a copy.
++        """
++        saved = []
++        for entry in cache:
++            kv, conv = entry[0], entry[1]
++            if hasattr(kv, "_idx"):
++                kv_state = (kv.keys, kv.values, kv.offset, kv._idx)
++            else:
++                kv_state = (None, None, kv.offset, None)
++            saved.append((kv_state, list(conv.cache)))
++        return saved
++
++    def _native_trim(
++        self, *, cache: list[Any], windows: dict, rows: int, rejected: int
++    ) -> None:
++        """Cut the last ``rejected`` rows of a ``rows``-row forward from native caches.
++
++        A full-attention cache lowers its offset. A rotating window after a
++        multi-row update holds its newest window - 1 old rows plus the new rows,
++        so cutting the tail leaves the state of a shorter update. A conv state is
++        the kernel - 1 rows of its window that end at the last kept row.
++        """
++        keep = rows - rejected
++        for visit, entry in enumerate(cache):
++            kv, conv = entry[0], entry[1]
++            kv.offset -= rejected
++            if hasattr(kv, "_idx"):
++                length = kv.keys.shape[2] - rejected
++                kv.keys = kv.keys[..., :length, :]
++                kv.values = kv.values[..., :length, :]
++                kv._idx = length
++            for i, window in enumerate(windows[visit]):
++                n = window.shape[1] - rows
++                conv.cache[i] = window[:, keep : keep + n]
++
++    def _native_restore(self, cache: list[Any], saved: list[tuple]) -> None:
++        for entry, ((keys, values, offset, idx), conv_state) in zip(cache, saved):
++            kv, conv = entry[0], entry[1]
++            if idx is not None:
++                kv.keys, kv.values, kv._idx = keys, values, idx
++            kv.offset = offset
++            for i, state in enumerate(conv_state):
++                conv.cache[i] = state
++
+     def _lookup_forget(self, req_id: str) -> None:
+         """Drop every lookup record of a request without touching its caches."""
+         self._lookup_close(req_id)
+         self._lookup_limits.pop(req_id, None)
+         self._lookup_off.discard(req_id)
++        if self._dspark is not None:
++            self._dspark_ctx.pop(req_id, None)
+ 
+     def _lookup_close(self, req_id: str) -> LookupStream | None:
+         state = self._lookup_state.pop(req_id, None)
+@@ -2438,6 +2549,9 @@ class MlxModelRunner:
+     ) -> None:
+         """Put a hybrid's caches back to where a drafting forward started."""
+         offset, views = mark
++        if self._native_cache_only:
++            self._native_restore(cache, views)
++            return
+         for layer_idx, view in views.items():
+             restore_frozen_view(cache=cache[layer_idx], view=view)
+         self._lookup_set_offset(cache=cache, offset=offset)
+@@ -2533,10 +2647,25 @@ class MlxModelRunner:
+         if not inputs:
+             self._lookup_leave(rid)
+             return None, None
+-        drafts = state.propose(self._lookup_rows) if len(inputs) <= CARRY_LIMIT else []
+-        if not drafts and len(inputs) == 1:
++        if self._dspark is not None:
++            drafts = state.clip(
++                self._dspark_propose(rid, stream, room=self._lookup_rows - len(inputs))
++            )
++        else:
++            drafts = (
++                state.propose(self._lookup_rows) if len(inputs) <= CARRY_LIMIT else []
++            )
++        if not drafts and len(inputs) == 1 and self._dspark is None:
+             return None, state
+-        if drafts and self._has_snapshot_state:
++        native_trim = (
++            self._native_cache_only
++            and self._dspark is not None
++            and self._dspark_capture.records_windows
++        )
++        if drafts and self._native_cache_only and not native_trim:
++            # Every native entry may hold rows a wrong draft wrote.
++            state.mark = (consumed, self._native_mark(cache))
++        elif drafts and self._has_snapshot_state:
+             # Recurrent layers cannot be shortened: keep the state this
+             # forward starts from, to restart from it if a draft is wrong.
+             state.mark = (
+@@ -2547,6 +2676,8 @@ class MlxModelRunner:
+                 },
+             )
+         logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++        taps = self._dspark_capture.taps() if self._dspark is not None else None
++        windows = self._dspark_capture.windows if native_trim and drafts else None
+         base = len(inputs) - 1
+         state.replay_row_ct += base
+         lazy_rows = self._lookup_select(
+@@ -2559,7 +2690,14 @@ class MlxModelRunner:
+                 caches=[cache],
+                 no_chain=True,
+                 lookup=LookupStep(
+-                    state=state, lazy_rows=lazy_rows, drafts=tuple(drafts)
++                    state=state,
++                    lazy_rows=lazy_rows,
++                    drafts=tuple(drafts),
++                    taps=taps,
++                    start=consumed,
++                    num_inputs=len(inputs),
++                    windows=windows,
++                    rows=len(inputs) + len(drafts),
+                 ),
+             ),
+             state,
+@@ -2574,8 +2712,23 @@ class MlxModelRunner:
+             return picks[:1]
+         drafts = list(step.drafts)
+         first = len(state.stream)
+-        num_wrong_drafts = len(drafts) - state.accept(drafts=drafts, picks=picks)
+-        if num_wrong_drafts:
++        num_correct_drafts = state.accept(drafts=drafts, picks=picks)
++        num_wrong_drafts = len(drafts) - num_correct_drafts
++        if step.taps is not None:
++            # The inputs and the kept drafts are final positions of the stream.
++            self._dspark_commit(
++                req_id,
++                step.start,
++                step.taps[:, : step.num_inputs + num_correct_drafts],
++            )
++        if num_wrong_drafts and step.windows is not None:
++            self._native_trim(
++                cache=self._req_caches[req_id],
++                windows=step.windows,
++                rows=step.rows,
++                rejected=num_wrong_drafts,
++            )
++        elif num_wrong_drafts:
+             cache = self._req_caches[req_id]
+             mark, state.mark = state.mark, None
+             if mark is not None:

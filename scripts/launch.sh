@@ -394,6 +394,9 @@ apply_preset() {
             # cache mode), so one request at a time and no radix cache; text only
             # (the Inkling 2 image processor is not ported). Thinking is always on;
             # its switch is reasoning_effort ("none" to "max", default 0.9).
+            # DSpark draft (patch 046), opt-in: SGLANG_MLX_DSPARK_DRAFT=<snapshot of
+            # intuit/Inkling-2-Mini-dspark> SGLANG_MLX_DSPARK_DRAFTS=3 reads 36.3
+            # against 32.0 tok/s greedy and 32.4 against 31.1 sampled.
             CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048

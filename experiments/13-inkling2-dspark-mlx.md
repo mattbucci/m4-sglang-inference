@@ -67,6 +67,24 @@ validator 3/3, thinking VERIFIED, codegen 8/8 (2,048-token cap), defaults 8/8, g
 with the plain arm, and the sampled agentic turns' text distribution unchanged (patch 040's
 acceptance rule).
 
+## Results (v1, patch 046)
+
+- Acceptance outside the server: intuit draft accept length 4.06 (vLLM H200 4.36), bundled 3.26 (3.81); a draft
+  block costs 10.2 ms.
+- Target forward cost on this MoE grows with verify rows: 34.0 / 51.9 / 68.6 / 100.2 ms for 1 / 2 / 4 / 8 rows at
+  1K, because each extra row reads more distinct experts. Short drafts win.
+- Rollback: the oMLX bounded sliding state is not needed. After a multi-row update mlx-lm's rotating window holds
+  its newest window - 1 old rows plus the new rows, so its tail cuts exactly; the conv state is cut from the window
+  the layer computed (recorded by the tap capture); full-attention KV lowers its offset. Replaying the kept rows
+  instead cost more than it saved (26.7 tok/s at 3 drafts).
+- Server, greedy 256-token decode: 36.3 tok/s with 3 drafts against 32.0 plain (+13 %); 33.6 / 31.5 / 29.0 with
+  4 / 5 / 7. Sampled as omp sends it (temperature 1.0): 32.4 against 31.1. Gates pass with the draft on.
+- Receipt: `benchmarks/dspark/inkling2-dspark-2026-11-28.json`.
+
 ## Disposition
 
-Open. Tracked as a GitHub issue (Inkling-2-Mini preset, DSpark part).
+v1 landed opt-in (patch 046). Open levers: a verify-shape expert kernel so a several-row verify reads each expert
+once (oMLX `verify_experts.py`, which also speeds one-row decode), and a cheaper draft (compile the block, quantise
+the Markov matrix). [Issue #39](https://github.com/mattbucci/m4-sglang-inference/issues/39); the rest of the
+native-cache gaps (radix cache, image input, batched decode):
+[issue #40](https://github.com/mattbucci/m4-sglang-inference/issues/40).
