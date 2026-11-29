@@ -113,8 +113,7 @@ harness, per-cell notes and the model ranking: [docs/agentic.md](docs/agentic.md
 
 Percent; MMLU 100 questions, HumanEval 20 tasks, LAB-Bench 7 categories x 25, needle to 16K
 (`benchmarks/quality/`). Probes run with the radix cache on (`benchmarks/quality/probe-trio/`).
-Qwen3.8-27B, Qwopus3.8-27B-Coder-Flash, Qwen3.6-27B and Qwen3.5-9B-8bit chat templates ignore
-`enable_thinking` (thinking always on). Checkpoint audits and the in-house 4-bit builds:
+Checkpoint audits and the in-house 4-bit builds:
 [docs/quality.md](docs/quality.md).
 
 ## Presets
@@ -129,8 +128,8 @@ Qwen3.8-27B, Qwopus3.8-27B-Coder-Flash, Qwen3.6-27B and Qwen3.5-9B-8bit chat tem
 | `qwen3-moe` [OK] | Qwen3-30B-A3B-DWQ MoE | |
 | `qwen3-32b` [OK] | Qwen3-32B-DWQ dense | 32K ceiling (dense attention) |
 | `qwen35` [OK] | Qwen3.5-27B DeltaNet hybrid+VL | |
-| `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident; thinking always on |
-| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3); thinking always on |
+| `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident |
+| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3) |
 | `devstral` [OK] | Devstral 24B + image VLM | custom chat template (`scripts/devstral_chat_template.jinja`) |
 | `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |

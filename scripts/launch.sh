@@ -411,8 +411,8 @@ apply_preset() {
             # runner keeps the model's own 48-entry cache list per request (native
             # cache mode): one request at a time, a one-entry prefix cache for
             # follow-up turns (patch 048) instead of the radix cache; text only
-            # (the Inkling 2 image processor is not ported). Thinking is always on;
-            # its switch is reasoning_effort ("none" to "max", default 0.9).
+            # (the Inkling 2 image processor is not ported). enable_thinking does not
+            # switch its thinking; reasoning_effort does ("none" to "max", default 0.9).
             # DSpark draft (patches 046-047): intuit/Inkling-2-Mini-dspark, three drafts
             # per verify forward (each extra verify row reads more experts on this
             # MoE); greedy decode 30.6 -> 42.3 tok/s at 1K, 16.9 -> 20.8 at 131K

@@ -36,9 +36,9 @@ scripts/launch.sh qwen35          # [OK]  Qwen3.5-27B DeltaNet hybrid+VL
 scripts/launch.sh devstral        # [OK]  Devstral 24B + image VLM
 scripts/launch.sh nemotron-30b    # [OK]  NemotronH Mamba2+Attn+MoE
 scripts/launch.sh flint           # [OK]  Recursive Flint 40B-A2.5B MoE coding agent (oQ8e default; MODEL= for int4/oQ6e/oQ4e)
-scripts/launch.sh qwen35-9b-8bit  # [OK]  Qwen3.5-9B 8-bit (codegen/vision/video STRONG, validator 3/3; thinking always on)
-scripts/launch.sh qwen36-27b      # [OK]  Qwen3.6-27B Dense+DeltaNet+VL (codegen/vision/video STRONG, thinking VERIFIED; thinking always on)
-MODEL=mlx-community/Qwen3.8-27B-4bit scripts/launch.sh qwen36-27b   # [OK]  Qwen3.8-27B Dense+DeltaNet+VL (validator 4/4, thinking/vision/codegen gates pass; thinking always on)
+scripts/launch.sh qwen35-9b-8bit  # [OK]  Qwen3.5-9B 8-bit (codegen/vision/video STRONG, validator 3/3)
+scripts/launch.sh qwen36-27b      # [OK]  Qwen3.6-27B Dense+DeltaNet+VL (codegen/vision/video STRONG, thinking VERIFIED)
+MODEL=mlx-community/Qwen3.8-27B-4bit scripts/launch.sh qwen36-27b   # [OK]  Qwen3.8-27B Dense+DeltaNet+VL (validator 4/4, thinking/vision/codegen gates pass)
 scripts/launch.sh gemma4          # [OK]  Gemma 4 26B-A4B MoE+VL (32K)
 scripts/launch.sh inkling2        # [OK]  Inkling-2-Mini (own env: setup_inkling_env.sh)
 scripts/launch.sh gemma4-31b      # [OK]  Gemma 4 31B Dense+VL (32K, 85 tok/s cold read)

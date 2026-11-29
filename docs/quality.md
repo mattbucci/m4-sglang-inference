@@ -83,8 +83,7 @@ temperature 1.0 default samples from. Receipts: `benchmarks/perf/2026-11-10/samp
 
 Chat-template hazards the validator catches: Devstral leading BOS produces `<unk>` (fixed by
 `scripts/devstral_chat_template.jinja`); Qwen3.5 thinking tags without calibrated thinking
-data loop on `<think>`; Gemma 4 thinking needs `chat_template_kwargs={"enable_thinking": true}`;
-Qwen3.8-27B, Qwen3.6-27B and Qwen3.5-9B-8bit templates ignore `enable_thinking` (always on).
+data loop on `<think>`; Gemma 4 thinking needs `chat_template_kwargs={"enable_thinking": true}`.
 
 ## DiffusionGemma structured reads (CUDA/ROCm hosts)
 
