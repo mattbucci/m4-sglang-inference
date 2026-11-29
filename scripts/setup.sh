@@ -145,7 +145,10 @@ if [ "$SKIP_ENV" = false ]; then
     pip install -e ".[srt_mps]"
 
     echo "  Installing additional dependencies..."
-    pip install openai requests matplotlib
+    # pyproject_other pins openai 2.6.1, but the Responses code imports types
+    # that first ship in 2.8.0 (the CUDA pyproject's pin); without it the
+    # server disables /v1/responses at boot.
+    pip install "openai==2.8.0" requests matplotlib
 
     # mlx-lm from a pinned git commit: the Flint model (`flint` preset) landed
     # on mlx-lm main after the 0.32.2 release, so no PyPI build has it. The
