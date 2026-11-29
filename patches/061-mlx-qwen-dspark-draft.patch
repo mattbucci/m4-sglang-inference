@@ -1,0 +1,304 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+new file mode 100644
+index 0000000000..a16e356e3d
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+@@ -0,0 +1,298 @@
++"""DSpark block drafter in the speculators format, for Qwen3.5-family targets.
++
++The format of RedHatAI/Qwen3.8-27B-speculator.dspark (Apache-2.0): a DFlash
++draft plus a vanilla Markov head and a confidence head. Inference follows the
++reference where speculators' training forward and vLLM's ``dspark`` method
++agree:
++
++* context: the target's residual stream after the layers listed in
++  ``aux_hidden_state_layer_ids`` (id ``i`` is the output of 0-indexed layer
++  ``i - 1``, before any norm), concatenated in ascending order, ``fc`` then
++  ``hidden_norm``; every draft layer projects it with its own ``k_proj`` /
++  ``k_norm`` / ``v_proj`` and RoPE at the token's position;
++* block: the newest committed token (the anchor, at position ``P``) and
++  ``mask_token_id`` rows, embedded with the target's table, at positions
++  ``P..``; attention is causal inside the block, and block slot ``k`` sees
++  context positions ``j`` with ``P + k - W < j < P``;
++* five Qwen3 layers (plain-gain RMSNorm, q/k norm before RoPE, 1-D NeoX RoPE
++  over the whole head), the draft's own final norm, the target's LM head;
++* every slot proposes (``sample_from_anchor``): slot ``k`` predicts
++  ``x_{P+k+1}``, from its base logits plus ``markov_w2 @ markov_w1[prev]``,
++  where ``prev`` is the anchor for slot 0 and the previous slot's proposal
++  after it, chosen left to right.
++
++Because the block is causal, a block of ``n < block_size`` slots gives the
++first ``n`` slots of a full one exactly, so a caller can draft fewer tokens.
++The confidence head (each slot's acceptance given the earlier ones) is
++returned on request; it never changes which tokens are drafted.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++import numpy as np
++
++
++class QwenDSparkConfig:
++    """The speculators ``config.json`` fields the draft needs."""
++
++    def __init__(self, config: dict):
++        if config.get("speculators_model_type") != "dspark":
++            raise ValueError("not a speculators DSpark config")
++        layer = config["transformer_layer_config"]
++        if config.get("markov_head_type") != "vanilla":
++            raise ValueError(f"unsupported Markov head {config.get('markov_head_type')!r}")
++        if not config.get("sample_from_anchor", False):
++            raise ValueError("only the anchor-first block layout is supported")
++        if config.get("sliding_window_non_causal"):
++            raise ValueError("a non-causal block is not supported")
++        types = set(layer.get("layer_types") or ["sliding_attention"])
++        if types != {"sliding_attention"}:
++            raise ValueError(f"unsupported draft layer types {sorted(types)}")
++        rope = layer.get("rope_parameters") or {}
++        if float(rope.get("partial_rotary_factor", 1.0)) != 1.0:
++            raise ValueError("partial rotary draft layers are not supported")
++        self.hidden_size = int(layer["hidden_size"])
++        self.num_hidden_layers = int(layer["num_hidden_layers"])
++        self.num_attention_heads = int(layer["num_attention_heads"])
++        self.num_key_value_heads = int(layer["num_key_value_heads"])
++        self.head_dim = int(layer["head_dim"])
++        self.intermediate_size = int(layer["intermediate_size"])
++        self.rms_norm_eps = float(layer.get("rms_norm_eps", 1e-6))
++        self.rope_theta = float(rope.get("rope_theta", layer.get("rope_theta", 1e7)))
++        self.sliding_window = int(layer["sliding_window"])
++        self.vocab_size = int(layer["vocab_size"])
++        self.block_size = int(config["block_size"])
++        self.markov_rank = int(config["markov_rank"])
++        self.mask_token_id = int(config["mask_token_id"])
++        self.aux_layer_ids = [int(i) for i in config["aux_hidden_state_layer_ids"]]
++        self.confidence = bool(config.get("enable_confidence_head", False))
++
++    @property
++    def capture_layer_ids(self) -> list[int]:
++        """0-indexed target layers whose outputs are the taps (speculators id - 1)."""
++        return [i - 1 for i in self.aux_layer_ids]
++
++    @property
++    def context_positions(self) -> int:
++        """Context rows slot 0 can see: ``W - 1``."""
++        return self.sliding_window - 1
++
++
++class _Attention(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        h, hd = cfg.hidden_size, cfg.head_dim
++        self.n_heads, self.n_kv_heads, self.head_dim = cfg.num_attention_heads, cfg.num_key_value_heads, hd
++        self.scale = hd**-0.5
++        self.q_proj = nn.Linear(h, self.n_heads * hd, bias=False)
++        self.k_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.v_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.o_proj = nn.Linear(self.n_heads * hd, h, bias=False)
++        self.q_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++        self.k_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++
++
++class _MLP(nn.Module):
++    def __init__(self, hidden: int, inter: int):
++        super().__init__()
++        self.gate_proj = nn.Linear(hidden, inter, bias=False)
++        self.up_proj = nn.Linear(hidden, inter, bias=False)
++        self.down_proj = nn.Linear(inter, hidden, bias=False)
++
++    def __call__(self, x):
++        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
++
++
++class _Layer(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.self_attn = _Attention(cfg)
++        self.mlp = _MLP(cfg.hidden_size, cfg.intermediate_size)
++        self.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.post_attention_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++
++
++class _MarkovHead(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.markov_w1 = nn.Embedding(cfg.vocab_size, cfg.markov_rank)
++        self.markov_w2 = nn.Linear(cfg.markov_rank, cfg.vocab_size, bias=False)
++
++
++class _ConfidenceHead(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.proj = nn.Linear(cfg.hidden_size + cfg.markov_rank, 1, bias=True)
++
++
++class QwenDSparkDraft(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.config = cfg
++        self.fc = nn.Linear(len(cfg.aux_layer_ids) * cfg.hidden_size, cfg.hidden_size, bias=False)
++        self.hidden_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.layers = [_Layer(cfg) for _ in range(cfg.num_hidden_layers)]
++        self.norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.markov_head = _MarkovHead(cfg)
++        if cfg.confidence:
++            self.confidence_head = _ConfidenceHead(cfg)
++        self.rope = nn.RoPE(cfg.head_dim, traditional=False, base=cfg.rope_theta)
++        self._embed = None
++        self._lm_head = None
++
++    def bind(self, *, embed: Any, lm_head: Any) -> "QwenDSparkDraft":
++        """Share the target's token embedding and LM head (callables)."""
++        self._embed, self._lm_head = embed, lm_head
++        return self
++
++    def project_context(self, taps: mx.array, start: int) -> list[tuple[mx.array, mx.array]]:
++        """Per layer, context K/V ``[1, kv_heads, n, head_dim]`` for taps
++        ``[1, n, n_aux * hidden]`` at positions ``start..``."""
++        ctx = self.hidden_norm(self.fc(taps))
++        n = taps.shape[1]
++        out = []
++        for layer in self.layers:
++            attn = layer.self_attn
++            keys = attn.k_norm(attn.k_proj(ctx).reshape(1, n, attn.n_kv_heads, attn.head_dim))
++            keys = self.rope(keys.transpose(0, 2, 1, 3), offset=start)
++            values = attn.v_proj(ctx).reshape(1, n, attn.n_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
++            out.append((keys, values))
++        return out
++
++    def _mask(self, *, n_ctx: int, ctx_end: int, anchor_pos: int, slots: int, dtype) -> mx.array:
++        """Additive ``[slots, n_ctx + slots]`` mask: slot k sees context
++        positions in ``(anchor_pos + k - W, anchor_pos)`` and block slots ``<= k``.
++        The kept context rows hold positions ``ctx_end - n_ctx .. ctx_end - 1``."""
++        w = self.config.sliding_window
++        ctx_pos = np.arange(ctx_end - n_ctx, ctx_end)[None, :]
++        k = np.arange(slots)[:, None]
++        ctx_ok = (ctx_pos < anchor_pos) & (ctx_pos > anchor_pos + k - w)
++        blk_ok = np.arange(slots)[None, :] <= k
++        ok = np.concatenate([ctx_ok, np.broadcast_to(blk_ok, (slots, slots))], axis=1)
++        return mx.array(np.where(ok, 0.0, -np.inf)).astype(dtype)
++
++    def block_hidden(
++        self,
++        anchor: int,
++        anchor_pos: int,
++        context: list[tuple[mx.array, mx.array]],
++        ctx_end: int,
++        slots: int,
++    ) -> mx.array:
++        """The draft's normed hidden states ``[1, slots, hidden]`` for a block
++        whose anchor token sits at ``anchor_pos``; ``context`` holds the kept
++        rows ending at position ``ctx_end - 1``."""
++        cfg = self.config
++        ids = mx.array([[anchor] + [cfg.mask_token_id] * (slots - 1)], dtype=mx.int32)
++        h = self._embed(ids)
++        n_ctx = context[0][0].shape[2]
++        mask = self._mask(n_ctx=n_ctx, ctx_end=ctx_end, anchor_pos=anchor_pos, slots=slots, dtype=h.dtype)
++        for layer, (k_ctx, v_ctx) in zip(self.layers, context):
++            attn = layer.self_attn
++            x = layer.input_layernorm(h)
++            q = attn.q_norm(attn.q_proj(x).reshape(1, slots, attn.n_heads, attn.head_dim))
++            k = attn.k_norm(attn.k_proj(x).reshape(1, slots, attn.n_kv_heads, attn.head_dim))
++            v = attn.v_proj(x).reshape(1, slots, attn.n_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
++            q = self.rope(q.transpose(0, 2, 1, 3), offset=anchor_pos)
++            k = self.rope(k.transpose(0, 2, 1, 3), offset=anchor_pos)
++            keys = mx.concatenate([k_ctx.astype(k.dtype), k], axis=2)
++            values = mx.concatenate([v_ctx.astype(v.dtype), v], axis=2)
++            a = mx.fast.scaled_dot_product_attention(q, keys, values, scale=attn.scale, mask=mask)
++            h = h + attn.o_proj(a.transpose(0, 2, 1, 3).reshape(1, slots, -1))
++            h = h + layer.mlp(layer.post_attention_layernorm(h))
++        return self.norm(h)
++
++    def propose_from_hidden(
++        self, hidden: mx.array, anchor: int, *, confidence: bool = False
++    ) -> tuple[list[int], list[float] | None]:
++        """Greedy proposals for every slot: base logits plus the Markov bias
++        of the previous token, left to right."""
++        base = self._lm_head(hidden)[0].astype(mx.float32)
++        markov = self.markov_head
++        prev = mx.array([anchor], dtype=mx.int32)
++        tokens, embs = [], []
++        for k in range(hidden.shape[1]):
++            e = markov.markov_w1(prev)
++            logits = base[k] + markov.markov_w2(e)[0].astype(mx.float32)
++            prev = mx.argmax(logits, axis=-1).reshape(1).astype(mx.int32)
++            tokens.append(prev)
++            embs.append(e)
++        out = [int(t) for t in mx.concatenate(tokens).tolist()]
++        if not confidence or not self.config.confidence:
++            return out, None
++        feats = mx.concatenate([hidden[0], mx.concatenate(embs, axis=0).astype(hidden.dtype)], axis=-1)
++        conf = mx.sigmoid(self.confidence_head.proj(feats.astype(mx.float32))[:, 0])
++        return out, [float(c) for c in conf.tolist()]
++
++
++class QwenDSparkContext:
++    """One request's draft context: per-layer K/V of the newest committed
++    positions (at most ``W - 1``), and the count of positions committed."""
++
++    def __init__(self, model: QwenDSparkDraft):
++        self.model = model
++        self.fed = 0
++        self.layers: list[tuple[mx.array, mx.array]] | None = None
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add taps ``[1, n, n_aux * hidden]`` of positions ``start..``;
++        positions before ``fed`` are skipped."""
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        taps, start = taps[:, skip:], start + skip
++        keep = self.model.config.context_positions
++        if taps.shape[1] > keep:
++            start += taps.shape[1] - keep
++            taps = taps[:, -keep:]
++        projected = self.model.project_context(taps, start)
++        if self.layers is None:
++            self.layers = projected
++        else:
++            self.layers = [
++                (mx.concatenate([k0, k1], axis=2)[:, :, -keep:], mx.concatenate([v0, v1], axis=2)[:, :, -keep:])
++                for (k0, v0), (k1, v1) in zip(self.layers, projected)
++            ]
++        self.fed = start + taps.shape[1]
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        """Up to ``count`` greedy proposals after ``anchor``, which sits at
++        position ``fed`` (the first position without a tap)."""
++        count = min(count, self.model.config.block_size)
++        if self.layers is None or count <= 0:
++            return ([], None) if confidence else []
++        hidden = self.model.block_hidden(anchor, self.fed, self.layers, self.fed, count)
++        tokens, conf = self.model.propose_from_hidden(hidden, anchor, confidence=confidence)
++        return (tokens, conf) if confidence else tokens
++
++
++def load_qwen_dspark(draft_dir: str | Path, *, embed: Any, lm_head: Any, quantize_bits: int | None = 8):
++    """Load a speculators DSpark draft and bind it to the target's embedding and
++    LM head; the projections are quantized to ``quantize_bits`` (None keeps
++    bf16)."""
++    draft_dir = Path(draft_dir)
++    cfg = QwenDSparkConfig(json.loads((draft_dir / "config.json").read_text()))
++    model = QwenDSparkDraft(cfg)
++    weights = mx.load(str(draft_dir / "model.safetensors"))
++    if not cfg.confidence:
++        weights = {k: v for k, v in weights.items() if not k.startswith("confidence_head.")}
++    model.load_weights(list(weights.items()), strict=True)
++    if quantize_bits:
++        nn.quantize(
++            model,
++            group_size=64,
++            bits=quantize_bits,
++            class_predicate=lambda path, m: isinstance(m, (nn.Linear, nn.Embedding))
++            and not path.startswith("confidence_head")
++            and m.weight.shape[-1] % 64 == 0,
++        )
++    mx.eval(model.parameters())
++    return model.bind(embed=embed, lm_head=lm_head)
