@@ -1,0 +1,225 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
+@@ -431,6 +431,14 @@ class DSparkContext:
+         self.newest_taps = taps[:, -1:]
+         self.fed = start + taps.shape[1]
+ 
++    def snapshot(self) -> "DSparkContext":
++        """A copy that later commits to either side leave alone (commits rebind arrays)."""
++        twin = DSparkContext(self.model)
++        twin.fed = self.fed
++        twin.layers = None if self.layers is None else list(self.layers)
++        twin.newest_taps = self.newest_taps
++        return twin
++
+     def propose(self, anchor: int, count: int) -> list[int]:
+         """Up to ``count`` greedy proposals after ``anchor``, which sits at position ``fed``."""
+         if self.layers is None or count <= 0:
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -212,6 +212,11 @@ class _CompactCacheModel:
+         return getattr(self._inner, name)
+ 
+ 
++# Native prefix cache: the entry is saved this many tokens before a prompt's end, so a
++# follow-up turn whose chat-template tail differs from the prompt's still matches.
++NATIVE_PREFIX_TAIL = 16
++
++
+ class MlxModelRunner:
+     """MLX model runner with radix-cache prefix sharing."""
+ 
+@@ -228,6 +233,8 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    # Native cache mode's prefix cache (see _native_prefill_start).
++    _native_prefix_on = False
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -446,6 +453,13 @@ class MlxModelRunner:
+         self._dspark_capture = None
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
++        # Native cache mode's one-entry prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE):
++        # the newest prompt's cache list, taken NATIVE_PREFIX_TAIL tokens before its end.
++        self._native_prefix: dict | None = None
++        self._native_req: dict[str, dict] = {}
++        self._native_prefix_on = self._native_cache_only and (
++            os.environ.get("SGLANG_MLX_NATIVE_PREFIX_CACHE", "1") != "0"
++        )
+         # req_id -> (stop token ids, stream length limit), from prefill.
+         self._lookup_limits: dict[str, tuple[frozenset, int]] = {}
+         # req_id -> the stream of a request decoding with lookup drafts.
+@@ -1579,6 +1593,18 @@ class MlxModelRunner:
+             if req is not None:
+                 self._lookup_limits[req_id] = request_limits(req)
+ 
++        if self._native_prefix_on and not model_kwargs:
++            return self._native_prefill_start(
++                req_id=req_id,
++                new_token_ids=new_token_ids,
++                full_token_ids=full_token_ids,
++                prompt_ids=list(req.origin_input_ids) if req is not None else list(full_token_ids),
++                req_pool_idx=req_pool_idx,
++                required_len=required_len,
++                needs_logits=needs_logits,
++                logit_edit_row=logit_edit_row,
++                logprob_spec=logprob_spec,
++            )
+         if self.disable_radix_cache:
+             cache = self._acquire_cache(required_len)
+             input_ids = mx.array([new_token_ids], dtype=mx.int32)
+@@ -1796,6 +1822,18 @@ class MlxModelRunner:
+         )
+ 
+         cache = self._req_caches[req_id]
++        if self._native_prefix_on and req_id in self._native_req:
++            lazy_token, lazy_logprobs = self._native_chunk(
++                req_id, cache, new_token_ids, needs_logits, logit_edit_row, logprob_spec
++            )
++            return MlxPendingExtend(
++                lazy_token=lazy_token,
++                cache=cache,
++                req_id=req_id,
++                new_token_ids=list(new_token_ids),
++                new_synced_offset=self._req_synced_offset.get(req_id, 0),
++                lazy_logprobs=lazy_logprobs,
++            )
+         self._restore_position_delta(req_id)
+         new_token_count = len(new_token_ids)
+         prefix_len = int(self._first_attention_cache(cache).offset)
+@@ -2503,6 +2541,121 @@ class MlxModelRunner:
+             saved.append((kv_state, list(conv.cache)))
+         return saved
+ 
++    def _native_prefix_hit(self, full: list[int]) -> int:
++        """Tokens of the cached prefix a prompt starts with, when it goes past them."""
++        snap = self._native_prefix
++        if snap is None:
++            return 0
++        n = len(snap["tokens"])
++        return n if len(full) > n and full[:n] == snap["tokens"] else 0
++
++    def _native_save_prefix(self, req_id: str, tokens: list[int], cache: list[Any]) -> None:
++        """Keep the request's cache list as the prefix cache entry.
++
++        A full-attention cache only ever writes past its offset, so its arrays are
++        held as they are. A rotating window and the conv states are rewritten in
++        place by later decode steps, so the window is copied (a derived array keeps
++        the value it was built from).
++        """
++        saved = []
++        for entry in cache:
++            kv, conv = entry[0], entry[1]
++            if kv.keys is None:
++                kv_state = (None, None, kv.offset, getattr(kv, "_idx", None), False)
++            elif hasattr(kv, "_idx"):
++                kv_state = (mx.array(kv.keys), mx.array(kv.values), kv.offset, kv._idx, True)
++            else:
++                kv_state = (kv.keys, kv.values, kv.offset, None, False)
++            saved.append((kv_state, list(conv.cache)))
++        ctx = self._dspark_ctx.get(req_id) if self._dspark is not None else None
++        self._native_prefix = {
++            "tokens": list(tokens),
++            "cache": saved,
++            "dspark": ctx.snapshot() if ctx is not None else None,
++        }
++
++    def _native_restore_prefix(self) -> list[Any]:
++        cache = self._new_native_cache()
++        for entry, (kv_state, conv_state) in zip(cache, self._native_prefix["cache"]):
++            kv, conv = entry[0], entry[1]
++            keys, values, offset, idx, rotating = kv_state
++            if rotating:
++                # The restored request rewrites its window in place: give it its own copy.
++                kv.keys, kv.values, kv._idx = mx.array(keys), mx.array(values), idx
++            elif keys is not None:
++                kv.keys, kv.values = keys, values
++            kv.offset = offset
++            for i, state in enumerate(conv_state):
++                conv.cache[i] = state
++        return cache
++
++    def _native_prefill_start(
++        self,
++        *,
++        req_id: str,
++        new_token_ids: list[int],
++        full_token_ids: list[int],
++        prompt_ids: list[int],
++        req_pool_idx: int,
++        required_len: int | None,
++        needs_logits: bool,
++        logit_edit_row: mx.array | None,
++        logprob_spec: MlxLogprobSpec | None,
++    ) -> MlxPendingPrefill:
++        """First prompt chunk in native cache mode, from the prefix cache when the
++        prompt starts with its tokens. ``full_token_ids`` is the tokens filled so
++        far (this chunk); ``prompt_ids`` the whole prompt."""
++        full = list(prompt_ids)
++        hit = self._native_prefix_hit(full)
++        cache = self._native_restore_prefix() if hit else self._acquire_cache(required_len)
++        self._native_req[req_id] = {"hit": hit, "pos": 0, "full": full}
++        if hit:
++            logger.info("MLX native prefix cache: %d of %d prompt tokens cached", hit, len(full))
++            if self._dspark is not None and self._native_prefix["dspark"] is not None:
++                self._dspark_ctx[req_id] = self._native_prefix["dspark"].snapshot()
++        lazy_token, lazy_logprobs = self._native_chunk(
++            req_id, cache, new_token_ids, needs_logits, logit_edit_row, logprob_spec
++        )
++        return MlxPendingPrefill(
++            lazy_token=lazy_token,
++            cache=cache,
++            req_id=req_id,
++            full_token_ids=list(full_token_ids),
++            req_pool_idx=req_pool_idx,
++            synced_offset=0,
++            lazy_logprobs=lazy_logprobs,
++        )
++
++    def _native_chunk(
++        self, req_id, cache, new_token_ids, needs_logits, logit_edit_row, logprob_spec
++    ):
++        """Run the part of a prompt chunk the prefix cache does not cover.
++
++        The last chunk is split NATIVE_PREFIX_TAIL tokens before the prompt's end and
++        the cache saved there, so a follow-up whose template tail differs from this
++        prompt's still matches it.
++        """
++        st = self._native_req[req_id]
++        pos, n = st["pos"], len(new_token_ids)
++        skip = min(max(st["hit"] - pos, 0), n)
++        run = list(new_token_ids[skip:])
++        start = pos + skip
++        st["pos"] = pos + n
++        if not run:
++            # Covered by the prefix cache; a non-final chunk, whose token is discarded.
++            return mx.array([0], dtype=mx.uint32), None
++        if st["pos"] == len(st["full"]):
++            cut = len(st["full"]) - NATIVE_PREFIX_TAIL
++            if cut > start:
++                head = cut - start
++                self._forward_lazy_token(mx.array([run[:head]], dtype=mx.int32), cache, False, req_id)
++                run, start = run[head:], cut
++            if cut == start and cut > 0:
++                self._native_save_prefix(req_id, st["full"][:cut], cache)
++        return self._forward_lazy_token(
++            mx.array([run], dtype=mx.int32), cache, needs_logits, req_id, logit_edit_row, logprob_spec
++        )
++
+     def _native_trim(
+         self, *, cache: list[Any], windows: dict, rows: int, rejected: int
+     ) -> None:
+@@ -3014,6 +3167,8 @@ class MlxModelRunner:
+         only through release_request_row, while the request owns its row."""
+         self._req_token_ids.pop(req_id, None)
+         self._req_sampling.pop(req_id, None)
++        if self._native_prefix_on:
++            self._native_req.pop(req_id, None)
+         if self._lookup_rows:
+             self._lookup_forget(req_id)
+         if self.is_vlm:

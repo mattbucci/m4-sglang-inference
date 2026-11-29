@@ -17,6 +17,8 @@ elsewhere. No server, no download (a tiny random Inkling 2 is built in place).
      per layer visit), counts tokens from the first visit, refuses the radix
      cache, and a chunked prefill plus decode on those caches equals the
      model's own full forward.
+  5. Prefix cache: an entry saved mid-prompt survives the saving request's in-place
+     decode, serves a prompt that extends it like a cold run, and serves again.
 
   python scripts/eval/test_inkling2_native_cache_unit.py
 """
@@ -138,6 +140,34 @@ else:
     ref = model(mx.concatenate([prompt, mx.array([[99]], dtype=mx.int32)], axis=1))[:, -1:]
     diff = float(mx.max(mx.abs(step.astype(mx.float32) - ref.astype(mx.float32))))
     check("a decode step on the native caches equals the full forward", diff < 1e-3, diff)
+
+if HAS_INKLING:
+    print("5. prefix cache")
+    runner._dspark = None
+    runner._dspark_ctx = {}
+    long_prompt = mx.array([[(7 * i + 3) % 110 for i in range(30)]], dtype=mx.int32)
+    cache = runner._new_native_cache()
+    model(long_prompt[:, :20], cache=cache)
+    runner._native_save_prefix("a", [int(t) for t in long_prompt[0, :20].tolist()], cache)
+    # The saving request goes on: its rest, then one-token decode steps that rewrite
+    # its rotating windows in place.
+    model(long_prompt[:, 20:], cache=cache)
+    for t in (5, 9, 17, 33):
+        model(mx.array([[t]], dtype=mx.int32), cache=cache)
+    full = [int(t) for t in long_prompt[0].tolist()] + [44, 45, 46]
+    check("a prompt that extends the entry hits it", runner._native_prefix_hit(full) == 20)
+    check("an equal prompt does not (its last logits are not kept)", runner._native_prefix_hit(full[:20]) == 0)
+    check("a prompt that leaves the entry does not", runner._native_prefix_hit([1] + full[1:]) == 0)
+    restored = runner._native_restore_prefix()
+    hit_logits = model(mx.array([full[20:]], dtype=mx.int32), cache=restored)
+    cold = runner._new_native_cache()
+    cold_logits = model(mx.array([full], dtype=mx.int32), cache=cold)[:, 20:]
+    d = float(mx.max(mx.abs(hit_logits.astype(mx.float32) - cold_logits.astype(mx.float32))))
+    check("the rest of a prompt on the restored entry equals a cold run", d < 1e-3, d)
+    again = runner._native_restore_prefix()
+    again_logits = model(mx.array([full[20:]], dtype=mx.int32), cache=again)
+    d2 = float(mx.max(mx.abs(again_logits.astype(mx.float32) - hit_logits.astype(mx.float32))))
+    check("the entry survives a restored request and serves again", d2 < 1e-5, d2)
 
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)
