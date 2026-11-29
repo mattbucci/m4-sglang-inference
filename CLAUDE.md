@@ -116,7 +116,7 @@ bash   scripts/bench/bench_256k_all.sh            # 256K single-user context swe
   is inert on the MLX backend). Chunk size sets the per-chunk transient peak: 4096 kills deep
   prefills at ~100-113K that complete at 2048 or 1024.
 - **Long-context: 256K validated** for qwen36 with `CTX=<label+64> MEM_FRAC=0.5
-  CHUNKED=1024 EXTRA_ARGS="--disable-radix-cache"` (radix off, exact pool, buffer-cache cap,
+  CHUNKED=1024 MAX_RUNNING=1 EXTRA_ARGS="--disable-radix-cache"` (radix off, exact pool, buffer-cache cap,
   pre-sized cache, 1024-token chunks). Recipe, levers and the decode curve: `docs/long-context.md`.
   Bench tooling needs a long urllib timeout for deep runs.
 

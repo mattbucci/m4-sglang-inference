@@ -8,7 +8,7 @@ realized tokens (`benchmarks/longctx-bisect/`, `benchmarks/quality/depth-recall/
 
 ```bash
 bash scripts/common/oom_guard.sh &          # mandatory for ≥32K
-CTX=<label+64> MEM_FRAC=0.5 CHUNKED=1024 EXTRA_ARGS="--disable-radix-cache" bash scripts/launch.sh qwen36
+CTX=<label+64> MEM_FRAC=0.5 CHUNKED=1024 MAX_RUNNING=1 EXTRA_ARGS="--disable-radix-cache" bash scripts/launch.sh qwen36
 ```
 
 Four settings carry the ceiling:

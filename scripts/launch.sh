@@ -328,7 +328,16 @@ apply_preset() {
             # prefill and wired memory unchanged
             # (benchmarks/perf/2026-11-10/flint/VERDICT.md).
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
-            CTX=32768; MAX_RUNNING=1; CHUNKED=4096
+            # Patch 035 (on by default, =0 runs one forward per request): a step
+            # of several requests decodes as one forward. 1 / 2 / 4 / 8 streams:
+            # 94.6 / 124.5 / 163.9 / 187.7 tok/s aggregate against 93.3 / 92.1 /
+            # 97.7 / 95.6, one stream unchanged
+            # (benchmarks/perf/2026-11-29/streams/). A greedy request's text then
+            # depends on which of its steps had company (one row and several
+            # rows round differently); =0 keeps solo text under load. The 256K
+            # recipe pins MAX_RUNNING=1.
+            export SGLANG_MLX_BATCH_MROPE_DECODE="${SGLANG_MLX_BATCH_MROPE_DECODE:-1}"
+            CTX=32768; MAX_RUNNING=8; CHUNKED=4096
             REASONING="--reasoning-parser qwen3"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder"
