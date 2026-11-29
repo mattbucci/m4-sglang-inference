@@ -58,6 +58,164 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/
      )
  
  
+diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
+--- a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
++++ b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
+@@ -58,6 +58,22 @@ if _HAS_MLX:
+     from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+ 
+ 
++def _aux_component(component_cls, pool):
++    """The auxiliary-state component, with the lookups that read the server args
++    (absent in these unit tests) fixed: a 64-token grid, no per-path state cap."""
++    from unittest import mock
++
++    aux_mod = "sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state"
++    exec_cfg = SimpleNamespace(mamba=SimpleNamespace(mamba_max_states_per_path=-1))
++    with mock.patch(f"{aux_mod}.mamba_cache_chunk_size", return_value=64), mock.patch(
++        f"{aux_mod}.mamba_checkpoint_grid", return_value=64
++    ), mock.patch(f"{aux_mod}.get_exec", return_value=exec_cfg):
++        return component_cls(
++            SimpleNamespace(req_to_token_pool=pool),
++            SimpleNamespace(enable_mamba_extra_buffer=False, page_size=1),
++        )
++
++
+ def _set_runner_cache_layout(
+     runner,
+     *,
+@@ -81,6 +97,13 @@ def _set_runner_cache_layout(
+     runner._cache_layout = MlxModelCacheLayout.from_attention_discovery(layers, attrs)
+ 
+ 
++def _mark_snapshot_state(runner) -> None:
++    """What MlxModelRunner.__init__ derives from the layout: snapshot the
++    auxiliary (recurrent) layers. Runners built with object.__new__ skip it."""
++    runner._snapshot_layer_indices = tuple(runner._cache_layout.auxiliary_layer_indices)
++    runner._has_snapshot_state = bool(runner._snapshot_layer_indices)
++
++
+ def _set_runner_decode_context_defaults(runner) -> None:
+     runner._aot_kernels = MlxAOTKernelSet()
+     runner._attention_kv_pool = None
+@@ -472,17 +495,23 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+     def test_store_auxiliary_state_for_request_snapshots_on_demand(self):
+         runner = object.__new__(MlxModelRunner)
+         cache = [object()]
++        runner._has_snapshot_state = True
+         runner._req_pool_idx = {"r0": 3}
+         runner._req_caches = {"r0": cache}
++        # The newest token has been sampled, not yet consumed by a finalised step.
++        runner._req_token_ids = {"r0": [5, 6, 7]}
+         calls = []
+         runner._store_auxiliary_state = lambda req_pool_idx, cache_arg: calls.append(
+             (req_pool_idx, cache_arg)
+         )
+ 
+-        runner.store_auxiliary_state_for_request("r0")
+-        runner.store_auxiliary_state_for_request("missing")
++        self.assertTrue(runner.store_auxiliary_state_for_request("r0"))
++        self.assertFalse(runner.store_auxiliary_state_for_request("missing"))
++        # A key that does not end where the state does stores nothing.
++        self.assertFalse(runner.store_auxiliary_state_for_request("r0", key_len=3))
++        self.assertTrue(runner.store_auxiliary_state_for_request("r0", key_len=2))
+ 
+-        self.assertEqual(calls, [(3, cache)])
++        self.assertEqual(calls, [(3, cache), (3, cache)])
+ 
+     def test_dense_batched_attention_helper_supports_single_request(self):
+         runner = object.__new__(MlxModelRunner)
+@@ -684,6 +713,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 8
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -744,6 +774,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 128
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -801,6 +832,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 512
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -966,10 +998,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
+         req.kv.mamba_next_track_idx = 0
+         req.kv.mamba_last_track_seqlen = 64
+-        component = MlxAuxiliaryStateComponent(
+-            SimpleNamespace(req_to_token_pool=pool),
+-            SimpleNamespace(enable_mamba_extra_buffer=False),
+-        )
++        component = _aux_component(MlxAuxiliaryStateComponent, pool)
+         insert_params = InsertParams()
+ 
+         cache_len = component.prepare_for_caching_req(
+@@ -1006,10 +1035,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
+         req.kv.mamba_next_track_idx = 0
+         req.kv.mamba_last_track_seqlen = 64
+-        component = MlxAuxiliaryStateComponent(
+-            SimpleNamespace(req_to_token_pool=pool),
+-            SimpleNamespace(enable_mamba_extra_buffer=False),
+-        )
++        component = _aux_component(MlxAuxiliaryStateComponent, pool)
+         insert_params = InsertParams()
+ 
+         cache_len = component.prepare_for_caching_req(
+@@ -1046,10 +1072,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+         pool.alloc([req])
+         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
+         req.kv.mamba_next_track_idx = 0
+-        component = MlxAuxiliaryStateComponent(
+-            SimpleNamespace(req_to_token_pool=pool),
+-            SimpleNamespace(enable_mamba_extra_buffer=False),
+-        )
++        component = _aux_component(MlxAuxiliaryStateComponent, pool)
+         insert_params = InsertParams()
+ 
+         cache_len = component.prepare_for_caching_req(
+@@ -1083,10 +1106,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+         )
+         req = FakeRequest()
+         pool.alloc([req])
+-        component = MlxAuxiliaryStateComponent(
+-            SimpleNamespace(req_to_token_pool=pool),
+-            SimpleNamespace(enable_mamba_extra_buffer=False),
+-        )
++        component = _aux_component(MlxAuxiliaryStateComponent, pool)
+         insert_params = InsertParams()
+ 
+         component.prepare_for_caching_req(
+@@ -1208,7 +1228,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
+             metrics_reporter=None,
+             draft_worker=None,
+             model_worker=SimpleNamespace(
+-                prepare_for_kv_cache_release=lambda req: events.append(
++                prepare_for_kv_cache_release=lambda req, tree_cache=None: events.append(
+                     ("prepare", req.rid)
+                 )
+             ),
+@@ -1520,6 +1540,9 @@ if _HAS_MLX:
+             self.mamba_branching_seqlen = None
+             self.inflight_middle_chunks = 0
+             self.mamba_branching_seqlen = None
++            # Read by prefill_start to pre-size the request's cache.
++            self.sampling_params = SimpleNamespace(max_new_tokens=None)
++            self.origin_input_ids = []
+ 
+     class FakeTpWorker:
+         def __init__(self, next_token_ids):
 diff --git a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
 --- a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
@@ -120,6 +278,78 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_max_running_requests
  
      def test_radix_enabled_free_does_not_touch_aux_slot(self):
          # Retention contract: with the radix cache enabled the tree component
+diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
+--- a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
++++ b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
+@@ -11,7 +11,8 @@ dtype.  These tests pin the inference rules:
+ - unquantized projections: weight dtype (unchanged behavior);
+ - quantized projections: the quantization ``scales`` dtype (== compute
+   dtype);
+-- quantized without usable scales: float32 (the conservative fallback).
++- quantized without usable scales: the module's floating-point parameter
++  dtype (mxfp4 scales are uint8 exponents), float32 when it has none.
+ """
+ 
+ from __future__ import annotations
+@@ -90,18 +91,33 @@ class TestPoolDtypeInference(CustomTestCase):
+         _, _, dtype = _runner_for(model)._get_attn_config()
+         self.assertEqual(dtype, mx.float16)
+ 
+-    def test_quantized_without_usable_scales_falls_back_to_float32(self):
++    def test_quantized_without_usable_scales_follows_module_float_dtype(self):
+         model = _tiny_qwen2_model()
+         model.set_dtype(mx.bfloat16)
+         nn.quantize(model, group_size=64, bits=4)
+         for layer in model.model.layers:
+-            # Simulate a packed layer whose scales are not a float array
+-            # (e.g. an exotic quant format): the conservative fallback must
+-            # hold.
++            # Scales that are not a float array (mxfp4 keeps uint8 exponents)
++            # say nothing about the compute dtype; the projection output
++            # follows the module's floating-point parameters (here the bf16
++            # projection biases).
+             layer.self_attn.k_proj.scales = layer.self_attn.k_proj.scales.astype(
+                 mx.uint32
+             )
+         _, _, dtype = _runner_for(model)._get_attn_config()
++        self.assertEqual(dtype, mx.bfloat16)
++
++    def test_quantized_without_any_float_parameter_falls_back_to_float32(self):
++        model = _tiny_qwen2_model()
++        model.set_dtype(mx.bfloat16)
++        nn.quantize(model, group_size=64, bits=4)
++        for layer in model.model.layers:
++            attn = layer.self_attn
++            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
++                proj = getattr(attn, name)
++                for field in ("scales", "biases", "bias"):
++                    if field in proj:
++                        proj[field] = proj[field].astype(mx.uint32)
++        _, _, dtype = _runner_for(model)._get_attn_config()
+         self.assertEqual(dtype, mx.float32)
+ 
+ 
+diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
+--- a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
++++ b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
+@@ -154,7 +154,7 @@ class TestModelRunnerGateWiring(CustomTestCase):
+             self.dir, {"model_type": "muse_glimmer", "model_file": "evil.py"}
+         )
+         with patch(
+-            "sglang.srt.hardware_backend.mlx.model_runner.mlx_lm_load"
++            "sglang.srt.hardware_backend.mlx.model_runner.load_text_model"
+         ) as loader:
+             with self.assertRaisesRegex(RemoteCodeGateError, "--trust-remote-code"):
+                 MlxModelRunner(model_path=str(self.dir), trust_remote_code=False)
+@@ -168,7 +168,7 @@ class TestModelRunnerGateWiring(CustomTestCase):
+             self.dir, {"model_type": "muse_glimmer", "model_file": "evil.py"}
+         )
+         with patch(
+-            "sglang.srt.hardware_backend.mlx.model_runner.mlx_lm_load",
++            "sglang.srt.hardware_backend.mlx.model_runner.load_text_model",
+             side_effect=self._StopInit,
+         ) as loader:
+             with self.assertRaises(self._StopInit):
 diff --git a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
 --- a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py

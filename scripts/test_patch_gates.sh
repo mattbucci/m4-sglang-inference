@@ -13,7 +13,7 @@
 #   (c) every patch FAILS `git apply --check` on the live (already-patched)
 #       tree (rerun safety — a patch that still applies twice is mis-anchored);
 #   (d) upstream's MLX unit tests (test/registered/unit/hardware_backend/mlx)
-#       pass on the live tree, except the files issue #42 still tracks.
+#       pass on the live tree (patch 051 updates the fakes our patches outgrew).
 #       GATE_UPSTREAM_TESTS=0 skips it (needs the conda env with mlx).
 #
 # Usage:
@@ -75,8 +75,8 @@ done
 echo "gate (c): $C_OK/$N correctly fail on the patched tree"
 
 # --- gate (d): upstream MLX unit tests on the live tree ---
-# Files issue #42 still tracks (they pass on pristine v0.5.23, not yet on the patched tree).
-D_SKIP="test_attention_patching.py test_mlx_remote_code_gate.py test_mlx_pool_dtype.py"
+# Space-separated file names to leave out (none: every file passes on the patched tree).
+D_SKIP="${GATE_UPSTREAM_SKIP:-}"
 if [ "${GATE_UPSTREAM_TESTS:-1}" = 1 ] && python -c "import mlx.core" 2>/dev/null; then
   D_OK=0; D_N=0
   for t in "$SGLANG_DIR"/test/registered/unit/hardware_backend/mlx/test_*.py; do
@@ -88,7 +88,7 @@ if [ "${GATE_UPSTREAM_TESTS:-1}" = 1 ] && python -c "import mlx.core" 2>/dev/nul
       echo "  GATE-D FAIL: $(basename "$t")"; FAIL=1
     fi
   done
-  echo "gate (d): $D_OK/$D_N upstream MLX unit test files pass (skipped: $D_SKIP)"
+  echo "gate (d): $D_OK/$D_N upstream MLX unit test files pass${D_SKIP:+ (skipped: $D_SKIP)}"
 else
   echo "gate (d): skipped (GATE_UPSTREAM_TESTS=0 or no mlx in this python)"
 fi
