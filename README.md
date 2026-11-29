@@ -150,10 +150,11 @@ loop). `launch.sh` knobs: `CTX`, `MEM_FRAC`,
 inert on this backend: KV stays bf16).
 
 Several streams on the Qwen3.5/3.6 presets: `SGLANG_MLX_BATCH_MROPE_DECODE=1` (patch 035, the
-`qwen35` and `qwen36` default, `MAX_RUNNING=8` on `qwen36`) decodes a step of several requests as one
-forward. Aggregate tok/s at 1 / 2 / 4 / 8 streams: qwen36 94.6 / 124.5 / 163.9 / 187.7 (93.3 / 92.1 /
-97.7 / 95.6 with one forward per request), qwen36-27b 14 / 26 / 36 / 37 (14 / 14 / 15 / 14, its preset
-default); a single stream does not move. With the flag a greedy request's text depends on which of its
+`qwen35`, `qwen36` and `qwen36-27b` default; `MAX_RUNNING=8` on `qwen36`, 4 on `qwen36-27b`) decodes a
+step of several requests as one forward. Aggregate tok/s at 1 / 2 / 4 / 8 streams: qwen36 94.6 / 124.5 /
+163.9 / 187.7 (93.3 / 92.1 / 97.7 / 95.6 with one forward per request), qwen36-27b 15.1 / 27.7 / 39.8 /
+37.9 (14.9 / 15.6 / 16.0 / 15.0; Qwen3.8-27B and Qwopus within 1.5 tok/s of it); a single stream does
+not move. With the flag a greedy request's text depends on which of its
 steps had company (one row and several rows round differently in MLX); `=0` keeps solo text under load.
 Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2026-11-12/streams/`,
 `benchmarks/perf/2026-11-29/streams/`.

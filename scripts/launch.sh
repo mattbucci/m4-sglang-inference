@@ -356,7 +356,16 @@ apply_preset() {
             # 2048-token chunks: an 8192-token chunk into a 26K-token prefill on a
             # 27B DeltaNet build panicked the GPU driver (IOGPUMemory
             # "completeMemory() prepare count underflow", macOS 26.2).
-            CTX=32768; MAX_RUNNING=1; CHUNKED=2048
+            # Patch 035 (on by default, =0 runs one forward per request): a step
+            # of several requests decodes as one forward. Qwen3.6-27B, 1 / 2 / 4 /
+            # 8 streams: 15.1 / 27.7 / 39.8 / 37.9 tok/s aggregate against 14.9 /
+            # 15.6 / 16.0 / 15.0; Qwen3.8-27B 15.2 / 28.0 / 40.5 / 40.4, Qwopus
+            # 15.1 / 27.6 / 39.5 / 40.9 (benchmarks/perf/2026-11-29/streams/).
+            # Past four streams the aggregate stops and each stream halves, so
+            # four slots. Greedy text then depends on which steps had company
+            # (one row and several round differently); =0 keeps solo text.
+            export SGLANG_MLX_BATCH_MROPE_DECODE="${SGLANG_MLX_BATCH_MROPE_DECODE:-1}"
+            CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser qwen3"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder"
