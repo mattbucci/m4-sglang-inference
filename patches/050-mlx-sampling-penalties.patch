@@ -1,0 +1,385 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -30,7 +30,8 @@ import logging
+ import os
+ import time
+ from dataclasses import dataclass
+-from typing import Any
++from types import MappingProxyType
++from typing import Any, Mapping
+ 
+ import mlx.core as mx
+ import numpy as np
+@@ -86,6 +87,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     MlxSamplingParams,
+     MlxStepLogprobs,
+     all_greedy,
++    apply_penalties,
+     compute_logprobs,
+     lazy_logprob_arrays,
+     sample_tokens,
+@@ -235,6 +237,11 @@ class MlxModelRunner:
+     _dspark_capture = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
++    # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
++    _attention_wrapper_batchable = True
++    _mrope_batched_decode = False
++    # Per-request penalty rows (see set_request_penalties); a real dict from __init__.
++    _req_penalties: Mapping[str, tuple] = MappingProxyType({})
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -474,6 +481,9 @@ class MlxModelRunner:
+         self._req_caches: dict[str, list[Any]] = {}
+         self._req_token_ids: dict[str, list[int]] = {}
+         self._req_sampling: dict[str, MlxSamplingParams] = {}
++        # rid -> (additive [vocab] or None, scaling [vocab] or None), rebuilt by the
++        # worker at every fresh launch; penalized batches never chain.
++        self._req_penalties: dict[str, tuple] = {}
+         # req_id -> the mRoPE delta its prompt left on an mlx_vlm language
+         # model (see _keep_position_delta).
+         self._req_rope_delta: dict[str, Any] = {}
+@@ -2043,6 +2053,7 @@ class MlxModelRunner:
+         caches: list[list[Any]],
+         edit_rows: mx.array | None = None,
+         logprob_spec: MlxLogprobSpec | None = None,
++        penalized: bool = False,
+     ) -> tuple[mx.array, MlxLazyLogprobs | None]:
+         """Pick one token per row of ``last_logits`` — lazily, inside the graph.
+ 
+@@ -2050,13 +2061,16 @@ class MlxModelRunner:
+         edits) is exactly the pre-sampling ``mx.argmax``.  ``edit_rows`` is the
+         worker's pre-combined additive [B, vocab] array (grammar mask +
+         logit_bias), applied before token selection and logprobs, mirroring the
+-        CUDA ``ModelRunner._preprocess_logits`` order.  Positions for seeded
++        CUDA ``ModelRunner._preprocess_logits`` order, after the request's
++        penalties (``penalized`` when the caller applied them).  Positions for seeded
+         rows come from the attention cache offsets; they are build-time Python
+         ints, so this is chained-decode safe.
+         """
+         if not self._enable_sampling:
+             return mx.argmax(last_logits, axis=-1), None
+         params = [self._req_sampling[rid] for rid in req_ids]
++        if not penalized:
++            last_logits = self._penalized(last_logits, req_ids)
+         edited = self._edited_logits(last_logits, edit_rows)
+         greedy = all_greedy(params)
+         # Shared by sampling and logprobs; None when neither needs it.
+@@ -2090,6 +2104,38 @@ class MlxModelRunner:
+         )
+         return tokens, lazy_logprobs
+ 
++    def set_request_penalties(self, rows: dict[str, tuple | None]) -> None:
++        """Install each request's penalty rows for the next launch; None clears."""
++        for rid, row in rows.items():
++            if row is None:
++                self._req_penalties.pop(rid, None)
++            else:
++                self._req_penalties[rid] = row
++
++    def _penalized(self, last_logits: mx.array, req_ids: list[str]) -> mx.array:
++        """``last_logits`` with each request's penalties applied, as given when none."""
++        rows = [self._req_penalties.get(rid) for rid in req_ids]
++        if not any(rows):
++            return last_logits
++        vocab = last_logits.shape[-1]
++        adds = [row[0] if row else None for row in rows]
++        scales = [row[1] if row else None for row in rows]
++        for part in adds + scales:
++            if part is not None and part.shape[-1] != vocab:
++                raise RuntimeError(
++                    "Penalty rows do not match the model's vocabulary: "
++                    f"sampling_info.vocab_size={part.shape[-1]} vs lm_head width {vocab}"
++                )
++        add = None
++        if any(a is not None for a in adds):
++            zero = mx.zeros((vocab,), dtype=mx.float32)
++            add = mx.stack([a if a is not None else zero for a in adds])
++        scale = None
++        if any(c is not None for c in scales):
++            one = mx.ones((vocab,), dtype=mx.float32)
++            scale = mx.stack([c if c is not None else one for c in scales])
++        return apply_penalties(last_logits.astype(mx.float32), add, scale)
++
+     def _edited_logits(
+         self, last_logits: mx.array, edit_rows: mx.array | None
+     ) -> mx.array:
+@@ -2994,7 +3040,8 @@ class MlxModelRunner:
+                 req_ids=req_ids,
+                 plain_logits=edit_rows is None
+                 and logprob_spec is None
+-                and logits_hook is None,
++                and logits_hook is None
++                and not any(rid in self._req_penalties for rid in req_ids),
+             )
+             if pending is not None:
+                 return pending
+@@ -3020,15 +3067,18 @@ class MlxModelRunner:
+                 caches, batched_input, list(req_ids)
+             )
+ 
++        penalized = False
+         if logits_hook is not None:
+-            # CUDA edit order: grammar mask + logit_bias first, custom
+-            # processors second, sanitization last (inside selection).
++            # CUDA edit order: penalties, grammar mask + logit_bias, custom
++            # processors, sanitization last (inside selection).
++            last_logits = self._penalized(last_logits, list(req_ids))
++            penalized = True
+             if edit_rows is not None:
+                 last_logits = last_logits.astype(mx.float32) + edit_rows
+                 edit_rows = None
+             last_logits = self._run_logits_hook(last_logits, logits_hook)
+         lazy_tokens, lazy_logprobs = self._select_tokens_with_logprobs(
+-            last_logits, list(req_ids), caches, edit_rows, logprob_spec
++            last_logits, list(req_ids), caches, edit_rows, logprob_spec, penalized=penalized
+         )
+         return MlxPendingDecode(
+             lazy_tokens=lazy_tokens,
+@@ -3167,6 +3217,8 @@ class MlxModelRunner:
+         only through release_request_row, while the request owns its row."""
+         self._req_token_ids.pop(req_id, None)
+         self._req_sampling.pop(req_id, None)
++        if req_id in self._req_penalties:
++            self._req_penalties.pop(req_id)
+         if self._native_prefix_on:
+             self._native_req.pop(req_id, None)
+         if self._lookup_rows:
+@@ -3185,6 +3237,8 @@ class MlxModelRunner:
+         """Clear all request states."""
+         self._req_token_ids.clear()
+         self._req_sampling.clear()
++        if self._req_penalties:
++            self._req_penalties.clear()
+         if self._lookup_rows:
+             self._lookup_limits.clear()
+             self._lookup_state.clear()
+diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+--- a/python/sglang/srt/hardware_backend/mlx/sampling.py
++++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
+@@ -9,10 +9,14 @@ sampled tokens as step N+1's input ids, with no host sync.
+ Semantics mirror ``top_k_top_p_min_p_sampling_from_probs_torch`` /
+ ``multinomial_with_seed`` in ``sglang/srt/layers/sampler.py``.
+ 
++Penalties (frequency, presence, repetition, min_new_tokens) follow
++``sglang/srt/sampling/penaltylib``: additive penalties, then repetition
++scaling, then the grammar mask and logit_bias (:func:`penalty_rows`,
++:func:`apply_penalties`).  The rows are rebuilt from the request's output
++at every fresh launch, so penalized batches never chain.
++
+ Gaps against that backend:
+ 
+-* Penalties (frequency/presence/repetition) are not applied (warned once
+-  per process).
+ * Custom logit processors run on pure-decode steps only: the first
+   generated token and decode steps mixed into an extend batch are not
+   processed (``apply_custom_logit_processor`` requires logits rows to
+@@ -28,9 +32,10 @@ from __future__ import annotations
+ 
+ import logging
+ from dataclasses import dataclass
+-from typing import Any
++from typing import Any, Iterable, Optional, Sequence
+ 
+ import mlx.core as mx
++import numpy as np
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -44,8 +49,6 @@ DEFAULT_SAMPLING_SEED = 42
+ # meaningfully cheaper than the [B, vocab] one it replaces.
+ MAX_BOUNDED_TOP_K = 1024
+ 
+-_warned_ignored_penalties = False
+-
+ 
+ @dataclass(frozen=True)
+ class MlxSamplingParams:
+@@ -62,17 +65,6 @@ class MlxSamplingParams:
+         cls, req: Any, deterministic_seeding: bool = False
+     ) -> MlxSamplingParams:
+         sp = req.sampling_params
+-        global _warned_ignored_penalties
+-        if not _warned_ignored_penalties and (
+-            sp.frequency_penalty != 0.0
+-            or sp.presence_penalty != 0.0
+-            or sp.repetition_penalty != 1.0
+-        ):
+-            _warned_ignored_penalties = True
+-            logger.warning(
+-                "MLX sampling ignores frequency/presence/repetition penalties; "
+-                "a request specified them. (Warning logged once.)"
+-            )
+         # Seed contract, identical to every other backend: SamplingBatchInfo
+         # populates sampling_seed only under --enable-deterministic-inference,
+         # and then seeds every row (default DEFAULT_SAMPLING_SEED).  Outside
+@@ -148,6 +140,73 @@ def lazy_logprob_arrays(lazy_logprobs: MlxLazyLogprobs | None) -> list[mx.array]
+     return arrays
+ 
+ 
++def request_stop_ids(req: Any) -> set[int]:
++    """The ids min_new_tokens bans, as BatchedMinNewTokensPenalizer collects them."""
++    ids = set(req.sampling_params.stop_token_ids or ()) | set(req.eos_token_ids or ())
++    tokenizer = req.tokenizer
++    if tokenizer is not None:
++        ids |= set(tokenizer.additional_stop_token_ids or ())
++        if tokenizer.eos_token_id is not None:
++            ids.add(tokenizer.eos_token_id)
++    return {i for i in ids if i is not None}
++
++
++def request_penalized(req: Any) -> bool:
++    """True while a request's logits depend on its own output so far."""
++    sp = req.sampling_params
++    return (
++        sp.frequency_penalty != 0.0
++        or sp.presence_penalty != 0.0
++        or sp.repetition_penalty != 1.0
++        or sp.min_new_tokens > len(req.output_ids)
++    )
++
++
++def penalty_rows(
++    *,
++    output_ids: Sequence[int],
++    vocab_size: int,
++    frequency: float,
++    presence: float,
++    repetition: float,
++    min_new_tokens: int,
++    stop_ids: Iterable[int],
++) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
++    """One request's (additive, scaling) [vocab] float32 rows, None where inert.
++
++    penaltylib semantics: frequency subtracts per occurrence in the output,
++    presence once per distinct output token, min_new_tokens bans the stop ids
++    while the output is shorter, and repetition scales every output token's
++    logit (times below zero, divided above).  The prompt is not counted.
++    """
++    out = np.asarray([t for t in output_ids if 0 <= t < vocab_size], dtype=np.int64)
++    add = None
++    if out.size and (frequency != 0.0 or presence != 0.0):
++        counts = np.bincount(out, minlength=vocab_size).astype(np.float32)
++        add = -(frequency * counts + presence * (counts > 0).astype(np.float32))
++    if min_new_tokens > len(output_ids):
++        banned = [i for i in stop_ids if 0 <= i < vocab_size]
++        if banned:
++            add = np.zeros(vocab_size, dtype=np.float32) if add is None else add
++            add[banned] = -np.inf
++    scale = None
++    if out.size and repetition != 1.0:
++        scale = np.ones(vocab_size, dtype=np.float32)
++        scale[np.unique(out)] = repetition
++    return add, scale
++
++
++def apply_penalties(
++    logits32: mx.array, add: Optional[mx.array], scale: Optional[mx.array]
++) -> mx.array:
++    """Additive penalties, then repetition scaling (penaltylib order)."""
++    if add is not None:
++        logits32 = logits32 + add
++    if scale is not None:
++        logits32 = mx.where(logits32 < 0, logits32 * scale, logits32 / scale)
++    return logits32
++
++
+ def all_greedy(params: list[MlxSamplingParams]) -> bool:
+     return all(p.is_greedy for p in params)
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
+--- a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
++++ b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
+@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, List, Optional
+ import mlx.core as mx
+ 
+ from sglang.srt.environ import envs
++from sglang.srt.hardware_backend.mlx.sampling import request_penalized
+ from sglang.srt.managers.overlap_utils import resolve_forward_inputs
+ from sglang.srt.runtime_context import get_device
+ from sglang.srt.utils import DynamicGradMode
+@@ -76,8 +77,8 @@ class SchedulerMlxOverlapMixin:
+     def _mlx_batch_chain_safe(self: Scheduler, batch: ScheduleBatch) -> bool:
+         """False when per-step CPU logit state forbids chained decode.
+ 
+-        Grammar vocab masks and custom logit processors depend on the
+-        previous token being materialized; a chained step is built before
++        Grammar vocab masks, custom logit processors and penalties depend on
++        the previous token being materialized; a chained step is built before
+         that, so those batches launch fresh every step.
+         """
+         if not get_device().mlx_enable_sampling:
+@@ -87,7 +88,11 @@ class SchedulerMlxOverlapMixin:
+             return True
+         # batch.has_grammar, not sampling_info.grammars: the latter is only
+         # populated at forward launch (see _build_logit_edit_rows).
+-        return not (batch.has_grammar or sampling_info.has_custom_logit_processor)
++        return not (
++            batch.has_grammar
++            or sampling_info.has_custom_logit_processor
++            or any(request_penalized(req) for req in batch.reqs)
++        )
+ 
+     def _prepare_mlx_launch(self: Scheduler, batch: ScheduleBatch):
+         """Stamp scheduler bookkeeping before an MLX forward is launched."""
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -29,6 +29,9 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     MlxLogprobSpec,
+     MlxStepLogprobs,
+     lazy_logprob_arrays,
++    penalty_rows,
++    request_penalized,
++    request_stop_ids,
+ )
+ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+ from sglang.srt.managers.tp_worker import TpModelWorker
+@@ -433,6 +436,37 @@ class MlxTpModelWorker(TpModelWorker):
+         rows = mx.array(combined.numpy())
+         return {req.rid: rows[i] for i, req in enumerate(batch.reqs)}
+ 
++    def _push_penalty_rows(self, batch: ScheduleBatch) -> None:
++        """Give the runner each request's penalty rows for this launch.
++
++        Built from the request's output at launch, which is current because
++        penalized batches never chain (scheduler_mixin._mlx_batch_chain_safe).
++        """
++        if not self._sampling_active(batch):
++            return
++        vocab_size = batch.sampling_info.vocab_size
++        rows = {}
++        for req in batch.reqs:
++            row = None
++            if request_penalized(req):
++                sp = req.sampling_params
++                add, scale = penalty_rows(
++                    output_ids=req.output_ids,
++                    vocab_size=vocab_size,
++                    frequency=sp.frequency_penalty,
++                    presence=sp.presence_penalty,
++                    repetition=sp.repetition_penalty,
++                    min_new_tokens=sp.min_new_tokens,
++                    stop_ids=request_stop_ids(req),
++                )
++                if add is not None or scale is not None:
++                    row = (
++                        None if add is None else mx.array(add),
++                        None if scale is None else mx.array(scale),
++                    )
++            rows[req.rid] = row
++        self._mlx_runner.set_request_penalties(rows)
++
+     def _logprob_rows(
+         self, batch: ScheduleBatch
+     ) -> dict[str, tuple[int, tuple[int, ...] | None]] | None:
+@@ -586,6 +620,7 @@ class MlxTpModelWorker(TpModelWorker):
+             )
+ 
+         self._cleanup_stale_rids(forward_mode, {req.rid for req in reqs})
++        self._push_penalty_rows(batch)
+         self._note_launch(req.rid for req in reqs)
+ 
+         if forward_mode.is_decode():
