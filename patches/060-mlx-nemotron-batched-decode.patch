@@ -1,0 +1,109 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index cdf9fc1..4082a4e 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -271,6 +271,7 @@ class MlxModelRunner:
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
++    _position_free_batched_decode = False
+     # Inert ladder (set in __init__); immutable while disabled, so one shared default is safe.
+     _sdpa_block_ladder = SdpaBlockLadder(False)
+     # LoopCD on a looped Inkling (see _maybe_patch_inkling2_loopcd): the keyword that
+@@ -500,6 +501,30 @@ class MlxModelRunner:
+                 "MLX batched mRoPE decode enabled: steps of two or more "
+                 "requests run as one forward"
+             )
++        # Position-free attention (NemotronH: neither ``rope`` nor
++        # ``rotary_emb``) batches through the wrapper's no-rotation branch;
++        # opt-in, and only for a step of two or more requests.
++        first_attention = (
++            None
++            if self._native_cache_only or not self._cache_layout.attention_layer_indices
++            else self._attention_module_for_layer(
++                self._cache_layout.first_attention_layer_index
++            )
++        )
++        self._position_free_batched_decode = bool(
++            os.environ.get("SGLANG_MLX_BATCH_NOPE_DECODE") == "1"
++            and first_attention is not None
++            and not self._attention_wrapper_batchable
++            and not self._mrope_batched_decode
++            and self._cache_layout.has_auxiliary_state
++            and not hasattr(first_attention, "rope")
++            and not hasattr(first_attention, "rotary_emb")
++        )
++        if self._position_free_batched_decode:
++            logger.info(
++                "MLX batched decode for position-free attention enabled: steps "
++                "of two or more requests run as one forward"
++            )
+         # req_id -> _req_rope_delta as a Python int, read once per request.
+         self._req_position_delta: dict[str, int] = {}
+         self._lookup_rows = self._lookup_rows_from_env()
+@@ -2195,7 +2220,8 @@ class MlxModelRunner:
+     def _batches_decode(self, batch_size: int) -> bool:
+         """Whether a decode step of this many requests runs as one forward."""
+         return self._attention_wrapper_batchable or (
+-            self._mrope_batched_decode and batch_size > 1
++            (self._mrope_batched_decode or self._position_free_batched_decode)
++            and batch_size > 1
+         )
+ 
+     def _forward_lazy_token(self, input_ids, cache, needs_logits, req_id, *args, **kw):
+@@ -2529,6 +2555,11 @@ class MlxModelRunner:
+         layer_caches: list[Any],
+     ) -> mx.array:
+         """Decode one auxiliary layer, batching when native cache supports it."""
++        if all(isinstance(cache, _NullLayerCache) for cache in layer_caches):
++            # A cache-less block (NemotronH MoE / MLP) is row-independent.
++            return layer(hidden_states, mask=None, cache=None)
++        if self._can_batch_auxiliary_block(layer, layer_caches):
++            return self._decode_auxiliary_block_batched(layer, hidden_states, layer_caches)
+         if self._can_batch_auxiliary_layer(layer, layer_caches):
+             return self._decode_auxiliary_layer_batched(
+                 layer,
+@@ -2568,6 +2599,28 @@ class MlxModelRunner:
+             return False
+         return True
+ 
++    @staticmethod
++    def _can_batch_auxiliary_block(layer: Any, layer_caches: list[Any]) -> bool:
++        """A NemotronH Mamba2 block whose caches merge and split (ArraysCache)."""
++        if getattr(layer, "block_type", None) != "M" or not layer_caches:
++            return False
++        cache_type = type(layer_caches[0])
++        return callable(getattr(cache_type, "merge", None)) and all(
++            isinstance(cache, cache_type) and callable(getattr(cache, "extract", None))
++            for cache in layer_caches
++        )
++
++    @staticmethod
++    def _decode_auxiliary_block_batched(
++        layer: Any, hidden_states: mx.array, layer_caches: list[Any]
++    ) -> mx.array:
++        """The whole block on merged state, then each row's state back to its cache."""
++        batched_cache = MlxModelRunner._merge_auxiliary_caches(layer_caches)
++        out = layer(hidden_states, mask=None, cache=batched_cache)
++        for i, cache in enumerate(layer_caches):
++            MlxModelRunner._replace_cache_contents(cache, batched_cache.extract(i))
++        return out
++
+     @staticmethod
+     def _decode_auxiliary_layer_batched(
+         layer: Any,
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 5374079..d1da15c 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -344,8 +344,8 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         if self._mrope is not None:
+             return self._mrope_decode(queries, keys, values, gate, ctx)
+-        if inner.rope is None:
+-            # NoPE layer (flint's full-attention layers): no rotation at all.
++        if getattr(inner, "rope", None) is None:
++            # NoPE layer (flint's full-attention layers, NemotronH): no rotation.
+             pass
+         elif ctx.aot.rope is not None and window is None:
+             # AOT path: real .metallib RoPE + fused scatter into this layer's
