@@ -76,6 +76,11 @@ QWEN3_SAMPLING='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}'
 # 55K-token handoff on qwen36, 120 s to the first token without it, 1.3 s with it
 # (benchmarks/session-endurance/tool-choice-none-handoff-2026-11-28.json).
 PRESERVE_THINKING='{"preserve_thinking": true}'
+# Qwen3, Qwen3.5 and Gemma 4 checkpoint templates do the same with no switch:
+# scripts/{qwen3,qwen35,gemma4}_chat_template.jinja are those templates with the
+# same preserve_thinking condition (byte-identical without it; issue #38).
+# Nemotron's own template has the switch under another name.
+KEEP_HISTORY_THINKING='{"truncate_history_thinking": false}'
 CHAT_TEMPLATE=""
 REASONING=""
 WARMUP=""
@@ -148,6 +153,8 @@ apply_preset() {
             # patch 014's Gemma4ImageOnlyProcessor stands in for the missing
             # preprocessor_config.json / video_preprocessor_config.json.
             MODEL="${MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/gemma4_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # 32K context, radix cache on, pool capped at CTX * MAX_RUNNING
             # tokens; 1024-token chunks as on gemma4-31b.
             CTX=32768; MAX_RUNNING=2; CHUNKED=1024
@@ -164,6 +171,8 @@ apply_preset() {
             # --reasoning-parser gemma4 — see gemma4 preset comment for why.
             # --tool-call-parser gemma4 — see gemma4 preset comment for why.
             MODEL="${MODEL:-mlx-community/gemma-4-31b-it-mxfp4}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/gemma4_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # 32K context, radix cache on. A cold read runs at ~85 tok/s
             # (17K tokens in 196 s), and a follow-up turn on the same prefix
             # returns in 5 s with the same greedy text as a cold run. The pool
@@ -189,6 +198,8 @@ apply_preset() {
             # MlxAuxiliaryStatePool (no_buffer strategy, patch 008); greedy
             # determinism validated on the same machinery as qwen36.
             MODEL="${MODEL:-mlx-community/Qwen3.5-27B-4bit}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/qwen35_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # MAX_RUNNING=4: patch 034 keeps the mRoPE position delta per
             # request, and patch 035 (on by default for this preset, =0
             # restores one forward per request) decodes a step of several
@@ -212,6 +223,8 @@ apply_preset() {
             # most workloads (~10 GB resident vs ~14 GB). Radix cache enabled
             # (same aux-state snapshot path as qwen35).
             MODEL="${MODEL:-mlx-community/Qwen3.5-9B-MLX-8bit}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/qwen35_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # Neither the checkpoint nor Qwen/Qwen3.5-9B ships a
             # generation_config.json; the 27B's values are the model card's
             # thinking-mode setting for precise coding.
@@ -229,6 +242,8 @@ apply_preset() {
             # (non-Coder, non-3.5/3.6) emits JSON-in-tag `<tool_call>{json}</tool_call>`
             # which the qwen25 parser handles.
             MODEL="${MODEL:-mlx-community/Qwen3-32B-4bit-DWQ}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/qwen3_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # The checkpoint ships no generation_config.json, so a chat request
             # with no sampling fields would decode at temperature 1.0 over the
             # whole vocabulary. This build holds a third of its probability
@@ -254,6 +269,8 @@ apply_preset() {
             # batched decode path (patch 011); the real ceiling is set by
             # what fits in the activation budget, and 16 fits.
             MODEL="${MODEL:-mlx-community/Qwen3-30B-A3B-4bit-DWQ}"
+            CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/qwen3_chat_template.jinja"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
             # No generation_config.json in the checkpoint: the base model's
             # sampling defaults stand in (see qwen3-32b).
             SAMPLING_FALLBACK="${SAMPLING_FALLBACK-$QWEN3_SAMPLING}"
@@ -366,6 +383,7 @@ apply_preset() {
             # routes make_cache() through language_model. Smoke-test at
             # MAX_RUNNING=1 like the other hybrids.
             MODEL="${MODEL:-mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit}"
+            TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$KEEP_HISTORY_THINKING}"
             CTX=32768; MAX_RUNNING=1; CHUNKED=4096
             # Radix cache enabled: Mamba2 state rides the same
             # MlxAuxiliaryStatePool snapshot path as DeltaNet.

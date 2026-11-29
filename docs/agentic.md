@@ -46,7 +46,12 @@ across all 12 ecosystems in the 26-instance test set.**
   a 55K-token handoff on qwen36 reaches its first token in 1.3 s instead of 120 s, 6/6
   handoffs structured
   ([receipt](../benchmarks/session-endurance/tool-choice-none-handoff-2026-11-28.json)). A
-  typed follow-up in an interactive omp session goes through the same template path.
+  typed follow-up in an interactive omp session goes through the same template path. The
+  Qwen3, Qwen3.5 and Gemma 4 presets serve their checkpoint's template with the same
+  `preserve_thinking` condition (`scripts/{qwen3,qwen35,gemma4}_chat_template.jinja`,
+  byte-identical without it) and `nemotron-30b` passes its template's own
+  `truncate_history_thinking: false`, so their handoffs keep the agent prompt up to its
+  generation tail (`scripts/eval/test_preserve_thinking_templates_unit.py`).
 - **Calibration:** the engagement-to-resolve gap is the model characterization. qwen36
   patches look right (correct file, valid syntax, usually no regressions) but miss the
   semantic intent in most cases. Trust it for first-pass exploration; verify with tests.
