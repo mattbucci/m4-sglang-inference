@@ -62,6 +62,8 @@ FLEET_PALETTE = {
     "white": "#f0f6fc", "tan": "#b89b7a",
     # Searched against the six MoE colours: >= 1.6x every separation floor, 3.4:1 on the panel.
     "purple": "#a034e8",
+    # Searched against the seven MoE colours above: >= 1.68x every floor, 3.4:1 on the panel.
+    "forest": "#008000",
 }
 
 MODEL_CLASSES = {"moe": "MoE", "dense": "Dense"}
@@ -111,6 +113,7 @@ MODELS = {
     "flint-int4": _model("Flint int4 (MoE, SWA + sinks)", "moe", "4bit", "yellow", "D",
                          cold=[f"{_FLINT}/quiet/ladder.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),
     "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
+    "gemma4": _model("Gemma 4 26B-A4B 4-bit (MoE, SWA)", "moe", "4bit", "forest", "d", baseline="gemma4"),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",
@@ -126,6 +129,7 @@ MODELS = {
         "Qwen3.5-27B 4-bit (DeltaNet)", "dense", "4bit", "white", "<", baseline="qwen35",
         streams=[f"{_STREAMS}/landed/q35-batched.json", f"{_STREAMS}/landed/q35-batched2.json"],
         results="qwen35-27b-4bit"),
+    "gemma4-31b": _model("Gemma 4 31B mxfp4 (Dense, SWA)", "dense", "4bit", "purple", "8", baseline="gemma4-31b"),
     "qwen3-32b": _model("Qwen3-32B 4-bit DWQ (Dense)", "dense", "4bit", "tan", "*",
                         baseline="qwen3-32b", results="qwen3-32b-4bit",
         streams=[f"{_STAGEB}/ab-qwen3-32b-base-a.streams.json", f"{_STAGEB}/ab-qwen3-32b-base-b.streams.json"]),

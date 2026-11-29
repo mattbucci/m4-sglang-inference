@@ -39,6 +39,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` | looped MoE 26B-A3.4B, SWA | 17 GB | 29.9 / 28.2 / 25.5§ | 85 s | 32K measured |
+| `gemma4` | `gemma-4-26b-a4b-it-4bit` | MoE 26B-A4B, SWA + VL | 14 GB | 60.0 / 43.2 / 26.5§ | 68 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
 | `qwen36-27b` | `Qwen3.6-27B-4bit` | DeltaNet hybrid+VL | 14 GB | 15.0 / 14.4 / 13.1 | 298 s | 32K measured, 256K label |
@@ -46,11 +47,12 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `qwen36-27b` + `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` | in-house build, published | DeltaNet hybrid+VL | 15 GB | 14.6 / 14.2 / 13.2 | 302 s | 32K measured, 131K served |
 | `qwen35` | `Qwen3.5-27B-4bit` | DeltaNet hybrid+VL | 15 GB | 14.5 / 14.1 / 12.8 | 310 s | 32K measured, 256K label |
 | `qwen3-32b` | `Qwen3-32B-4bit-DWQ` | Dense | 18 GB | 12.0 / 10.5 / 7.5† | 494 s | 32K at `MEM_FRAC=0.5` |
+| `gemma4-31b` | `gemma-4-31b-it-mxfp4` | Dense 31B, SWA + VL | 16 GB | 11.5 / 9.0 / 5.9§ | 384 s | 32K preset |
 
 † The 0.45 pool caps `qwen3-32b` requests at 25,241 tokens, so its 32K point is served at
 `MEM_FRAC=0.5`. ‡ Cold-sweep receipt on the preset defaults (`benchmarks/perf/2026-11-13/rerun/`).
-§ Display awake; plain mlx-lm on the same checkpoint decodes 32.2 tok/s at 1K, so the looped
-model's own forward sets this ceiling.
+§ Display awake. For `inkling2`, plain mlx-lm on the same checkpoint decodes 32.2 tok/s at 1K,
+so the looped model's own forward sets this ceiling.
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while full-attention models halve or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
