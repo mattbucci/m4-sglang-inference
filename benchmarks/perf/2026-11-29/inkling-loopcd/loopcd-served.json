@@ -1,0 +1,71 @@
+{
+ "what": "LoopCD-Logits on inkling2 (patch 053, arXiv:2610.02185): served checks, thinking excluded, maximum strength 0.5",
+ "date": "2026-11-29",
+ "decode_tok_s_256_greedy_tokens": {
+  "stock-plain": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 30.59,
+    "ttft_s": 2.5
+   },
+   "32768": {
+    "prompt_tokens": 29554,
+    "decode_tok_s": 29.16,
+    "ttft_s": 74.9
+   }
+  },
+  "loopcd-plain": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 26.07,
+    "ttft_s": 2.8
+   },
+   "32768": {
+    "prompt_tokens": 29554,
+    "decode_tok_s": 26.28,
+    "ttft_s": 79.0
+   }
+  },
+  "stock-dspark": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 40.64,
+    "ttft_s": 2.4
+   },
+   "32768": {
+    "prompt_tokens": 29554,
+    "decode_tok_s": 29.93,
+    "ttft_s": 75.3
+   }
+  },
+  "loopcd-dspark": {
+   "1024": {
+    "prompt_tokens": 1096,
+    "decode_tok_s": 33.84,
+    "ttft_s": 2.9
+   },
+   "32768": {
+    "prompt_tokens": 29554,
+    "decode_tok_s": 25.53,
+    "ttft_s": 82.5
+   }
+  }
+ },
+ "note_decode": "the bench replies are thinking, which the default leaves unguided, so its DSpark counts equal the stock arm's; the reference visits run either way",
+ "gates_loopcd_dspark": {
+  "validate_capabilities": "3/3",
+  "probe_thinking": "THINKING VERIFIED",
+  "probe_codegen": "8/8 STRONG at max_tokens 2048 (5/8 at the probe's 400: reasoning takes the budget, as on the stock preset)",
+  "probe_defaults": "STRONG"
+ },
+ "prefix_cache_follow_up_18k": {
+  "turn1_ttft_s": 48.42,
+  "turn2_ttft_s": 0.98,
+  "cached": "18,282 of 18,445 prompt tokens"
+ },
+ "dspark_on_guided_replies": [
+  "299 tokens from 108 drafting forwards, 191 of 323 drafted tokens kept",
+  "299 tokens from 113 drafting and 1 replay-only forwards, 185 of 339 drafted tokens kept"
+ ],
+ "install_check": "the patched loop reproduced mlx-lm's hidden states bit for bit on mlx-community/Inkling-2-Mini-4bit (the server would not start otherwise)"
+}
