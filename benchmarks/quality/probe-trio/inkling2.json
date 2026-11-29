@@ -1,0 +1,34 @@
+{
+  "preset": "inkling2",
+  "model": "mlx-community/Inkling-2-Mini-4bit",
+  "timestamp": "2026-11-28T20:00:00",
+  "stack": "v0.5.23 + patches 002-045, env sglang-0523-inkling (mlx-lm e2b5bbd, ml-explore/mlx-lm#2086), native cache mode",
+  "probes": {
+    "validator": {
+      "verdict": "3/3",
+      "detail": "basic, tool_call (inkling2 parser), thinking"
+    },
+    "thinking": {
+      "verdict": "THINKING VERIFIED"
+    },
+    "codegen": {
+      "verdict": "STRONG",
+      "score": "8/8 at max_tokens 2048; 3/8 at the probe's 400 (359 reasoning tokens before the code)"
+    },
+    "defaults": {
+      "verdict": "STRONG",
+      "score": "8/8"
+    },
+    "vision": {
+      "verdict": "not run",
+      "detail": "Inkling 2 image processor not ported; text only"
+    },
+    "decode": {
+      "1024": "29.9 tok/s, TTFT 2.36 s",
+      "8192": "28.2 tok/s, TTFT 21.24 s",
+      "32768": "25.5 tok/s, TTFT 84.58 s",
+      "instrument": "bench_regression.sh (CTX=36000 MEM_FRAC=0.45 SGLANG_MLX_CACHE_LIMIT_GB=2), display awake",
+      "mlx_lm_reference": "32.2 tok/s at ~1K, plain generate_step"
+    }
+  }
+}

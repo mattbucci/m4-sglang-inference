@@ -383,6 +383,24 @@ apply_preset() {
             REASONING="--reasoning-parser nemotron_3"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
+        inkling2)
+            # Inkling-2-Mini (26.4B total / 3.4B active looped MoE: 24 layers, the
+            # 6..17 core runs 3 passes = 48 layer visits; 128 experts top-8; 1024-token
+            # local + 4 global layers; short convolutions; vision tower in the
+            # checkpoint). mlx-community's 4-bit build keeps the vendor's NVFP4 /
+            # MXFP8 experts. It needs mlx-lm PR 2086 (new models layout), so it runs
+            # from its own conda env (scripts/setup_inkling_env.sh). Patch 045: the
+            # runner keeps the model's own 48-entry cache list per request (native
+            # cache mode), so one request at a time and no radix cache; text only
+            # (the Inkling 2 image processor is not ported). Thinking is always on;
+            # its switch is reasoning_effort ("none" to "max", default 0.9).
+            CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
+            MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
+            CTX=32768; MAX_RUNNING=1; CHUNKED=2048
+            REASONING="--reasoning-parser inkling"
+            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser inkling2 --disable-radix-cache"
+            WARMUP="--skip-server-warmup"; WATCHDOG=1800
+            ;;
         flint)
             HYBRID_AUX=1
             # Recursive Flint (FlintForCausalLM): 39.8B-total / ~2.5B-active

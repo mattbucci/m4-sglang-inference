@@ -1,0 +1,681 @@
+diff --git a/python/sglang/srt/configs/inkling2.py b/python/sglang/srt/configs/inkling2.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/configs/inkling2.py
+@@ -0,0 +1,379 @@
++from typing import Any, TypedDict
++
++from transformers import PretrainedConfig
++
++from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
++
++# config.json architectures of the target model; looped checkpoints use the second.
++INKLING2_ARCHS = (
++    "Inkling2ForConditionalGeneration",
++    "Inkling2LoopForConditionalGeneration",
++)
++
++
++class Inkling2LoopConfig(TypedDict):
++    core_start: int
++    core_end: int
++    num_passes: int
++    gate_rank: int
++    # True when the checkpoint was trained to run any number of passes.
++    is_varloop: bool
++
++
++class Inkling2ModelConfig(InklingModelConfig):
++    model_type = "inkling2_model"
++
++    def __init__(
++        self,
++        *,
++        model_max_length: int = 1048576,
++        pre_norm_pre_affine: bool = False,
++        final_norm_pre_affine: bool = False,
++        use_value_norm_no_gamma: bool = True,
++        qk_l2_clip_threshold: float = 22.627416997969522,
++        rel_l2_clip_threshold: float = 8.0,
++        n_layers_per_attn_res_block: int = 6,
++        attn_res_normalize_values: bool = True,
++        mlp_gate_softcap: float = 4.0,
++        mlp_up_softcap: float = 25.0,
++        loop_config: Inkling2LoopConfig | None = None,
++        **kwargs: Any,
++    ) -> None:
++        fixed = dict(
++            use_embed_norm=True,
++            use_sconv=True,
++            dense_mlp_idx=0,
++            use_global_scale=False,
++            norm_after_topk=True,
++            gate_activation="sigmoid",
++            n_shared_experts=0,
++            inference_moe_w13_interleaved=True,
++            num_nextn_predict_layers=0,
++            tie_word_embeddings=False,
++        )
++        for name, value in fixed.items():
++            if name in kwargs and kwargs[name] != value:
++                raise ValueError(f"Inkling2 requires {name}={value!r}")
++            kwargs[name] = value
++        defaults = dict(
++            hidden_size=4608,
++            num_hidden_layers=48,
++            num_attention_heads=48,
++            num_key_value_heads=8,
++            head_dim=128,
++            intermediate_size=2304,
++            n_routed_experts=384,
++            num_experts_per_tok=8,
++            route_scale=8.0,
++            use_gate_bias=True,
++            log_scaling_n_floor=128000,
++            log_scaling_alpha=0.1,
++            final_logit_softcapping=30.0,
++            # Logit precision comes from the checkpoint's unembed output dtype.
++            enable_lm_head_output_fp32=False,
++        )
++        super().__init__(**(defaults | kwargs))
++        self.model_max_length = model_max_length
++        self.max_position_embeddings = model_max_length
++        self.pre_norm_pre_affine = pre_norm_pre_affine
++        self.final_norm_pre_affine = final_norm_pre_affine
++        self.use_value_norm_no_gamma = use_value_norm_no_gamma
++        self.qk_l2_clip_threshold = qk_l2_clip_threshold
++        self.rel_l2_clip_threshold = rel_l2_clip_threshold
++        self.n_layers_per_attn_res_block = n_layers_per_attn_res_block
++        self.attn_res_normalize_values = attn_res_normalize_values
++        self.mlp_gate_softcap = mlp_gate_softcap
++        self.mlp_up_softcap = mlp_up_softcap
++        self.loop_config = loop_config
++        if mlp_gate_softcap < 0 or mlp_up_softcap < 0:
++            raise ValueError("MLP softcaps must be nonnegative")
++        if not 0 < n_layers_per_attn_res_block <= self.num_hidden_layers:
++            raise ValueError(
++                "Attention residual block size must be within the layer count"
++            )
++        if len(set(self.local_layer_ids)) != len(self.local_layer_ids) or any(
++            i < 0 or i >= self.num_hidden_layers for i in self.local_layer_ids
++        ):
++            raise ValueError("local_layer_ids must contain unique valid layer indices")
++        if not 0 < self.num_experts_per_tok <= self.n_routed_experts:
++            raise ValueError(
++                "num_experts_per_tok must be within the routed expert count"
++            )
++        if qk_l2_clip_threshold <= 0 or rel_l2_clip_threshold <= 0:
++            raise ValueError("L2 clipping thresholds must be positive")
++        if loop_config is not None:
++            self._validate_loop_config(loop_config)
++        self.loop_share_cache = False
++        self._set_cache_layout()
++
++    def configure_loop(self, *, num_passes: int | None, share_cache: bool) -> None:
++        """Override the pass count or share KV across passes (variable-loop only)."""
++        if self.loop_config is None or not self.loop_config["is_varloop"]:
++            raise ValueError(
++                "--inkling2-loop-num-passes and --inkling2-loop-share-cache need a "
++                "checkpoint with loop_config.is_varloop=true"
++            )
++        if num_passes is not None:
++            self._check_num_passes(num_passes)
++            self.loop_config = {**self.loop_config, "num_passes": num_passes}
++        self.loop_share_cache = share_cache
++        self._set_cache_layout()
++
++    def _set_cache_layout(self) -> None:
++        # Each extra core pass gets its own KV cache layers, appended after the
++        # physical layers, unless the passes share them (see cache_layer_id).
++        cache_layers = list(range(self.num_hidden_layers))
++        if self.loop_config is not None and not self.loop_share_cache:
++            cache_layers += list(self.loop_core_layers) * (
++                self.loop_config["num_passes"] - 1
++            )
++        self.num_attention_layers = len(cache_layers)
++        self.is_hybrid_swa = True
++        self.hybrid_layer_pattern = [
++            int(i in self.local_layer_ids) for i in cache_layers
++        ]
++
++    def _validate_loop_config(self, loop_config: Inkling2LoopConfig) -> None:
++        if not self.attn_res_normalize_values:
++            raise ValueError("Loop K/V messages require attn_res_normalize_values=True")
++        int_fields = {"core_start", "core_end", "num_passes", "gate_rank"}
++        if (
++            set(loop_config) != int_fields | {"is_varloop"}
++            or any(type(loop_config[name]) is not int for name in int_fields)
++            or type(loop_config["is_varloop"]) is not bool
++        ):
++            raise ValueError(
++                f"loop_config requires integer fields {sorted(int_fields)} and a "
++                f"boolean is_varloop, got {loop_config}"
++            )
++        start, end = loop_config["core_start"], loop_config["core_end"]
++        if not 0 <= start < end <= self.num_hidden_layers:
++            raise ValueError(
++                f"Loop core [{start}, {end}) must lie within "
++                f"{self.num_hidden_layers} physical layers"
++            )
++        block = self.n_layers_per_attn_res_block
++        if start % block or end % block:
++            raise ValueError(
++                f"Loop core [{start}, {end}) must align with attention residual "
++                f"blocks of {block} layers"
++            )
++        if loop_config["gate_rank"] <= 0:
++            raise ValueError(f"Looping requires gate_rank > 0, got {loop_config}")
++        self._check_num_passes(loop_config["num_passes"])
++
++    def _check_num_passes(self, num_passes: int) -> None:
++        min_passes = 1 if self.loop_config["is_varloop"] else 2
++        if type(num_passes) is not int or num_passes < min_passes:
++            raise ValueError(
++                f"This loop checkpoint needs at least {min_passes} passes, "
++                f"got {num_passes!r}"
++            )
++
++    @property
++    def loop_core_layers(self) -> range:
++        loop = self.loop_config
++        return range(0) if loop is None else range(loop["core_start"], loop["core_end"])
++
++    @property
++    def num_layer_visits(self) -> int:
++        if self.loop_config is None:
++            return self.num_hidden_layers
++        extra_passes = self.loop_config["num_passes"] - 1
++        return self.num_hidden_layers + extra_passes * len(self.loop_core_layers)
++
++    def cache_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
++        """KV cache layer of a layer visit; shared caches reuse the physical layer."""
++        if self.loop_share_cache:
++            return layer_id
++        return self.conv_layer_id(layer_id, pass_idx)
++
++    def conv_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
++        """Conv-state layer of a layer visit; every visit keeps its own."""
++        if pass_idx == 0:
++            return layer_id
++        core = self.loop_core_layers
++        assert layer_id in core and 0 < pass_idx < self.loop_config["num_passes"]
++        return (
++            self.num_hidden_layers + (pass_idx - 1) * len(core) + layer_id - core.start
++        )
++
++    @property
++    def conv_layer_ids(self) -> list[int]:
++        return list(range(self.num_layer_visits))
++
++    @property
++    def full_attention_layer_ids(self) -> list[int]:
++        return list(range(self.num_attention_layers))
++
++
++class Inkling2MMConfig(InklingMMConfig):
++    model_type = "inkling2"
++    sub_configs = {"text_config": Inkling2ModelConfig}
++
++    def __init__(
++        self,
++        *,
++        text_config: dict[str, Any] | Inkling2ModelConfig | None = None,
++        vision_config: dict[str, Any] | None = None,
++        mtp_config: dict[str, Any] | None = None,
++        **kwargs: Any,
++    ) -> None:
++        self.text_config = (
++            text_config
++            if isinstance(text_config, Inkling2ModelConfig)
++            else Inkling2ModelConfig(**(text_config or {}))
++        )
++        # transformers builds a default instance (no text_config) to diff against.
++        if text_config is not None and (self.text_config.loop_config is not None) != (
++            self.model_type == "inkling2_loop"
++        ):
++            raise ValueError(
++                "Looped Inkling2 checkpoints use model_type inkling2_loop with a "
++                f"loop_config; got model_type {self.model_type!r}"
++            )
++        self.vision_config = vision_config
++        self.mtp_config = mtp_config
++        # The Hub config.json carries a quantization_config stub (modelopt for NVFP4,
++        # fp8 for MXFP8) only so the Hub counts parameters; the precision lives in
++        # hf_quant_config.json.
++        stub = kwargs.get("quantization_config")
++        if isinstance(stub, dict) and stub.get("quant_method") in ("modelopt", "fp8"):
++            del kwargs["quantization_config"]
++        PretrainedConfig.__init__(self, **kwargs)
++
++
++class Inkling2LoopMMConfig(Inkling2MMConfig):
++    model_type = "inkling2_loop"
++
++    # transformers generates __init__ for config subclasses that define none,
++    # which would skip building text_config.
++    def __init__(self, **kwargs: Any) -> None:
++        super().__init__(**kwargs)
++
++    def configure_loop(self, *, num_passes: int | None, share_cache: bool) -> None:
++        self.text_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
++
++
++def inkling2_config_from_dict(config: dict[str, Any]) -> Inkling2MMConfig:
++    cls = (
++        Inkling2LoopMMConfig
++        if config.get("model_type") == "inkling2_loop"
++        else Inkling2MMConfig
++    )
++    return cls(**config)
++
++
++class Inkling2MTPConfig(PretrainedConfig):
++    model_type = "inkling2_mtp"
++
++    @classmethod
++    def from_target(cls, config: Inkling2MMConfig) -> "Inkling2MTPConfig":
++        if config.mtp_config is None:
++            raise ValueError("Inkling2 speculative decoding requires mtp_config")
++        text = config.text_config
++        draft = dict(config.mtp_config)
++        required = {
++            "max_position_embeddings",
++            "hidden_size",
++            "num_hidden_layers",
++            "num_attention_heads",
++            "num_key_value_heads",
++            "head_dim",
++            "q_bias",
++            "o_bias",
++            "intermediate_size",
++            "rms_norm_eps",
++            "rope_theta",
++            "local_layer_ids",
++            "sliding_window_size",
++            "block_size",
++            "markov_rank",
++            "markov_head_type",
++            "target_layer_ids",
++        }
++        missing = required - draft.keys()
++        if missing:
++            raise ValueError(f"Inkling2 mtp_config is missing {sorted(missing)}")
++        if any(
++            draft[key] != "bfloat16" for key in ("dtype", "torch_dtype") if key in draft
++        ):
++            raise ValueError("Inkling2 MTP requires bfloat16 precision")
++        draft.setdefault("torch_dtype", "bfloat16")
++        if draft["hidden_size"] != text.hidden_size:
++            raise ValueError("Inkling2 MTP and target hidden sizes must match")
++        if draft["markov_head_type"] != "rnn_hidden":
++            raise ValueError("Inkling2 MTP requires markov_head_type='rnn_hidden'")
++        if draft["markov_rank"] <= 0 or draft["block_size"] < 2:
++            raise ValueError("Inkling2 MTP needs positive rank and block_size >= 2")
++        num_layers = draft["num_hidden_layers"]
++        local = draft["local_layer_ids"]
++        if (
++            num_layers <= 0
++            or len(set(local)) != len(local)
++            or any(i < 0 or i >= num_layers for i in local)
++        ):
++            raise ValueError("MTP local_layer_ids must be unique valid layer indices")
++        features = draft["target_layer_ids"]
++        num_visits = text.num_layer_visits
++        if (
++            len(features) < 2
++            or features != sorted(set(features))
++            or features[-1] != num_visits
++            or any(i < 0 or i >= num_visits for i in features[:-1])
++        ):
++            raise ValueError(
++                "MTP target_layer_ids must contain sorted unique target layer visits "
++                f"followed by the final-norm sentinel {num_visits}, got {features}"
++            )
++        if draft["num_attention_heads"] % draft["num_key_value_heads"]:
++            raise ValueError("MTP query heads must be divisible by KV heads")
++        draft.update(
++            architectures=["Inkling2ForConditionalGenerationMTP"],
++            vocab_size=text.vocab_size,
++            unpadded_vocab_size=text.vocab_size,
++            padded_vocab_size=text.padded_vocab_size,
++            target_num_hidden_layers=text.num_hidden_layers,
++            final_logit_softcapping=text.final_logit_softcapping,
++            hidden_act="silu",
++            tie_word_embeddings=False,
++            is_causal=False,
++            sample_from_anchor=False,
++            is_hybrid_swa=bool(local),
++            hybrid_layer_pattern=[int(i in local) for i in range(num_layers)],
++            layer_types=[
++                "sliding_attention" if i in local else "full_attention"
++                for i in range(num_layers)
++            ],
++            sliding_window=draft["sliding_window_size"],
++            dspark_block_size=draft["block_size"] - 1,
++            dspark_target_layer_ids=list(features),
++            mask_token_id=0,
++            dflash_config=dict(
++                block_size=draft["block_size"],
++                num_target_layers=num_visits,
++                target_layer_ids=list(features[:-1]),
++            ),
++        )
++        return cls(**draft)
++
++
++class _Inkling2ProcessorProxy:
++    """Resolved by get_processor for inkling2 checkpoints (transformers has no processor
++    for them in this pin); imports the processor lazily."""
++
++    @classmethod
++    def from_pretrained(cls, path, *args, **kwargs):
++        from sglang.srt.multimodal.processors.inkling2 import Inkling2Processor
++
++        return Inkling2Processor.from_pretrained(path, **kwargs)
++
++
++def _register_processor():
++    from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
++
++    for model_type in ("inkling2", "inkling2_loop"):
++        _CUSTOMIZED_MM_PROCESSOR[model_type] = _Inkling2ProcessorProxy
++
++
++_register_processor()
+diff --git a/python/sglang/srt/configs/__init__.py b/python/sglang/srt/configs/__init__.py
+--- a/python/sglang/srt/configs/__init__.py
++++ b/python/sglang/srt/configs/__init__.py
+@@ -22,6 +22,11 @@ from sglang.srt.configs.gigachat35 import GigaChat35Config
+ from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+ from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
+ from sglang.srt.configs.hy_v4 import HYV4Config
++from sglang.srt.configs.inkling2 import (
++    Inkling2LoopMMConfig,
++    Inkling2MMConfig,
++    Inkling2ModelConfig,
++)
+ from sglang.srt.configs.inkling import (
+     InklingAudioConfig,
+     InklingMMConfig,
+@@ -178,6 +183,9 @@ __all__ = [
+     "Qwen3ASRConfig",
+     "InklingAudioConfig",
+     "InklingMMConfig",
++    "Inkling2MMConfig",
++    "Inkling2LoopMMConfig",
++    "Inkling2ModelConfig",
+     "InklingModelConfig",
+     "InklingVisionConfig",
+     "UnlimitedVLConfig",
+diff --git a/python/sglang/srt/utils/hf_transformers/common.py b/python/sglang/srt/utils/hf_transformers/common.py
+--- a/python/sglang/srt/utils/hf_transformers/common.py
++++ b/python/sglang/srt/utils/hf_transformers/common.py
+@@ -48,6 +48,9 @@ from sglang.srt.configs import (
+     HYV4Config,
+     InklingAudioConfig,
+     InklingMMConfig,
++    Inkling2MMConfig,
++    Inkling2LoopMMConfig,
++    Inkling2ModelConfig,
+     InklingModelConfig,
+     InklingVisionConfig,
+     InternS2MobiusConfig,
+@@ -186,6 +189,9 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
+         InklingAudioConfig,
+         InklingVisionConfig,
+         InklingMMConfig,
++    Inkling2MMConfig,
++    Inkling2LoopMMConfig,
++    Inkling2ModelConfig,
+         MiniMaxM3VLConfig,
+         XllmConfig,
+     ]
+diff --git a/python/sglang/srt/function_call/inkling2_detector.py b/python/sglang/srt/function_call/inkling2_detector.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/function_call/inkling2_detector.py
+@@ -0,0 +1,11 @@
++from sglang.srt.function_call.base_format_detector import BaseFormatDetector
++from sglang.srt.function_call.inkling_detector import InklingDetector
++
++
++class Inkling2Detector(InklingDetector):
++    """InklingDetector's format; automatic tool choice stays unconstrained unless
++    the request or the strict level asks for it."""
++
++    get_auto_tool_call_structural_tag = (
++        BaseFormatDetector.get_auto_tool_call_structural_tag
++    )
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -35,6 +35,7 @@ from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
+ from sglang.srt.function_call.gpt_oss_detector import GptOssDetector
+ from sglang.srt.function_call.hermes_detector import HermesDetector
+ from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
++from sglang.srt.function_call.inkling2_detector import Inkling2Detector
+ from sglang.srt.function_call.inkling_detector import InklingDetector
+ from sglang.srt.function_call.internlm_detector import InternlmDetector
+ from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
+@@ -119,6 +120,7 @@ class FunctionCallParser:
+         "gigachat35": GigaChat35Detector,
+         "gemma4": Gemma4Detector,
+         "inkling": InklingDetector,
++        "inkling2": Inkling2Detector,
+         "iquest_q1": IQuestQ1Detector,
+         "response_template": ResponseTemplateToolDetector,
+     }
+diff --git a/python/sglang/srt/function_call/parser_names.py b/python/sglang/srt/function_call/parser_names.py
+--- a/python/sglang/srt/function_call/parser_names.py
++++ b/python/sglang/srt/function_call/parser_names.py
+@@ -51,6 +51,7 @@ TOOL_CALL_PARSER_NAMES = [
+     "gigachat35",
+     "gemma4",
+     "inkling",
++    "inkling2",
+     "iquest_q1",
+     "response_template",
+ ]
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -223,6 +223,8 @@ class MlxModelRunner:
+     _snapshot_swa = False
+     _snapshot_layer_indices: tuple[int, ...] = ()
+     _has_snapshot_state = False
++    # Model runs on its own mlx-lm cache list (see _attention_not_discoverable).
++    _native_cache_only = False
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -312,24 +314,29 @@ class MlxModelRunner:
+         else:
+             logger.info("Wired memory limit not set; MLX buffers stay pageable")
+ 
+-        patch_model_attention(self.model)
+-
+-        layer_list, attn_attrs = find_attention_layers(self.model)
+-        self._cache_layout = MlxModelCacheLayout.from_attention_discovery(
+-            layer_list,
+-            attn_attrs,
+-            # Per-layer sliding windows (container convention, e.g. gpt-oss).
+-            layer_window_sizes=get_layer_window_sizes(self.model),
+-        )
+-        if self._cache_layout.num_attention_layers == 0:
++        self._native_cache_only = self._attention_not_discoverable()
++        if self._native_cache_only:
++            self._cache_layout = self._native_cache_layout()
++        else:
++            patch_model_attention(self.model)
++            layer_list, attn_attrs = find_attention_layers(self.model)
++            self._cache_layout = MlxModelCacheLayout.from_attention_discovery(
++                layer_list,
++                attn_attrs,
++                # Per-layer sliding windows (container convention, e.g. gpt-oss).
++                layer_window_sizes=get_layer_window_sizes(self.model),
++            )
++        if self._native_cache_only:
++            pass
++        elif self._cache_layout.num_attention_layers == 0:
+             raise RuntimeError("MLX model has no supported attention layers")
+-        if self._cache_layout.has_auxiliary_state and not hasattr(
++        elif self._cache_layout.has_auxiliary_state and not hasattr(
+             self.model, "make_cache"
+         ):
+             raise RuntimeError(
+                 "MLX models with auxiliary cache state require model.make_cache()."
+             )
+-        if (
++        elif (
+             self._cache_layout.has_auxiliary_state
+             and self._cache_layout.has_sliding_window_layers
+         ):
+@@ -348,12 +355,15 @@ class MlxModelRunner:
+             self._cache_layout.has_sliding_window_layers
+             and not self.disable_radix_cache
+         )
+-        self._snapshot_layer_indices = tuple(
+-            self._cache_layout.auxiliary_layer_indices
+-        ) + (
+-            tuple(self._cache_layout.swa_attention_layer_indices)
+-            if self._snapshot_swa
+-            else ()
++        self._snapshot_layer_indices = (
++            ()
++            if self._native_cache_only
++            else tuple(self._cache_layout.auxiliary_layer_indices)
++            + (
++                tuple(self._cache_layout.swa_attention_layer_indices)
++                if self._snapshot_swa
++                else ()
++            )
+         )
+         self._has_snapshot_state = bool(self._snapshot_layer_indices)
+         # One process-wide block count per decode step: only for models whose
+@@ -373,11 +383,14 @@ class MlxModelRunner:
+                 f"MLX decode submission in parts enabled: {n_patched} of "
+                 f"{self._cache_layout.num_layers} layers submit early"
+             )
+-        if self._cache_layout.has_auxiliary_state:
++        if self._cache_layout.has_auxiliary_state and not self._native_cache_only:
+             self._maybe_adapt_compact_cache_model()
+             self._model_embed, self._model_norm, self._model_lm_head = (
+                 self._extract_model_components()
+             )
++        if self._native_cache_only:
++            # Every chunk runs the model's own forward: no headless trunk.
++            self._trunk = None
+ 
+         # The batched-decode attention wrapper applies RoPE via
+         # ``inner.rope(offset=...)``. mlx_vlm attention uses ``rotary_emb``
+@@ -386,7 +399,7 @@ class MlxModelRunner:
+         # per-request decode, which delegates to the model's own forward and
+         # applies the correct positional encoding. Batching is a throughput
+         # optimization only; correctness holds either way.
+-        self._attention_wrapper_batchable = hasattr(
++        self._attention_wrapper_batchable = not self._native_cache_only and hasattr(
+             self._attention_module_for_layer(
+                 self._cache_layout.first_attention_layer_index
+             ),
+@@ -398,6 +411,7 @@ class MlxModelRunner:
+         # the model's own forward, so its latency does not move.
+         self._mrope_batched_decode = bool(
+             envs.SGLANG_MLX_BATCH_MROPE_DECODE.get()
++            and not self._native_cache_only
+             and not self._attention_wrapper_batchable
+             and self._cache_layout.has_auxiliary_state
+             and callable(
+@@ -457,6 +471,37 @@ class MlxModelRunner:
+         self._pool_size = self._compute_pool_size(pool_size)
+         self._aot_kernels = self._build_aot_kernels()
+ 
++    def _attention_not_discoverable(self) -> bool:
++        """No layer exposes an attention module the contract recognises, but the
++        model builds its own cache list (Inkling 2: a looped core visits layers
++        6..17 three times, one KV + short-conv cache per visit). Such a model runs
++        on its own mlx-lm caches, one request at a time, without the radix cache."""
++        try:
++            find_attention_layers(self.model)
++        except ValueError:
++            if not hasattr(self.model, "make_cache"):
++                raise
++            if not self.disable_radix_cache:
++                raise ValueError(
++                    f"{type(self.model).__name__} runs on its own mlx-lm caches "
++                    "only; launch it with --disable-radix-cache."
++                ) from None
++            return True
++        return False
++
++    def _native_cache_layout(self) -> MlxModelCacheLayout:
++        """Every entry of the model's cache list as native auxiliary state."""
++        num_entries = len(self.model.make_cache())
++        logger.info(
++            "MLX native cache mode: %s keeps its own %d-entry cache list per "
++            "request (no attention pool, no radix cache, serial decode).",
++            type(self.model).__name__,
++            num_entries,
++        )
++        return MlxModelCacheLayout.from_attention_discovery(
++            list(range(num_entries)), [None] * num_entries
++        )
++
+     @property
+     def snapshots_sliding_window_prefix(self) -> bool:
+         """Sliding-window prefix KV is kept in auxiliary-state snapshots."""
+@@ -554,6 +599,13 @@ class MlxModelRunner:
+             self._cache_pool.append(cache)
+ 
+     def _first_attention_cache(self, cache: list[Any]) -> Any:
++        if self._native_cache_only:
++            # The first entry may group caches (mlx-lm CacheList); its first
++            # member counts the request's tokens.
++            first = cache[0]
++            while not hasattr(first, "offset"):
++                first = first[0]
++            return first
+         return cache[self._cache_layout.first_attention_layer_index]
+ 
+     def _get_auxiliary_state_pool_index(self, req_pool_idx: int) -> Any | None:
+@@ -786,9 +838,28 @@ class MlxModelRunner:
+         except (OSError, ValueError) as e:
+             logger.debug(f"_is_vlm_config: cannot read config ({e}); text-only")
+             return False
+-        return any(
++        if not any(
+             k in cfg for k in ("vision_config", "image_token_id", "image_token_index")
+-        )
++        ):
++            return False
++        return not MlxModelRunner._mlx_lm_only_model_type(cfg)
++
++    @staticmethod
++    def _mlx_lm_only_model_type(cfg: dict) -> bool:
++        """An image-capable checkpoint that mlx_vlm has no module for and mlx_lm
++        builds whole (Inkling 2 keeps its vision tower in the mlx_lm model)."""
++        import importlib.util
++
++        model_type = cfg.get("model_type", "")
++        if importlib.util.find_spec(f"mlx_vlm.models.{model_type}") is not None:
++            return False
++        try:
++            from mlx_lm.utils import _get_classes
++
++            _get_classes(cfg)
++        except (ImportError, ValueError):
++            return False
++        return True
+ 
+     def _load_vlm_model(self, model_dir) -> None:
+         """Load a VLM checkpoint via mlx_vlm behind a ``_TextOnlyVLMShim``.
+@@ -1110,6 +1181,10 @@ class MlxModelRunner:
+         """Determine pool slot count (auto-size from available memory if needed)."""
+         if explicit_size is not None:
+             return explicit_size
++        if self._native_cache_only:
++            # No pool exists; this only bounds the scheduler's token budget.
++            # Arbitrary: one 256K request, the native mode's single slot.
++            return 262144
+         n_kv_heads, head_dim, dtype = self._get_attn_config()
+         # Only full-attention layers occupy pool slots. All-SWA models have no
+         # pool at all and fall back to the all-layer formula purely to keep the

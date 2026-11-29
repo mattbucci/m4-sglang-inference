@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v0.5.23** (`297e54f`) + 33 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v0.5.23** (`297e54f`) + 35 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -38,6 +38,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 88.3 / 57.5 / 33.5 | 99 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
+| `inkling2` | `Inkling-2-Mini-4bit` | looped MoE 26B-A3.4B, SWA | 17 GB | 29.9 / 28.2 / 25.5§ | 85 s | 32K measured |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
 | `qwen36-27b` | `Qwen3.6-27B-4bit` | DeltaNet hybrid+VL | 14 GB | 15.0 / 14.4 / 13.1 | 298 s | 32K measured, 256K label |
@@ -48,6 +49,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 † The 0.45 pool caps `qwen3-32b` requests at 25,241 tokens, so its 32K point is served at
 `MEM_FRAC=0.5`. ‡ Cold-sweep receipt on the preset defaults (`benchmarks/perf/2026-11-13/rerun/`).
+§ Display awake; plain mlx-lm on the same checkpoint decodes 32.2 tok/s at 1K, so the looped
+model's own forward sets this ceiling.
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while full-attention models halve or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
@@ -130,6 +133,7 @@ Qwen3.8-27B, Qwopus3.8-27B-Coder-Flash, Qwen3.6-27B and Qwen3.5-9B-8bit chat tem
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; 52.8 / 40.8 tok/s decode at 1K / 8.4K, a 32K cold read in 69 s and its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
+| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own conda env (`scripts/setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (patch 045): one request at a time, no radix cache, text only; validator 3/3, thinking VERIFIED, codegen 8/8, defaults 8/8; greedy text token-identical to mlx-lm |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
 
@@ -153,7 +157,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 33 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 35 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
@@ -198,7 +202,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v0.5.23** (`297e54f`) + 33 patches |
+| SGLang | **v0.5.23** (`297e54f`) + 35 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |

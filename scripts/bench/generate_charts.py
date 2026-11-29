@@ -60,6 +60,8 @@ FLEET_PALETTE = {
     "blue": "#4ea1ff", "orange": "#ff9a3c", "green": "#3ddc84", "red": "#ff5c5c",
     "violet": "#b48cff", "yellow": "#ffe45e", "cyan": "#3fd6e0", "pink": "#ff79c6",
     "white": "#f0f6fc", "tan": "#b89b7a",
+    # Searched against the six MoE colours: >= 1.6x every separation floor, 3.4:1 on the panel.
+    "purple": "#a034e8",
 }
 
 MODEL_CLASSES = {"moe": "MoE", "dense": "Dense"}
@@ -108,6 +110,7 @@ MODELS = {
         streams=[f"{_RERUN}/flint.streams-p1.json", f"{_RERUN}/flint.streams-p2.json"]),
     "flint-int4": _model("Flint int4 (MoE, SWA + sinks)", "moe", "4bit", "yellow", "D",
                          cold=[f"{_FLINT}/quiet/ladder.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),
+    "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",
