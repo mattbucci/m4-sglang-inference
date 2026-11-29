@@ -229,7 +229,13 @@ apply_preset() {
             # generation_config.json; the 27B's values are the model card's
             # thinking-mode setting for precise coding.
             SAMPLING_FALLBACK="${SAMPLING_FALLBACK-$QWEN3_SAMPLING}"
-            CTX=32768; MAX_RUNNING=1; CHUNKED=8192
+            # Patch 035 (on by default, =0 runs one forward per request): a step
+            # of several requests decodes as one forward. 1 / 2 / 4 / 8 streams:
+            # 26.8 / 48.5 / 84.6 / 97.2 tok/s aggregate against 25.7 / 26.1 / 26.7 /
+            # 26.5, one stream unchanged (benchmarks/perf/2026-11-29/streams/).
+            # Greedy text then depends on which steps had company; =0 keeps solo text.
+            export SGLANG_MLX_BATCH_MROPE_DECODE="${SGLANG_MLX_BATCH_MROPE_DECODE:-1}"
+            CTX=32768; MAX_RUNNING=8; CHUNKED=8192
             REASONING="--reasoning-parser qwen3"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder"
             WARMUP="--skip-server-warmup"
