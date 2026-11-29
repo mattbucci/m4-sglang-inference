@@ -17,9 +17,13 @@ For each prediction:
 Usage:
     python evals/swebench/score_local.py \\
         --predictions evals/swebench/runs/coder-reap-25b-lite/predictions.jsonl \\
-        --workdir /tmp/swebench-work2 \\
-        --venvdir /tmp/swebench-venvs \\
         --out evals/swebench/runs/coder-reap-25b-lite/scores.jsonl
+
+Mirrors and venvs default to ~/.cache/m4-swebench: macOS's periodic cleaner
+empties old files under /tmp, which leaves bare mirrors without HEAD (every
+instance CLONE FAIL) and venvs without pyvenv.cfg (INSTALL FAIL). A damaged
+mirror or venv is rebuilt, and a run where more environments fail to build
+than the known 7-8 (astropy x6, matplotlib, scikit-learn) exits non-zero.
 """
 from __future__ import annotations
 
@@ -32,14 +36,20 @@ import sys
 import time
 from pathlib import Path
 
+CACHE_ROOT = Path.home() / ".cache" / "m4-swebench"
+# Environments the local scorer cannot build: astropy x6, matplotlib, scikit-learn.
+KNOWN_ENV_FAILURES = 8
+
 
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--predictions", required=True)
     p.add_argument("--dataset", default="princeton-nlp/SWE-bench_Lite")
     p.add_argument("--split", default="test")
-    p.add_argument("--workdir", default="/tmp/swebench-work2")
-    p.add_argument("--venvdir", default="/tmp/swebench-venvs")
+    p.add_argument("--workdir", default=str(CACHE_ROOT / "work"))
+    p.add_argument("--venvdir", default=str(CACHE_ROOT / "venvs"))
+    p.add_argument("--max-env-failures", type=int, default=KNOWN_ENV_FAILURES,
+                   help="clone + install failures above this make the run exit non-zero")
     p.add_argument("--out", required=True)
     p.add_argument("--instance-ids", nargs="*", default=None)
     p.add_argument("--timeout", type=int, default=900,
@@ -60,6 +70,9 @@ def ensure_repo(repo: str, base_commit: str, work_root: Path, instance_id: str) 
     mirror = work_root / ".mirrors" / repo.replace("/", "__")
     inst_dir = work_root / instance_id
 
+    if mirror.exists() and not (mirror / "HEAD").is_file():
+        # A periodic tmp cleaner strips HEAD/config from an old bare mirror.
+        shutil.rmtree(mirror, ignore_errors=True)
     if not mirror.exists():
         mirror.parent.mkdir(parents=True, exist_ok=True)
         sh(["git", "clone", "--bare", f"https://github.com/{repo}.git", str(mirror)], check=True)
@@ -140,7 +153,7 @@ def make_venv(venv_root: Path, instance_id: str, python_ver: str) -> Path:
     if python_ver == "3.6":
         python_ver = "3.8"
     venv = venv_root / instance_id
-    if venv.exists() and (venv / "bin" / "python").exists():
+    if (venv / "bin" / "python").exists() and (venv / "pyvenv.cfg").is_file():
         return venv
     venv.parent.mkdir(parents=True, exist_ok=True)
     if venv.exists():
@@ -448,6 +461,13 @@ def main():
     results = [json.loads(line) for line in out_path.read_text().splitlines() if line.strip()]
     resolved = sum(1 for r in results if r.get("resolved"))
     print(f"\n=== {args.dataset} resolved={resolved}/{len(results)} ({100*resolved/max(1,len(results)):.1f}%) ===", flush=True)
+    env_failures = sum(1 for r in results if r.get("error") in ("clone_fail", "install_fail"))
+    if env_failures > args.max_env_failures:
+        print(f"!!! {env_failures} environments failed to build (clone or install), more than the "
+              f"known {args.max_env_failures}: the count above is not a score. Check the mirrors under "
+              f"{args.workdir}/.mirrors and the venvs under {args.venvdir}.", flush=True)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

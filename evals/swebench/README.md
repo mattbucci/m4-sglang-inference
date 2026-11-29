@@ -328,8 +328,9 @@ python evals/swebench/aggregate.py --markdown
 # 6. Score predictions locally (no Docker) — see "Real resolved rate" below
 python evals/swebench/score_local.py \
     --predictions evals/swebench/runs/<your-run>/predictions.jsonl \
-    --workdir /tmp/score-work --venvdir /tmp/score-venvs \
     --out evals/swebench/runs/<your-run>/scores.jsonl
+# mirrors and venvs live under ~/.cache/m4-swebench (macOS empties old files in /tmp);
+# more than 8 environment build failures exits 2 instead of reporting a score
 ```
 
 ## Workflow
