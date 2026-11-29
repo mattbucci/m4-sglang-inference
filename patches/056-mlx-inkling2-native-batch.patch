@@ -1,0 +1,90 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+new file mode 100644
+index 0000000000..f7e6e83e0e
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+@@ -0,0 +1,84 @@
++"""Several native-cache requests decoded in one forward (issue #43).
++
++Native cache mode keeps one mlx-lm cache list per request: per visit a
++``CacheList(KVCache | RotatingKVCache, ArraysCache)``. mlx-lm already batches
++these: ``CacheList.merge`` builds ``BatchKVCache`` / ``BatchRotatingKVCache``
++entries with per-row left padding, ``extend`` adds rows, ``filter`` drops them
++and ``extract`` returns one row as an ordinary cache list. Inkling's attention
++reads per-row key positions from a batched cache, so a ``(B, 1)`` decode on
++the merged list gives each row the logits it would get alone.
++
++``NativeBatch`` keeps that merged list for the requests in the running batch:
++a request prefills on its own cache list (chunking and the prefix cache are
++unchanged) and joins; a finished request leaves; a request that needs its own
++list again (a prefix snapshot, drafting alone) is extracted.
++
++Kept separate from the runner: the attention a decode row takes on a batched
++cache is mlx-lm's reference path (float32 K/V, a dense bias), so the batched
++step is for short contexts until the verify kernels take several sequences.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import mlx.core as mx
++
++
++def _merge(cache_lists: list[list[Any]]) -> list[Any]:
++    """Visit-wise merge of per-request cache lists into one batched list."""
++    return [
++        type(entries[0]).merge(list(entries)) for entries in zip(*cache_lists)
++    ]
++
++
++class NativeBatch:
++    """The running batch's merged cache list, one row per request id."""
++
++    def __init__(self):
++        self.req_ids: list[str] = []
++        self.cache: list[Any] | None = None
++
++    def __len__(self) -> int:
++        return len(self.req_ids)
++
++    def __contains__(self, req_id: str) -> bool:
++        return req_id in self.req_ids
++
++    def join(self, *, req_id: str, cache: list[Any]) -> None:
++        """Add a prefilled request; its own list is not used afterwards."""
++        if req_id in self.req_ids:
++            raise ValueError(f"request {req_id} is already in the batch")
++        joined = _merge([cache])
++        if self.cache is None:
++            self.cache = joined
++        else:
++            for entry, new in zip(self.cache, joined):
++                entry.extend(new)
++        self.req_ids.append(req_id)
++
++    def leave(self, req_id: str) -> None:
++        keep = [i for i, rid in enumerate(self.req_ids) if rid != req_id]
++        if len(keep) == len(self.req_ids):
++            raise KeyError(req_id)
++        self.req_ids = [self.req_ids[i] for i in keep]
++        if not keep:
++            self.cache = None
++            return
++        for entry in self.cache:
++            entry.filter(keep)
++
++    def extract(self, req_id: str) -> list[Any]:
++        """The request's row as an ordinary per-request cache list; the
++        request stays in the batch."""
++        idx = self.req_ids.index(req_id)
++        return [entry.extract(idx) for entry in self.cache]
++
++    def step(self, model: Any, tokens: dict[str, int], **model_kwargs) -> dict[str, mx.array]:
++        """One decode forward over every request in the batch; returns each
++        request's next-token logits (lazy)."""
++        if set(tokens) != set(self.req_ids):
++            raise ValueError("a batched step takes one token for every request in it")
++        inputs = mx.array([[tokens[rid]] for rid in self.req_ids], dtype=mx.int32)
++        logits = model(inputs, cache=self.cache, **model_kwargs)
++        return {rid: logits[i, -1] for i, rid in enumerate(self.req_ids)}
