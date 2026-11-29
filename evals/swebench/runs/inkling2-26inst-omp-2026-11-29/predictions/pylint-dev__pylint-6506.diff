@@ -1,0 +1,70 @@
+diff --git a/pylint/__init__.py b/pylint/__init__.py
+index 3aa4b7f9..33a7b0d5 100644
+--- a/pylint/__init__.py
++++ b/pylint/__init__.py
+@@ -19,12 +19,19 @@ def run_pylint(argv: Sequence[str] | None = None) -> None:
+ 
+     argv can be a sequence of strings normally supplied as arguments on the command line
+     """
++    from pylint.config.exceptions import _UnrecognizedOptionError
+     from pylint.lint import Run as PylintRun
+ 
+     try:
+         PylintRun(argv or sys.argv[1:])
+     except KeyboardInterrupt:
+         sys.exit(1)
++    except _UnrecognizedOptionError as exc:
++        print(
++            f"pylint: error: unrecognized arguments: {' '.join(exc.options)}",
++            file=sys.stderr,
++        )
++        sys.exit(32)
+ 
+ 
+ def run_epylint(argv: Sequence[str] | None = None) -> NoReturn:
+diff --git a/pylint/config/arguments_manager.py b/pylint/config/arguments_manager.py
+index f5bd88e3..b67fc060 100644
+--- a/pylint/config/arguments_manager.py
++++ b/pylint/config/arguments_manager.py
+@@ -245,7 +245,7 @@ class _ArgumentsManager:
+         unrecognized_options: list[str] = []
+         for opt in parsed_args:
+             if opt.startswith("--"):
+-                unrecognized_options.append(opt[2:])
++                unrecognized_options.append(opt)
+         if unrecognized_options:
+             raise _UnrecognizedOptionError(options=unrecognized_options)
+ 
+diff --git a/pylint/config/config_initialization.py b/pylint/config/config_initialization.py
+index 24e453a7..c12d4223 100644
+--- a/pylint/config/config_initialization.py
++++ b/pylint/config/config_initialization.py
+@@ -55,7 +55,9 @@ def _config_initialization(
+     try:
+         linter._parse_configuration_file(config_args)
+     except _UnrecognizedOptionError as exc:
+-        msg = ", ".join(exc.options)
++        msg = ", ".join(
++            opt[2:] if opt.startswith("--") else opt[1:] for opt in exc.options
++        )
+         linter.add_message("unrecognized-option", line=0, args=msg)
+ 
+     # Then, if a custom reporter is provided as argument, it may be overridden
+@@ -75,12 +77,12 @@ def _config_initialization(
+     # Check if there are any options that we do not recognize
+     unrecognized_options: list[str] = []
+     for opt in parsed_args_list:
+-        if opt.startswith("--"):
+-            unrecognized_options.append(opt[2:])
+-        elif opt.startswith("-"):
+-            unrecognized_options.append(opt[1:])
++        if opt.startswith("-"):
++            unrecognized_options.append(opt)
+     if unrecognized_options:
+-        msg = ", ".join(unrecognized_options)
++        msg = ", ".join(
++            opt[2:] if opt.startswith("--") else opt[1:] for opt in unrecognized_options
++        )
+         linter.add_message("unrecognized-option", line=0, args=msg)
+         raise _UnrecognizedOptionError(options=unrecognized_options)
+ 

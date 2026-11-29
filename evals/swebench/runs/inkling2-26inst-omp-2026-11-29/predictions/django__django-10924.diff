@@ -1,0 +1,48 @@
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index a977256525..1016d461a2 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1078,6 +1078,8 @@ class MultiValueField(Field):
+ class FilePathField(ChoiceField):
+     def __init__(self, path, *, match=None, recursive=False, allow_files=True,
+                  allow_folders=False, **kwargs):
++        if callable(path):
++            path = path()
+         self.path, self.match, self.recursive = path, match, recursive
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         super().__init__(choices=(), **kwargs)
+diff --git a/docs/ref/forms/fields.txt b/docs/ref/forms/fields.txt
+index d7bc32c412..12a3f07a50 100644
+--- a/docs/ref/forms/fields.txt
++++ b/docs/ref/forms/fields.txt
+@@ -638,7 +638,8 @@ For each field, we describe the default widget used if you don't specify
+     .. attribute:: path
+ 
+         The absolute path to the directory whose contents you want listed. This
+-        directory must exist.
++        directory must exist. ``path`` may also be a callable, which will be
++        called with no arguments to obtain the path.
+ 
+     .. attribute:: recursive
+ 
+diff --git a/docs/ref/models/fields.txt b/docs/ref/models/fields.txt
+index e352e8b007..9db1e913cd 100644
+--- a/docs/ref/models/fields.txt
++++ b/docs/ref/models/fields.txt
+@@ -868,6 +868,16 @@ directory on the filesystem. Has three special arguments, of which the first is
+     Required. The absolute filesystem path to a directory from which this
+     :class:`FilePathField` should get its choices. Example: ``"/home/images"``.
+ 
++    ``path`` may also be a callable, such as a function. The callable will be
++    called with no arguments to obtain the path when the field is used. For
++    example::
++
++        def get_path():
++            return os.path.join(settings.LOCAL_FILE_DIR, 'example_dir')
++
++        class MyModel(models.Model):
++            file = models.FilePathField(path=get_path)
++
+ .. attribute:: FilePathField.match
+ 
+     Optional. A regular expression, as a string, that :class:`FilePathField`

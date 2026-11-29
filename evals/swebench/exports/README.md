@@ -27,6 +27,10 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   instances under omp (`runs/<cell>-26inst-omp-2026-11-13/`): 25, 10, 11 and 24 non-empty
   patches; local scorer 1, 1, 1 and 6 of 26; awaiting Docker scoring on the 3090.
 
+- `inkling2-omp-26inst-predictions.jsonl` — the same 26 instances on Inkling-2-Mini under omp
+  (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
+  5/26, model name `sglang/inkling2`; awaiting Docker scoring on the 3090.
+
 - `qwen36-p023-predictions.jsonl` — the same 26 instances rerun on
   SGLang v0.5.23 + patches 002–023 (`runs/qwen36-26inst-p023-2026-10-31/`):
   **26/26 non-empty patches**; awaiting Docker scoring on the 3090.

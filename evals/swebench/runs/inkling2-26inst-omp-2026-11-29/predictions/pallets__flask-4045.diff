@@ -1,0 +1,24 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index d546dcab..2ba02ae0 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -13,6 +13,7 @@ Unreleased
+ -   Fix type annotation for ``g`` and inform mypy that it is a namespace
+     object that has arbitrary attributes. :issue:`4020`
+ -   Fix some types that weren't available in Python 3.6.0. :issue:`4040`
++-   Blueprint names may not contain dots. :issue:`4045`
+ -   Improve typing for ``send_file``, ``send_from_directory``, and
+     ``get_send_file_max_age``. :issue:`4044`, :pr:`4026`
+ 
+diff --git a/src/flask/blueprints.py b/src/flask/blueprints.py
+index 5fb84d86..de334588 100644
+--- a/src/flask/blueprints.py
++++ b/src/flask/blueprints.py
+@@ -181,6 +181,7 @@ class Blueprint(Scaffold):
+         root_path: t.Optional[str] = None,
+         cli_group: t.Optional[str] = _sentinel,  # type: ignore
+     ):
++        assert "." not in name, "Blueprint name should not contain dots"
+         super().__init__(
+             import_name=import_name,
+             static_folder=static_folder,

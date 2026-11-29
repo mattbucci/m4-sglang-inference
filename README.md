@@ -84,6 +84,7 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `qwen3-moe` | omp | 11/26 | local 1/26 | 58 min |
 | `nemotron-30b` | omp | 10/26 | local 1/26 | 126 min |
 | `flint` (oQ8e, bash-only) | omp | 5/26 | local 0/26 | 13 h |
+| `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | local 5/26 | 441 min |
 | `qwen36` | opencode | 26/26 | local 5/26; **Docker 9/26 = 34.6 %** (21 scored) | 87 min |
 | Qwopus3.8-27B-Coder-Flash | opencode | 23/26 | unscored | 9–10 h |
 | Qwen3.8-27B | opencode | 22/26 | unscored | 9–10 h |
