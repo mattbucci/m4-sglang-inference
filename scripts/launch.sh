@@ -155,9 +155,9 @@ apply_preset() {
             MODEL="${MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
             CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/gemma4_chat_template.jinja"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
-            # 32K context, radix cache on, pool capped at CTX * MAX_RUNNING
-            # tokens; 1024-token chunks as on gemma4-31b.
-            CTX=32768; MAX_RUNNING=2; CHUNKED=1024
+            # 32K context, radix cache on; the pool holds what the running
+            # requests can (CTX * MAX_RUNNING, as on gemma4-31b); 1024-token chunks.
+            CTX=32768; MAX_RUNNING=8; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
             REASONING="--reasoning-parser gemma4"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser gemma4"
@@ -180,9 +180,11 @@ apply_preset() {
             # 82 KB per token); patch 042 sizes it from those layers, which is
             # what the radix cache needed on this model. 1024-token chunks: a
             # prefill chunk holds 32 heads x chunk x context attention scores.
-            # The pool is capped at CTX * MAX_RUNNING tokens so it does not
-            # fill MEM_FRAC beside another loaded preset.
-            CTX=32768; MAX_RUNNING=2; CHUNKED=1024
+            # MAX_TOTAL_FROM_CTX: the pool holds what the running requests can
+            # (CTX * MAX_RUNNING tokens). Sized from MEM_FRAC instead it takes
+            # 262K tokens (21.5 GB) and, with eight slots' windowed caches on top,
+            # the OOM guard killed the server at 1.4K tokens in flight.
+            CTX=32768; MAX_RUNNING=4; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
             REASONING="--reasoning-parser gemma4"
             # --enable-multimodal — see gemma4 preset comment.

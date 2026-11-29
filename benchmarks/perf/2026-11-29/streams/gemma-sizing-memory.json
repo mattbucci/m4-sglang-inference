@@ -1,0 +1,24 @@
+{
+ "what": "gemma4-31b / gemma4 slot and pool sizing on one host: streams with memory sampled every 5-10 s",
+ "date": "2026-11-29",
+ "gemma4-31b": {
+  "8 slots, pool from MEM_FRAC (262,562 tokens)": "OOM guard killed the server (free 5.76 GB) during the multi-stream levels, 1.4K tokens in flight",
+  "8 slots, pool 131,072 tokens": {
+   "peak_wired_gb": 53.6,
+   "min_memorystatus_level": 19,
+   "streams": "benchmarks/perf/2026-11-29/streams/g31-batched-pool131k.json"
+  },
+  "4 slots, pool CTX*MAX_RUNNING = 131,072 tokens (preset)": {
+   "peak_wired_gb": 42.1,
+   "min_memorystatus_level": 36,
+   "streams": "benchmarks/perf/2026-11-29/streams/g31-batched-4slots.json"
+  }
+ },
+ "gemma4": {
+  "8 slots, pool CTX*MAX_RUNNING = 262,144 tokens (preset)": {
+   "peak_wired_gb": 35.2,
+   "min_memorystatus_level": 46,
+   "streams": "benchmarks/perf/2026-11-29/streams/g4-batched-8slots.json"
+  }
+ }
+}
