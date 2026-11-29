@@ -170,6 +170,76 @@ def patched_model_section():
     check("batched logits within bf16 noise of solo", worst < 0.25, worst)
 
 
+def runner_section():
+    """decode_batch_start / decode_batch_start_chained route a native step of
+    several requests through the batch: greedy tokens equal solo decoding; a
+    request read back (as a prefix store or a lone step does) leaves the
+    batch with its own list; remove_request drops a batched row."""
+    from sglang.srt.hardware_backend.mlx.inkling2_batch import NativeCacheMap
+    from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
+
+    print("== runner: batched native decode")
+    mx.random.seed(11)
+    model = build()
+    r = object.__new__(MlxModelRunner)
+    r.model = model
+    r.disable_radix_cache = True
+    r._native_cache_only = True
+    r._cache_layout = r._native_cache_layout()
+    r._req_token_ids = {}
+    r._req_sampling = {}
+    r._req_caches = {}
+    r._sanitize_nan = False
+    r._lookup_rows = 0
+    r.is_vlm = False
+    r._attention_wrapper_batchable = False
+    r._req_pool_idx = {}
+    r._req_synced_offset = {}
+    os.environ["SGLANG_MLX_INKLING_BATCH"] = "1"
+    r._maybe_batch_native_decode()
+    check("batching installed", isinstance(r._req_caches, NativeCacheMap) and r._native_batch is not None)
+
+    prompts = {"x": [5, 9, 1, 33, 2], "y": list(range(3, 20)), "z": [7] * 11}
+    steps = 6
+    solo = {n: solo_stream(model, p, steps)[1] for n, p in prompts.items()}
+    for name, p in prompts.items():
+        cache, tok = prefill(model, p)
+        r._req_caches[name] = cache
+        r._req_token_ids[name] = list(p) + [tok]
+
+    def finalize(pending):
+        toks = [int(t) for t in pending.lazy_tokens.tolist()]
+        for rid, t in zip(pending.req_ids, toks):
+            r._req_token_ids[rid].append(t)
+
+    pending = r.decode_batch_start(["y", "x", "z"])
+    check("three requests share one batch", sorted(r._native_batch.req_ids) == ["x", "y", "z"])
+    chained = r.decode_batch_start_chained(pending)
+    finalize(pending)
+    finalize(chained)
+    for _ in range(steps - 4):
+        finalize(r.decode_batch_start(["x", "y", "z"]))
+    # x alone for a step: x decodes on its own list, the others stay merged.
+    finalize(r.decode_batch_start(["x"]))
+    check("a one-request step takes that request out alone",
+          sorted(r._native_batch.req_ids) == ["y", "z"])
+    finalize(r.decode_batch_start(["y", "z"]))
+    for n in "yz":
+        got = r._req_token_ids[n][len(prompts[n]):]
+        check(f"{n}: greedy tokens equal solo through chaining and regrouping",
+              got == solo[n][: len(got)], (got, solo[n]))
+    got = r._req_token_ids["x"][len(prompts["x"]):]
+    check("x: greedy tokens equal solo", got == solo["x"][: len(got)], (got, solo["x"]))
+    cache = r._req_caches["y"]
+    check("reading a batched request extracts its own list",
+          isinstance(cache, list) and "y" not in r._native_batch and "z" in r._native_batch)
+    check("the extracted list counts the request's tokens",
+          int(r._first_attention_cache(cache).offset) == len(r._req_token_ids["y"]) - 1)
+    r.remove_request("z")
+    check("remove_request drops a batched row", "z" not in r._native_batch and "z" not in r._req_caches)
+    os.environ.pop("SGLANG_MLX_INKLING_BATCH")
+
+
 def main():
     mx.random.seed(3)
     model = build()
@@ -253,6 +323,7 @@ def main():
     batch.leave("d")
     check("empty batch drops its cache", batch.cache is None and len(batch) == 0)
 
+    runner_section()
     kernel_section()
     patched_model_section()
 

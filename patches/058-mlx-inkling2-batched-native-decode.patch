@@ -1,0 +1,322 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 752171b..369b78d 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -264,6 +264,8 @@ class MlxModelRunner:
+     _dspark_capture = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
++    # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
++    _native_batch = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+@@ -526,6 +528,7 @@ class MlxModelRunner:
+         self._max_seq_len = 4096
+ 
+         self._req_caches: dict[str, list[Any]] = {}
++        self._maybe_batch_native_decode()
+         self._req_token_ids: dict[str, list[int]] = {}
+         self._req_sampling: dict[str, MlxSamplingParams] = {}
+         # rid -> (additive [vocab] or None, scaling [vocab] or None), rebuilt by the
+@@ -2750,6 +2753,50 @@ class MlxModelRunner:
+         )
+         return rows
+ 
++    def _maybe_batch_native_decode(self) -> None:
++        """SGLANG_MLX_INKLING_BATCH=1: native-cache requests that decode in the
++        same step share one forward (inkling2_batch.py)."""
++        if os.environ.get("SGLANG_MLX_INKLING_BATCH") != "1":
++            return
++        if not self._native_cache_only:
++            logger.warning("SGLANG_MLX_INKLING_BATCH needs native cache mode; ignored")
++            return
++        if self._model_last_kw:
++            # LoopCD's last cache entry has no batched form.
++            logger.warning("SGLANG_MLX_INKLING_BATCH is off under LoopCD")
++            return
++        from sglang.srt.hardware_backend.mlx.inkling2_batch import (
++            NativeBatch,
++            NativeCacheMap,
++        )
++
++        self._native_batch = NativeBatch()
++        self._req_caches = NativeCacheMap(self._native_batch, self._req_caches)
++        logger.info(
++            "MLX native batched decode enabled: requests decoding in the same "
++            "step share one forward on merged caches"
++        )
++
++    def _native_batch_decode(
++        self, req_ids: list[str], inputs: mx.array
++    ) -> tuple[mx.array, list[list[Any]]]:
++        """One forward for every request of the step on the merged caches.
++
++        Rows not in this step go back to their own lists; requests new to the
++        batch join it. Returns the step's last-position logits in ``req_ids``
++        order and per-request offset shims for sampling positions.
++        """
++        batch = self._native_batch
++        for rid in list(batch.req_ids):
++            if rid not in req_ids:
++                self._req_caches.release(rid)
++        for rid in req_ids:
++            if rid not in batch:
++                own = dict.__getitem__(self._req_caches, rid)
++                self._req_caches.admit(rid, self._first_attention_cache(own).offset)
++        logits = batch.forward(self.model, req_ids, inputs)
++        return logits, [[AttentionOffsetCache(offset=batch.offsets[rid])] for rid in req_ids]
++
+     def _maybe_load_dspark(self) -> None:
+         draft_dir = os.environ.get("SGLANG_MLX_DSPARK_DRAFT")
+         if not draft_dir:
+@@ -3274,6 +3321,23 @@ class MlxModelRunner:
+             )
+         return True
+ 
++    def _decode_step_logits(
++        self, caches: list[list[Any]], batched_input: mx.array, req_ids: list[str]
++    ) -> mx.array:
++        """Last-position logits of one decode step on per-request caches."""
++        if not self._batches_decode(len(req_ids)):
++            # Serial per-request decode for mlx_vlm (rotary_emb) / position-free
++            # (NemotronH) attention — the batched wrapper's inner.rope path does
++            # not apply. Delegates to the model's own forward (correct RoPE).
++            return self._decode_with_native_cache(
++                caches,
++                [batched_input[i : i + 1] for i in range(len(req_ids))],
++                req_ids,
++            )
++        if self._cache_layout.has_auxiliary_state:
++            return self._decode_with_hybrid_batching(caches, batched_input, req_ids)
++        return self._decode_with_batched_attention(caches, batched_input, req_ids)
++
+     def decode_batch_start(
+         self,
+         req_ids: list[str],
+@@ -3298,27 +3362,17 @@ class MlxModelRunner:
+             )
+             if pending is not None:
+                 return pending
+-        caches = [self._req_caches[rid] for rid in req_ids]
+         last_tokens = [self._req_token_ids[rid][-1] for rid in req_ids]
+         batched_input = mx.array(last_tokens, dtype=mx.int32)[:, None]
+-
+-        if not self._batches_decode(len(req_ids)):
+-            # Serial per-request decode for mlx_vlm (rotary_emb) / position-free
+-            # (NemotronH) attention — the batched wrapper's inner.rope path does
+-            # not apply. Delegates to the model's own forward (correct RoPE).
+-            last_logits = self._decode_with_native_cache(
+-                caches,
+-                [batched_input[i : i + 1] for i in range(len(req_ids))],
+-                req_ids,
+-            )
+-        elif self._cache_layout.has_auxiliary_state:
+-            last_logits = self._decode_with_hybrid_batching(
+-                caches, batched_input, list(req_ids)
++        sample_caches = None
++        if self._native_batch is not None and len(req_ids) > 1:
++            last_logits, sample_caches = self._native_batch_decode(
++                list(req_ids), batched_input
+             )
++            caches = [self._native_batch.cache]
+         else:
+-            last_logits = self._decode_with_batched_attention(
+-                caches, batched_input, list(req_ids)
+-            )
++            caches = [self._req_caches[rid] for rid in req_ids]
++            last_logits = self._decode_step_logits(caches, batched_input, list(req_ids))
+ 
+         penalized = False
+         if logits_hook is not None:
+@@ -3331,7 +3385,12 @@ class MlxModelRunner:
+                 edit_rows = None
+             last_logits = self._run_logits_hook(last_logits, logits_hook)
+         lazy_tokens, lazy_logprobs = self._select_tokens_with_logprobs(
+-            last_logits, list(req_ids), caches, edit_rows, logprob_spec, penalized=penalized
++            last_logits,
++            list(req_ids),
++            sample_caches or caches,
++            edit_rows,
++            logprob_spec,
++            penalized=penalized,
+         )
+         return MlxPendingDecode(
+             lazy_tokens=lazy_tokens,
+@@ -3387,23 +3446,20 @@ class MlxModelRunner:
+         # So layer-0 offsets reflect the position the NEW token will
+         # be written at in step N+1 (and equivalently the RoPE offset).
+         batched_input = prev.lazy_tokens[:, None]
+-        if not self._batches_decode(len(prev.req_ids)):
+-            last_logits = self._decode_with_native_cache(
+-                caches,
+-                [batched_input[i : i + 1] for i in range(len(prev.req_ids))],
+-                prev.req_ids,
+-            )
+-        elif self._cache_layout.has_auxiliary_state:
+-            last_logits = self._decode_with_hybrid_batching(
+-                caches, batched_input, prev.req_ids
++        sample_caches = None
++        if self._native_batch is not None and len(prev.req_ids) > 1:
++            last_logits, sample_caches = self._native_batch_decode(
++                prev.req_ids, batched_input
+             )
+         else:
+-            last_logits = self._decode_with_batched_attention(
+-                caches, batched_input, prev.req_ids
+-            )
++            last_logits = self._decode_step_logits(caches, batched_input, prev.req_ids)
+ 
+         lazy_tokens, lazy_logprobs = self._select_tokens_with_logprobs(
+-            last_logits, prev.req_ids, caches, prev.edit_rows, prev.logprob_spec
++            last_logits,
++            prev.req_ids,
++            sample_caches or caches,
++            prev.edit_rows,
++            prev.logprob_spec,
+         )
+         return MlxPendingDecode(
+             lazy_tokens=lazy_tokens,
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+index f7e6e83..204975d 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+@@ -13,9 +13,12 @@ a request prefills on its own cache list (chunking and the prefix cache are
+ unchanged) and joins; a finished request leaves; a request that needs its own
+ list again (a prefix snapshot, drafting alone) is extracted.
+ 
+-Kept separate from the runner: the attention a decode row takes on a batched
+-cache is mlx-lm's reference path (float32 K/V, a dense bias), so the batched
+-step is for short contexts until the verify kernels take several sequences.
++With ``SGLANG_MLX_INKLING_BATCH=1`` the runner's request -> cache map is a
++``NativeCacheMap``: a decode step of several requests runs one forward on the
++merged list, and reading a batched request's entry (prefix store, a step it
++decodes alone, drafting) extracts its row back first. Global visits take the
++batched split-KV kernel (patch 057); sliding visits take mlx-lm's reference
++attention, bounded by the 1024-key window.
+ """
+ 
+ from __future__ import annotations
+@@ -33,11 +36,16 @@ def _merge(cache_lists: list[list[Any]]) -> list[Any]:
+ 
+ 
+ class NativeBatch:
+-    """The running batch's merged cache list, one row per request id."""
++    """The running batch's merged cache list, one row per request id.
++
++    ``offsets`` counts each row's tokens on the host (the batched caches keep
++    theirs as device arrays), for sampling positions without a sync.
++    """
+ 
+     def __init__(self):
+         self.req_ids: list[str] = []
+         self.cache: list[Any] | None = None
++        self.offsets: dict[str, int] = {}
+ 
+     def __len__(self) -> int:
+         return len(self.req_ids)
+@@ -45,8 +53,9 @@ class NativeBatch:
+     def __contains__(self, req_id: str) -> bool:
+         return req_id in self.req_ids
+ 
+-    def join(self, *, req_id: str, cache: list[Any]) -> None:
+-        """Add a prefilled request; its own list is not used afterwards."""
++    def join(self, *, req_id: str, cache: list[Any], offset: int = 0) -> None:
++        """Add a prefilled request holding ``offset`` tokens; its own list is
++        not used afterwards."""
+         if req_id in self.req_ids:
+             raise ValueError(f"request {req_id} is already in the batch")
+         joined = _merge([cache])
+@@ -56,12 +65,14 @@ class NativeBatch:
+             for entry, new in zip(self.cache, joined):
+                 entry.extend(new)
+         self.req_ids.append(req_id)
++        self.offsets[req_id] = offset
+ 
+     def leave(self, req_id: str) -> None:
+         keep = [i for i, rid in enumerate(self.req_ids) if rid != req_id]
+         if len(keep) == len(self.req_ids):
+             raise KeyError(req_id)
+         self.req_ids = [self.req_ids[i] for i in keep]
++        self.offsets.pop(req_id)
+         if not keep:
+             self.cache = None
+             return
+@@ -80,5 +91,75 @@ class NativeBatch:
+         if set(tokens) != set(self.req_ids):
+             raise ValueError("a batched step takes one token for every request in it")
+         inputs = mx.array([[tokens[rid]] for rid in self.req_ids], dtype=mx.int32)
+-        logits = model(inputs, cache=self.cache, **model_kwargs)
+-        return {rid: logits[i, -1] for i, rid in enumerate(self.req_ids)}
++        logits = self.forward(model, list(self.req_ids), inputs, **model_kwargs)
++        return {rid: logits[i] for i, rid in enumerate(self.req_ids)}
++
++    def forward(self, model: Any, req_ids: list[str], inputs: mx.array, **model_kwargs) -> mx.array:
++        """One decode forward; ``inputs`` is ``(B, 1)`` in ``req_ids`` order
++        (possibly lazy, e.g. a chained step's tokens) and the returned
++        ``(B, vocab)`` last-position logits follow the same order."""
++        if sorted(req_ids) != sorted(self.req_ids):
++            raise ValueError("a batched step takes one token for every request in it")
++        if req_ids != self.req_ids:
++            where = {rid: i for i, rid in enumerate(req_ids)}
++            inputs = inputs[mx.array([where[rid] for rid in self.req_ids])]
++        logits = model(inputs, cache=self.cache, **model_kwargs)[:, -1, :]
++        for rid in self.req_ids:
++            self.offsets[rid] += 1
++        if req_ids != self.req_ids:
++            row = {rid: i for i, rid in enumerate(self.req_ids)}
++            logits = logits[mx.array([row[rid] for rid in req_ids])]
++        return logits
++
++
++class NativeCacheMap(dict):
++    """The runner's request -> cache-list map when native requests decode as a
++    batch. A batched request's entry is a placeholder; reading it extracts the
++    row back into its own list and takes it out of the batch, so any
++    per-request operation (prefix snapshot, drafting alone, a finishing
++    request's insert) sees an ordinary list. ``pop`` drops a batched row
++    without the copy."""
++
++    def __init__(self, batch: NativeBatch, *args):
++        super().__init__(*args)
++        self.batch = batch
++
++    def release(self, req_id: str) -> None:
++        if req_id in self.batch:
++            cache = self.batch.extract(req_id)
++            self.batch.leave(req_id)
++            super().__setitem__(req_id, cache)
++
++    def admit(self, req_id: str, offset: int) -> None:
++        """Move a request's own list into the batch."""
++        self.batch.join(req_id=req_id, cache=super().__getitem__(req_id), offset=offset)
++        super().__setitem__(req_id, None)
++
++    def __getitem__(self, req_id: str) -> list[Any]:
++        self.release(req_id)
++        return super().__getitem__(req_id)
++
++    def get(self, req_id: str, default: Any = None) -> Any:
++        return self[req_id] if req_id in self else default
++
++    def __setitem__(self, req_id: str, cache: list[Any]) -> None:
++        if req_id in self.batch:
++            self.batch.leave(req_id)
++        super().__setitem__(req_id, cache)
++
++    def pop(self, req_id: str, *default: Any) -> Any:
++        if req_id in self.batch:
++            self.batch.leave(req_id)
++            super().pop(req_id)
++            return None
++        return super().pop(req_id, *default)
++
++    def values(self):
++        for req_id in list(self.batch.req_ids):
++            self.release(req_id)
++        return super().values()
++
++    def clear(self) -> None:
++        for req_id in list(self.batch.req_ids):
++            self.batch.leave(req_id)
++        super().clear()
