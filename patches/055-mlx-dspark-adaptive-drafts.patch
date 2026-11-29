@@ -1,0 +1,259 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 1bcea37e8f..752171b4ef 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -262,6 +262,8 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
++    _dspark_policy = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+@@ -2772,6 +2774,15 @@ class MlxModelRunner:
+             self._dspark.config.block_size,
+             self._dspark.config.target_layer_ids,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import inkling2_policy
++
++            self._dspark_policy = inkling2_policy(self._dspark_drafts)
++            logger.info(
++                "MLX DSpark adaptive draft count: 0 to %d per step, chosen for "
++                "expected tokens per ms from each request's acceptance by position",
++                self._dspark_drafts,
++            )
+ 
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+@@ -2779,6 +2790,11 @@ class MlxModelRunner:
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
+             return []
++        if self._dspark_policy is not None:
++            count = self._dspark_policy.choose(
++                req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
++            )
++            return ctx.propose(stream[-1], count) if count else []
+         return ctx.propose(stream[-1], min(self._dspark_drafts, room))
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+@@ -2972,6 +2988,8 @@ class MlxModelRunner:
+         self._lookup_off.discard(req_id)
+         if self._dspark is not None:
+             self._dspark_ctx.pop(req_id, None)
++            if self._dspark_policy is not None:
++                self._dspark_policy.forget(req_id)
+ 
+     def _lookup_close(self, req_id: str) -> LookupStream | None:
+         state = self._lookup_state.pop(req_id, None)
+@@ -3177,6 +3195,10 @@ class MlxModelRunner:
+         first = len(state.stream)
+         num_correct_drafts = state.accept(drafts=drafts, picks=picks)
+         num_wrong_drafts = len(drafts) - num_correct_drafts
++        if self._dspark_policy is not None:
++            self._dspark_policy.observe(
++                req_id, drafted=len(drafts), accepted=num_correct_drafts
++            )
+         if step.taps is not None:
+             # The inputs and the kept drafts are final positions of the stream.
+             self._dspark_commit(
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+new file mode 100644
+index 0000000000..3cd5d1da97
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -0,0 +1,192 @@
++"""Draft count per DSpark step: maximise expected tokens per millisecond.
++
++A verify forward with ``k`` drafts runs ``k + 1`` rows and keeps
++``1 + h_1 + ... + h_k`` tokens on average, where ``h_j`` is the chance the
++first ``j`` drafts are all accepted. Its cost is the target forward at that
++row count and context depth plus ``k`` draft proposals. Extra rows are cheap
++at 128K (the second row costs 1 ms) and dear at 1K, and sampling lowers
++acceptance well below the greedy rates, so a fixed ``k`` is right only at one
++point of that space.
++
++``DraftPolicy`` keeps, per request, the conditional acceptance of each draft
++position (draft ``i`` accepted given drafts ``< i`` were), as decayed counts
++over a prior, and picks the ``k`` with the most expected tokens per unit cost.
++A request whose acceptance has collapsed drafts nothing, and probes one draft
++every ``probe_every`` steps so it can come back.
++
++The draft count only changes how many tokens a verify can keep: greedy text is
++the same at every ``k``, and sampled decoding keeps its distribution.
++"""
++
++from __future__ import annotations
++
++import bisect
++import math
++from dataclasses import dataclass, field
++
++# Greedy acceptance of the intuit draft by position on inkling2 (issue #50),
++# as unconditional run lengths h_1..h_7; the prior's conditional rates are
++# their ratios.
++GREEDY_RUN_RATES = (0.83, 0.65, 0.48, 0.38, 0.30, 0.22, 0.18)
++
++# Target forward ms by verify rows at four depths: patch 047's expert kernel
++# plus split-KV verify attention (benchmarks/dspark/
++# inkling2-dspark-verify-2026-11-28.json).
++INKLING2_FORWARD_MS = {
++    1024: {1: 34.0, 2: 42.1, 4: 58.6, 8: 93.1},
++    32768: {1: 41.3, 2: 48.2, 4: 67.1, 8: 111.4},
++    65536: {1: 45.9, 2: 56.1, 4: 83.7, 8: 132.4},
++    131072: {1: 67.3, 2: 68.3, 4: 101.7, 8: 184.0},
++}
++# 8.4 ms for seven proposals (same receipt).
++INKLING2_DRAFT_MS_PER_TOKEN = 1.2
++
++
++def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
++    """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
++    rates, prev = [], 1.0
++    for h in run_rates:
++        rates.append(min(1.0, h / prev) if prev > 0 else 0.0)
++        prev = h
++    return tuple(rates)
++
++
++class CostTable:
++    """Target forward ms by (rows, depth): linear in rows between measured row
++    counts, linear in log depth between measured depths, held flat outside."""
++
++    def __init__(self, table: dict[int, dict[int, float]], draft_ms_per_token: float):
++        self.depths = sorted(table)
++        self.rows = [sorted(table[d]) for d in self.depths]
++        self.table = table
++        self.draft_ms_per_token = draft_ms_per_token
++
++    def _at_depth(self, i: int, rows: int) -> float:
++        depth = self.depths[i]
++        known = self.rows[i]
++        if rows <= known[0]:
++            return self.table[depth][known[0]]
++        if rows >= known[-1]:
++            # Past the last measured count, extend the last segment's slope.
++            a, b = known[-2], known[-1]
++            ya, yb = self.table[depth][a], self.table[depth][b]
++            return yb + (yb - ya) / (b - a) * (rows - b)
++        j = bisect.bisect_left(known, rows)
++        a, b = known[j - 1], known[j]
++        if rows == b:
++            return self.table[depth][b]
++        ya, yb = self.table[depth][a], self.table[depth][b]
++        return ya + (yb - ya) * (rows - a) / (b - a)
++
++    def forward_ms(self, rows: int, depth: int) -> float:
++        if depth <= self.depths[0]:
++            return self._at_depth(0, rows)
++        if depth >= self.depths[-1]:
++            return self._at_depth(len(self.depths) - 1, rows)
++        j = bisect.bisect_left(self.depths, depth)
++        lo, hi = self.depths[j - 1], self.depths[j]
++        t = (math.log(depth) - math.log(lo)) / (math.log(hi) - math.log(lo))
++        return (1 - t) * self._at_depth(j - 1, rows) + t * self._at_depth(j, rows)
++
++    def step_ms(self, drafts: int, depth: int, inputs: int = 1) -> float:
++        return (
++            self.forward_ms(inputs + drafts, depth)
++            + drafts * self.draft_ms_per_token
++        )
++
++
++@dataclass
++class _Acceptance:
++    """Decayed trial and success counts per draft position."""
++
++    trials: list[float]
++    accepts: list[float]
++    steps_since_draft: int = 0
++
++
++@dataclass
++class DraftPolicy:
++    max_drafts: int
++    cost: CostTable
++    prior: tuple[float, ...] = field(default_factory=lambda: conditional_rates(GREEDY_RUN_RATES))
++    # Pseudo-trials behind the prior: how many observations it takes to move off it.
++    prior_weight: float = 4.0
++    # Per-observation decay of the counts (half-life ~ 69 drafting steps).
++    decay: float = 0.99
++    # A request drafting nothing tries one draft every this many steps.
++    probe_every: int = 16
++
++    def __post_init__(self):
++        if len(self.prior) < self.max_drafts:
++            last = self.prior[-1] if self.prior else 0.5
++            self.prior = tuple(self.prior) + (last,) * (self.max_drafts - len(self.prior))
++        self._reqs: dict[str, _Acceptance] = {}
++
++    def _state(self, req_id: str) -> _Acceptance:
++        state = self._reqs.get(req_id)
++        if state is None:
++            state = self._reqs[req_id] = _Acceptance(
++                trials=[0.0] * self.max_drafts, accepts=[0.0] * self.max_drafts
++            )
++        return state
++
++    def rates(self, req_id: str) -> tuple[float, ...]:
++        """Conditional acceptance estimate per position for the request."""
++        state = self._state(req_id)
++        w = self.prior_weight
++        return tuple(
++            (state.accepts[i] + w * self.prior[i]) / (state.trials[i] + w)
++            for i in range(self.max_drafts)
++        )
++
++    def expected_tokens(self, req_id: str, drafts: int) -> float:
++        total, run = 1.0, 1.0
++        for a in self.rates(req_id)[:drafts]:
++            run *= a
++            total += run
++        return total
++
++    def scores(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None):
++        """Expected tokens per ms for every allowed draft count."""
++        top = self.max_drafts if room is None else max(0, min(self.max_drafts, room))
++        return [
++            self.expected_tokens(req_id, k) / self.cost.step_ms(k, depth, inputs)
++            for k in range(top + 1)
++        ]
++
++    def choose(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None) -> int:
++        scores = self.scores(req_id, depth, inputs, room)
++        best = max(range(len(scores)), key=scores.__getitem__)
++        state = self._state(req_id)
++        if best == 0 and len(scores) > 1:
++            state.steps_since_draft += 1
++            if state.steps_since_draft >= self.probe_every:
++                state.steps_since_draft = 0
++                return 1
++            return 0
++        state.steps_since_draft = 0
++        return best
++
++    def observe(self, req_id: str, drafted: int, accepted: int) -> None:
++        """Record a verify: ``drafted`` drafts offered, the first ``accepted``
++        kept. Positions past the first rejection were not tried."""
++        if drafted <= 0:
++            return
++        state = self._state(req_id)
++        for i in range(self.max_drafts):
++            state.trials[i] *= self.decay
++            state.accepts[i] *= self.decay
++        for i in range(min(drafted, accepted + 1, self.max_drafts)):
++            state.trials[i] += 1.0
++            if i < accepted:
++                state.accepts[i] += 1.0
++
++    def forget(self, req_id: str) -> None:
++        self._reqs.pop(req_id, None)
++
++
++def inkling2_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(INKLING2_FORWARD_MS, INKLING2_DRAFT_MS_PER_TOKEN),
++    )

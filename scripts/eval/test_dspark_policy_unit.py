@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""CPU unit tests for DSpark's adaptive draft count (issue #50).
+
+  * the cost table reproduces the measured verify costs and interpolates
+    between rows and log depths;
+  * with the greedy prior at 1K the policy picks 3 drafts, which is what the
+    served sweep found (3 > 4 > 5 > plain);
+  * sampled acceptance moves the choice to fewer drafts; collapsed acceptance
+    to none, with a one-draft probe every probe_every steps;
+  * observations only count positions that were tried;
+  * room caps the choice.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "components", "sglang", "python"))
+
+from sglang.srt.hardware_backend.mlx.dspark_policy import (  # noqa: E402
+    GREEDY_RUN_RATES,
+    INKLING2_FORWARD_MS,
+    CostTable,
+    DraftPolicy,
+    conditional_rates,
+    inkling2_policy,
+)
+
+
+def feed(policy, req, rates, steps, drafted):
+    """Feed deterministic verifies whose acceptance follows conditional ``rates``
+    in expectation: an accepted prefix of each length in proportion."""
+    import random
+
+    rng = random.Random(0)
+    for _ in range(steps):
+        accepted = 0
+        for a in rates[:drafted]:
+            if rng.random() < a:
+                accepted += 1
+            else:
+                break
+        policy.observe(req, drafted=drafted, accepted=accepted)
+
+
+class Cost(unittest.TestCase):
+    def setUp(self):
+        self.cost = CostTable(INKLING2_FORWARD_MS, 1.2)
+
+    def test_measured_points(self):
+        for depth, row in INKLING2_FORWARD_MS.items():
+            for rows, ms in row.items():
+                self.assertAlmostEqual(self.cost.forward_ms(rows, depth), ms)
+
+    def test_row_interpolation(self):
+        self.assertAlmostEqual(self.cost.forward_ms(3, 1024), (42.1 + 58.6) / 2)
+
+    def test_log_depth_interpolation(self):
+        mid = int((1024 * 32768) ** 0.5)  # halfway in log depth
+        self.assertAlmostEqual(self.cost.forward_ms(1, mid), (34.0 + 41.3) / 2, places=2)
+
+    def test_clamped_outside(self):
+        self.assertAlmostEqual(self.cost.forward_ms(1, 10), 34.0)
+        self.assertAlmostEqual(self.cost.forward_ms(1, 10**6), 67.3)
+
+    def test_draft_cost(self):
+        self.assertAlmostEqual(self.cost.step_ms(3, 1024), 58.6 + 3.6)
+        self.assertAlmostEqual(self.cost.step_ms(0, 1024), 34.0)
+
+
+class Choice(unittest.TestCase):
+    def test_conditional_rates(self):
+        a = conditional_rates((0.8, 0.4, 0.2))
+        self.assertAlmostEqual(a[0], 0.8)
+        self.assertAlmostEqual(a[1], 0.5)
+        self.assertAlmostEqual(a[2], 0.5)
+
+    def test_prior_expected_tokens(self):
+        p = inkling2_policy(7)
+        self.assertAlmostEqual(p.expected_tokens("r", 3), 1 + 0.83 + 0.65 + 0.48)
+        self.assertAlmostEqual(p.expected_tokens("r", 0), 1.0)
+
+    def test_greedy_prior_at_1k_picks_three(self):
+        """The served 1K sweep: 3 drafts 42.3 tok/s > 4: 40.1 > 5: 37.4 > plain 30.6."""
+        p = inkling2_policy(7)
+        scores = p.scores("r", depth=1024)
+        self.assertEqual(p.choose("r", depth=1024), 3)
+        self.assertGreater(scores[3], scores[4])
+        self.assertGreater(scores[4], scores[5])
+        self.assertGreater(scores[5], scores[0])
+
+    def test_sampled_acceptance_drafts_fewer(self):
+        p = inkling2_policy(7)
+        # The omp cell keeps ~43 % of drafted tokens at k = 3.
+        sampled = (0.62, 0.5, 0.45, 0.4, 0.4, 0.4, 0.4)
+        feed(p, "r", sampled, steps=400, drafted=7)
+        self.assertLess(p.choose("r", depth=1024), 3)
+
+    def test_collapse_then_probe(self):
+        p = inkling2_policy(7)
+        p.probe_every = 5
+        feed(p, "r", (0.0,) * 7, steps=300, drafted=1)
+        picks = [p.choose("r", depth=1024) for _ in range(10)]
+        self.assertEqual(picks, [0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+
+    def test_recovers_after_collapse(self):
+        p = inkling2_policy(7)
+        feed(p, "r", (0.0,) * 7, steps=200, drafted=1)
+        self.assertEqual(p.choose("r", depth=1024), 0)
+        feed(p, "r", (0.95,) * 7, steps=300, drafted=1)
+        self.assertGreater(p.choose("r", depth=1024), 0)
+
+    def test_room_caps(self):
+        p = inkling2_policy(7)
+        self.assertEqual(p.choose("r", depth=1024, room=1), 1)
+        self.assertEqual(p.choose("r", depth=1024, room=0), 0)
+
+    def test_one_draft_nearly_free_at_depth(self):
+        """At 128K the second row costs 1 ms (67.3 -> 68.3), so low acceptance
+        that drafts nothing at 1K still drafts one token there. Rows past four
+        get dearer at depth (the 4-row kernel reads K/V twice), so high
+        acceptance does not draft more at 128K than at 1K."""
+        p = inkling2_policy(7)
+        feed(p, "low", (0.15,) * 7, steps=400, drafted=1)
+        self.assertEqual(p.choose("low", depth=1024), 0)
+        self.assertEqual(p.choose("low", depth=131072), 1)
+        feed(p, "high", (0.9,) * 7, steps=400, drafted=7)
+        self.assertLessEqual(p.choose("high", depth=131072), p.choose("high", depth=1024))
+
+    def test_requests_are_separate(self):
+        p = inkling2_policy(7)
+        feed(p, "a", (0.0,) * 7, steps=300, drafted=3)
+        self.assertEqual(p.choose("a", depth=1024), 0)
+        self.assertEqual(p.choose("b", depth=1024), 3)
+        p.forget("a")
+        self.assertEqual(p.choose("a", depth=1024), 3)
+
+
+class Observe(unittest.TestCase):
+    def test_counts_tried_positions_only(self):
+        p = DraftPolicy(max_drafts=4, cost=CostTable(INKLING2_FORWARD_MS, 1.2), decay=1.0)
+        p.observe("r", drafted=3, accepted=1)
+        s = p._state("r")
+        self.assertEqual(s.trials, [1.0, 1.0, 0.0, 0.0])
+        self.assertEqual(s.accepts, [1.0, 0.0, 0.0, 0.0])
+        p.observe("r", drafted=3, accepted=3)
+        self.assertEqual(s.trials, [2.0, 2.0, 1.0, 0.0])
+        self.assertEqual(s.accepts, [2.0, 1.0, 1.0, 0.0])
+
+    def test_no_drafts_no_update(self):
+        p = inkling2_policy(3)
+        p.observe("r", drafted=0, accepted=0)
+        self.assertEqual(p.rates("r"), p.prior[:3])
+
+    def test_prior_padded(self):
+        p = DraftPolicy(max_drafts=9, cost=CostTable(INKLING2_FORWARD_MS, 1.2))
+        self.assertEqual(len(p.prior), 9)
+        self.assertEqual(p.prior[8], conditional_rates(GREEDY_RUN_RATES)[-1])
+
+
+class RunnerPropose(unittest.TestCase):
+    """_dspark_propose asks the policy for the count, capped by the room left
+    in the verify block; no policy keeps the fixed count."""
+
+    def runner(self, policy):
+        from types import SimpleNamespace
+
+        from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
+
+        calls = []
+        ctx = SimpleNamespace(fed=9, propose=lambda anchor, count: calls.append(count) or [7] * count)
+        r = MlxModelRunner.__new__(MlxModelRunner)
+        r._dspark_ctx = {"r": ctx}
+        r._dspark_drafts = 3
+        r._lookup_rows = 7
+        r._dspark_policy = policy
+        return r, calls
+
+    def test_fixed(self):
+        r, calls = self.runner(None)
+        self.assertEqual(r._dspark_propose("r", list(range(10)), room=6), [7, 7, 7])
+        self.assertEqual(calls, [3])
+
+    def test_policy(self):
+        p = inkling2_policy(6)
+        r, calls = self.runner(p)
+        self.assertEqual(len(r._dspark_propose("r", list(range(10)), room=6)), 3)
+        self.assertEqual(len(r._dspark_propose("r", list(range(10)), room=2)), 2)
+        feed(p, "r", (0.0,) * 7, steps=300, drafted=1)
+        self.assertEqual(r._dspark_propose("r", list(range(10)), room=6), [])
+        self.assertEqual(calls, [3, 2])
+
+    def test_context_behind(self):
+        r, calls = self.runner(inkling2_policy(6))
+        self.assertEqual(r._dspark_propose("r", list(range(5)), room=6), [])
+        self.assertEqual(calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
