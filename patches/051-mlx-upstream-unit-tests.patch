@@ -1,0 +1,174 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -240,8 +240,12 @@ class MlxModelRunner:
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
++    # Inert ladder (set in __init__); immutable while disabled, so one shared default is safe.
++    _sdpa_block_ladder = SdpaBlockLadder(False)
+     # Per-request penalty rows (see set_request_penalties); a real dict from __init__.
+     _req_penalties: Mapping[str, tuple] = MappingProxyType({})
++    # Chained-lookahead auxiliary bases (patch 038); a real dict from __init__.
++    _lookahead_aux_base: Mapping[str, tuple] = MappingProxyType({})
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -3231,7 +3235,8 @@ class MlxModelRunner:
+             self._release_cache(cache)
+         self._req_pool_idx.pop(req_id, None)
+         self._req_synced_offset.pop(req_id, None)
+-        self._lookahead_aux_base.pop(req_id, None)
++        if req_id in self._lookahead_aux_base:
++            self._lookahead_aux_base.pop(req_id)
+ 
+     def clear(self):
+         """Clear all request states."""
+@@ -3251,6 +3256,7 @@ class MlxModelRunner:
+         self._req_caches.clear()
+         self._req_pool_idx.clear()
+         self._req_synced_offset.clear()
+-        self._lookahead_aux_base.clear()
++        if self._lookahead_aux_base:
++            self._lookahead_aux_base.clear()
+         if self._attention_kv_pool is not None:
+             self._attention_kv_pool.clear()
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+@@ -118,6 +118,9 @@ class MlxModelRunnerStub(ModelRunner):
+     # that path working instead of raising AttributeError.
+     prefill_aware_swa = False
+ 
++    # Set by __init__; a stub built without it keeps upstream's pool sizing.
++    _mlx_snapshot_state = False
++
+     @property
+     def logical_max_total_num_tokens(self) -> int:
+         """MLX pool slots already count logical tokens; no DCP expansion applies."""
+diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+--- a/python/sglang/srt/hardware_backend/mlx/sampling.py
++++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
+@@ -158,7 +158,7 @@ def request_penalized(req: Any) -> bool:
+         sp.frequency_penalty != 0.0
+         or sp.presence_penalty != 0.0
+         or sp.repetition_penalty != 1.0
+-        or sp.min_new_tokens > len(req.output_ids)
++        or (sp.min_new_tokens > 0 and sp.min_new_tokens > len(req.output_ids))
+     )
+ 
+ 
+diff --git a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
+--- a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
++++ b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
+@@ -112,10 +112,16 @@ class TestDecodeKvRelease(CustomTestCase):
+         runner = self._decoded_runner()
+         worker = MlxTpModelWorker.__new__(MlxTpModelWorker)
+         worker._mlx_runner = runner
++        worker._inflight_launches = {}
++        worker._remove_after_inflight = set()
++        worker._mlx_active_rids = {"r"}
++        worker._req_retraction_count = {}
+         req = SimpleNamespace(
+             rid="r",
+             kv=SimpleNamespace(mamba_last_track_seqlen=None),
+             owned_kv_len=lambda: len(OWN_SLOTS),
++            # The prefill token, then one per decode step.
++            output_ids=[0] * (DECODE_STEPS + 1),
+         )
+         worker.prepare_for_kv_cache_release(req)
+         # The row goes back to the scheduler; the request's MLX state is
+diff --git a/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py b/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
+--- a/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
++++ b/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
+@@ -277,19 +277,25 @@ class TestMlxHybridInitializeAllocation(CustomTestCase):
+         )
+         with _arch(hybrid=True), _published(stub):
+             stub.initialize()
+-        pool = stub.req_to_token_pool
+-        component = MlxAuxiliaryStateComponent(
+-            SimpleNamespace(req_to_token_pool=pool),
+-            SimpleNamespace(enable_mamba_extra_buffer=False),
+-        )
+-        aux_capacity = pool.auxiliary_state_pool.available_size()
+-        for _ in range(3 * aux_capacity):
+-            req = _fake_req()
+-            self.assertIsNotNone(pool.alloc([req]))
+-            component.cleanup_after_caching_req(req=req, is_finished=True)
+-            pool.free(req)
+-            self.assertIsNone(req.kv.mamba_pool_idx)
+-            self.assertEqual(pool.auxiliary_state_pool.available_size(), aux_capacity)
++            pool = stub.req_to_token_pool
++            # The component reads the mamba checkpoint grid, which resolves the
++            # model config; the stub's model path is a placeholder.
++            aux_mod = "sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state"
++            with mock.patch(f"{aux_mod}.mamba_cache_chunk_size", return_value=64), mock.patch(
++                f"{aux_mod}.mamba_checkpoint_grid", return_value=64
++            ):
++                component = MlxAuxiliaryStateComponent(
++                    SimpleNamespace(req_to_token_pool=pool),
++                    SimpleNamespace(enable_mamba_extra_buffer=False, page_size=1),
++                )
++            aux_capacity = pool.auxiliary_state_pool.available_size()
++            for _ in range(3 * aux_capacity):
++                req = _fake_req()
++                self.assertIsNotNone(pool.alloc([req]))
++                component.cleanup_after_caching_req(req=req, is_finished=True)
++                pool.free(req)
++                self.assertIsNone(req.kv.mamba_pool_idx)
++                self.assertEqual(pool.auxiliary_state_pool.available_size(), aux_capacity)
+ 
+     def test_radix_enabled_free_does_not_touch_aux_slot(self):
+         # Retention contract: with the radix cache enabled the tree component
+diff --git a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
+--- a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
++++ b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
+@@ -203,6 +203,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
+         scheduler.get_next_batch_to_run.return_value = plan
+ 
+         pending_decode = MagicMock()
++        pending_decode.no_chain = False
+         scheduler.tp_worker.async_forward_batch_generation_mlx.return_value = MlxLaunch(
+             lazy_tokens=MagicMock(),
+             prefills=[],
+diff --git a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
+--- a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
++++ b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
+@@ -72,6 +72,12 @@ class _FakeRunner:
+     def has_request(self, rid):
+         return rid in self._known
+ 
++    def set_request_penalties(self, rows):
++        pass
++
++    def pending_pool_arrays(self):
++        return []
++
+     def remove_request(self, rid):
+         self.calls.append(("remove_request", rid))
+         self._known.discard(rid)
+@@ -94,6 +100,7 @@ class _FakeRunner:
+         needs_logits=True,
+         logit_edit_row=None,
+         logprob_spec=None,
++        **kwargs,
+     ):
+         import mlx.core as mx
+ 
+@@ -119,6 +126,7 @@ class _FakeRunner:
+         needs_logits=True,
+         logit_edit_row=None,
+         logprob_spec=None,
++        **kwargs,
+     ):
+         import mlx.core as mx
+ 
+@@ -219,6 +227,8 @@ class TestMlxExtendRouting(CustomTestCase):
+         worker._mlx_runner = _FakeRunner(known_rids)
+         worker._mlx_active_rids = set()
+         worker._req_retraction_count = {}
++        worker._inflight_launches = {}
++        worker._remove_after_inflight = set()
+         # The sync entry point delegates to the async launch, which guards
+         # pool creation behind this flag; forward_batch_generation has
+         # already run it for real by the time either path is reached.

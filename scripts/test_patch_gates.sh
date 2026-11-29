@@ -11,7 +11,10 @@
 #       tree (catches live-tree edits that never made it into a patch — the
 #       patch-013 fabrication class);
 #   (c) every patch FAILS `git apply --check` on the live (already-patched)
-#       tree (rerun safety — a patch that still applies twice is mis-anchored).
+#       tree (rerun safety — a patch that still applies twice is mis-anchored);
+#   (d) upstream's MLX unit tests (test/registered/unit/hardware_backend/mlx)
+#       pass on the live tree, except the files issue #42 still tracks.
+#       GATE_UPSTREAM_TESTS=0 skips it (needs the conda env with mlx).
 #
 # Usage:
 #   scripts/test_patch_gates.sh                     # gates for the live stack
@@ -51,8 +54,10 @@ for p in "${PATCHES[@]}"; do
 done
 echo "gate (a): $A_OK/$N apply clean on pristine $SGLANG_TAG"
 
-# --- gate (b): byte-identity vs live tree ---
-DIFFS=$(diff -rq "$WT/python/sglang" "$SGLANG_DIR/python/sglang" 2>&1 \
+# --- gate (b): byte-identity vs live tree (python/sglang and the patched tests) ---
+DIFFS=$( { diff -rq "$WT/python/sglang" "$SGLANG_DIR/python/sglang" 2>&1; \
+  diff -rq "$WT/test/registered/unit/hardware_backend/mlx" \
+    "$SGLANG_DIR/test/registered/unit/hardware_backend/mlx" 2>&1; } \
   | grep -v "_version.py\|egg-info\|__pycache__\|\.cpython-.*-darwin\.so" || true)
 if [ -n "$DIFFS" ]; then
   echo "gate (b): FAIL — live tree differs from pristine+patches:"; echo "$DIFFS" | head -10; FAIL=1
@@ -68,6 +73,25 @@ for p in "${PATCHES[@]}"; do
   else C_OK=$((C_OK+1)); fi
 done
 echo "gate (c): $C_OK/$N correctly fail on the patched tree"
+
+# --- gate (d): upstream MLX unit tests on the live tree ---
+# Files issue #42 still tracks (they pass on pristine v0.5.23, not yet on the patched tree).
+D_SKIP="test_attention_patching.py test_mlx_remote_code_gate.py test_mlx_pool_dtype.py"
+if [ "${GATE_UPSTREAM_TESTS:-1}" = 1 ] && python -c "import mlx.core" 2>/dev/null; then
+  D_OK=0; D_N=0
+  for t in "$SGLANG_DIR"/test/registered/unit/hardware_backend/mlx/test_*.py; do
+    case " $D_SKIP " in *" $(basename "$t") "*) continue ;; esac
+    D_N=$((D_N+1))
+    if (cd "$(dirname "$t")" && HF_HUB_OFFLINE=1 python "$(basename "$t")" >/dev/null 2>&1); then
+      D_OK=$((D_OK+1))
+    else
+      echo "  GATE-D FAIL: $(basename "$t")"; FAIL=1
+    fi
+  done
+  echo "gate (d): $D_OK/$D_N upstream MLX unit test files pass (skipped: $D_SKIP)"
+else
+  echo "gate (d): skipped (GATE_UPSTREAM_TESTS=0 or no mlx in this python)"
+fi
 
 git -C "$SGLANG_DIR" worktree remove --force "$WT" >/dev/null 2>&1
 rm -rf "$WT_PARENT" 2>/dev/null
