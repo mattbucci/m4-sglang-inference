@@ -13,8 +13,10 @@ reports the first divergent step instead of failing).
       --context 1024 --steps 64 --kernels --out <json>
 
 --kernels installs patch 047's expert kernel and verify attention as the
-server does; a several-request decode row still takes mlx-lm's attention on a
-batched cache. Needs the inkling env and a quiet GPU; run the OOM guard.
+server does; with them a several-request decode row takes patch 057's batched
+kernel on global visits, and mlx-lm's reference attention on sliding ones
+(rotated keys, at most 1024). Without them every visit takes the reference
+path. Needs the inkling env and a quiet GPU; run the OOM guard.
 """
 import argparse
 import json

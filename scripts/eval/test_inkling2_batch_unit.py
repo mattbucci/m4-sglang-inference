@@ -82,6 +82,94 @@ def err(a, b):
     return float(mx.max(mx.abs(a - b)))
 
 
+def kernel_section():
+    """batched_decode_attention against mlx-lm's float32 reference on a
+    batched full-attention visit: per-row left padding, bf16, depths on both
+    sides of the deep-block threshold."""
+    from mlx_lm.models.inkling2.layers import _attention_reference
+
+    from sglang.srt.hardware_backend.mlx.inkling2_verify_attention import (
+        batched_decode_attention,
+    )
+
+    print("== batched decode attention kernel (GPU)")
+    if mx.default_device() != mx.gpu:
+        check("GPU available for the kernel section", False)
+        return
+    mx.random.seed(5)
+    hq, hkv, d, r = 12, 4, 128, 64
+    for s, lens in ((300, (300, 120, 7)), (5000, (5000, 2048, 4999, 1)), (9000, (9000, 8192, 300))):
+        b = len(lens)
+        q = mx.random.normal((b, hq, 1, d)).astype(mx.bfloat16) * 0.3
+        k = mx.random.normal((b, hkv, s, d)).astype(mx.bfloat16) * 0.3
+        v = mx.random.normal((b, hkv, s, d)).astype(mx.bfloat16)
+        rel = (mx.random.normal((b, 1, hq, r)) * 0.5).astype(mx.bfloat16)
+        sink = (mx.random.normal((b, 1, hq)) * 0.5).astype(mx.bfloat16)
+        offsets = mx.array(lens, dtype=mx.int32)
+        got = batched_decode_attention(q, k, v, rel, sink, scale=d**-0.5, offsets=offsets)
+        qpos = offsets[:, None] - 1
+        kpos = (offsets - s)[:, None] + mx.arange(s)
+        ref = _attention_reference(
+            q, k, v, rel, sink, scale=d**-0.5, window=0,
+            query_positions=qpos, key_positions=kpos,
+        )
+        ok = got is not None
+        e = err(got.transpose(0, 2, 1, 3).astype(mx.float32), ref.astype(mx.float32)) if ok else None
+        check(f"S={s}, rows {lens}: matches the float32 reference", ok and e < 2e-2, e)
+        # A row alone through the same kernel gives the same output (no
+        # dependence on the other rows).
+        solo = batched_decode_attention(
+            q[1:2], k[1:2], v[1:2], rel[1:2], sink[1:2], scale=d**-0.5, offsets=offsets[1:2]
+        )
+        same = solo is not None and bool(mx.array_equal(solo[0], got[1]))
+        check(f"S={s}: row 1 alone is bit-identical", same)
+    q = mx.zeros((2, hq, 1, d), dtype=mx.float32)
+    check("float32 declined", batched_decode_attention(
+        q, q[:, :hkv], q[:, :hkv], mx.zeros((2, 1, hq, r)), mx.zeros((2, 1, hq)),
+        scale=1.0, offsets=mx.array([1, 1]),
+    ) is None)
+
+
+def patched_model_section():
+    """A bf16 tiny Inkling with the verify-attention patch: batched decode
+    through the kernel on global visits matches each request decoded alone."""
+    from mlx.utils import tree_map
+
+    from sglang.srt.hardware_backend.mlx.inkling2_verify_attention import (
+        patch_inkling2_attention,
+    )
+
+    print("== patched bf16 model, batched vs solo (GPU)")
+    if mx.default_device() != mx.gpu:
+        return
+    mx.random.seed(7)
+    text = dict(TEXT, hidden_size=256, num_attention_heads=6, num_key_value_heads=2,
+                head_dim=128, swa_head_dim=32)
+    model = inkling2.Model(inkling2.ModelArgs.from_dict({"model_type": "inkling2_loop", "text_config": text}))
+    model.update(tree_map(lambda x: x.astype(mx.bfloat16) if x.dtype == mx.float32 else x, model.parameters()))
+    mx.eval(model.parameters())
+    patched = patch_inkling2_attention(model)
+    check("attention modules patched", patched > 0, patched)
+    prompts = [mx.random.randint(0, 120, (n,)).tolist() for n in (40, 9, 23)]
+    solo = [solo_stream(model, p, 6) for p in prompts]
+    batch = NativeBatch()
+    nxt = {}
+    for i, p in enumerate(prompts):
+        cache, tok = prefill(model, p)
+        batch.join(req_id=str(i), cache=cache)
+        nxt[str(i)] = tok
+    worst = 0.0
+    for step in range(6):
+        out = batch.step(model, nxt)
+        mx.eval(list(out.values()))
+        for rid, row in out.items():
+            worst = max(worst, err(row.astype(mx.float32), solo[int(rid)][0][step].astype(mx.float32)))
+            nxt[rid] = int(mx.argmax(solo[int(rid)][0][step]))  # teacher-force solo's tokens
+    # bf16: a batched row rounds differently from a solo one (several-row
+    # kernels), so this bounds the gap rather than asking for bit equality.
+    check("batched logits within bf16 noise of solo", worst < 0.25, worst)
+
+
 def main():
     mx.random.seed(3)
     model = build()
@@ -164,6 +252,9 @@ def main():
     batch.leave("b")
     batch.leave("d")
     check("empty batch drops its cache", batch.cache is None and len(batch) == 0)
+
+    kernel_section()
+    patched_model_section()
 
     print(f"\n{count - len(fails)}/{count} passed")
     if fails:

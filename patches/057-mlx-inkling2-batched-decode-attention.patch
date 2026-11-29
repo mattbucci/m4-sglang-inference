@@ -1,0 +1,96 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+index 617f8f8..56828a8 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+@@ -45,8 +45,10 @@ _PASS1 = r"""
+     const uint lane = thread_index_in_simdgroup;
+     const int qh = GQA * kv_head + g;
+ 
+-    const int n_keys = rows_n[row];
+-    const int lo = rows_lo[row];
++    // Key range per (batch, row): verify rows of one sequence (batch 0), or
++    // one decode row per sequence of a batched cache.
++    const int n_keys = rows_n[batch * L + row];
++    const int lo = rows_lo[batch * L + row];
+ 
+     const device T* qp = q + batch * q_strides[0] + qh * q_strides[1] +
+         row * q_strides[2] + int(lane) * QK * q_strides[3];
+@@ -401,6 +403,59 @@ def deep_blocks(n_keys: int, stock: int) -> int:
+     return max(stock, 32 * math.ceil(n_keys / (DEEP_SLICE * 32)))
+ 
+ 
++def batched_decode_attention(q, k, v, rel, sink, *, scale: float, offsets: mx.array):
++    """One decode row per sequence of a batched full-attention cache.
++
++    ``offsets`` is the cache's per-row token count (``BatchKVCache.offset``):
++    row ``b``'s keys are the last ``offsets[b]`` of the ``S`` slots, the rest
++    left padding, in temporal order. The key ranges go to the kernel as device
++    arrays, so a visit takes no host sync; the block count comes from ``S``.
++    Returns ``[B, Hq, 1, D]``, or None for shapes the kernel does not take.
++    """
++    b, hq, length, d = q.shape
++    hkv, s = k.shape[1], k.shape[2]
++    if (
++        mx.default_device() != mx.gpu
++        or length != 1
++        or hq % hkv
++        or d % 32
++        or v.shape[-1] != d
++        or q.dtype not in (mx.float16, mx.bfloat16)
++        or k.dtype != q.dtype
++        or v.dtype != q.dtype
++        or rel.dtype != q.dtype
++        or offsets.shape != (b,)
++    ):
++        return None
++    gqa = hq // hkv
++    blocks = _blocks(s, gqa)
++    if not os.environ.get("MLX_SDPA_BLOCKS"):
++        blocks = deep_blocks(s, blocks)
++    dt = q.dtype
++    n_rows = offsets.astype(mx.int32)
++    lo_rows = s - n_rows
++    partials, sums, maxs = _pass1()(
++        inputs=[q, k, v, rel, sink.astype(dt), n_rows, lo_rows, mx.array([scale], dtype=mx.float32)],
++        template=[
++            ("T", dt), ("D", d), ("V", d), ("L", 1), ("HQ", hq), ("GQA", gqa),
++            ("R", int(rel.shape[-1])), ("BLOCKS", blocks), ("TK", _TK),
++        ],
++        grid=(32 * hkv, gqa * b, blocks),
++        threadgroup=(32, gqa, 1),
++        output_shapes=[(b * hq * blocks * d,), (b * hq * blocks,), (b * hq * blocks,)],
++        output_dtypes=[dt, mx.float32, mx.float32],
++    )
++    out = _pass2()(
++        inputs=[partials, sums, maxs, mx.array([blocks], dtype=mx.int32)],
++        template=[("T", dt), ("D", d), ("L", 1), ("HQ", hq)],
++        grid=(1024 * b * hq, 1, 1),
++        threadgroup=(1024, 1, 1),
++        output_shapes=[(b, 1, hq, d)],
++        output_dtypes=[dt],
++    )[0]
++    return out.transpose(0, 2, 1, 3)
++
++
+ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+     """The row-exact verify rows of ``banded_sink_attention`` in one launch.
+ 
+@@ -524,6 +579,18 @@ def patch_inkling2_attention(model) -> int:
+ 
+         def _attention(self, query, key, value, position_bias, sinks, cache, _base=base):
+             length = query.shape[2]
++            if (
++                length == 1
++                and query.shape[0] > 1
++                and not self.sliding_window
++                and isinstance(getattr(cache, "offset", None), mx.array)
++            ):
++                out = batched_decode_attention(
++                    query, key, value, position_bias, sinks,
++                    scale=self.scaling, offsets=cache.offset,
++                )
++                if out is not None:
++                    return out.transpose(0, 2, 1, 3)
+             if 1 <= length <= MAX_ROWS and query.shape[0] == 1:
+                 out = rows_attention(
+                     query, key, value, position_bias, sinks,
