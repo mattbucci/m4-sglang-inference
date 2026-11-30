@@ -186,6 +186,13 @@ apply_preset() {
             # the OOM guard killed the server at 1.4K tokens in flight.
             CTX=32768; MAX_RUNNING=4; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
+            # Google's assistant draft for this model (0.9 GB, patch 066): a
+            # request decoding alone verifies two drafted tokens per step
+            # (12.5 -> 21 tok/s on prose, 23 on code). DSPARK_DRAFT= (empty)
+            # runs without it.
+            if [[ "$MODEL" == "mlx-community/gemma-4-31b-it-mxfp4" ]]; then
+                DSPARK_DRAFT="${DSPARK_DRAFT-google/gemma-4-31B-it-assistant}"
+            fi
             REASONING="--reasoning-parser gemma4"
             # --enable-multimodal — see gemma4 preset comment.
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser gemma4"

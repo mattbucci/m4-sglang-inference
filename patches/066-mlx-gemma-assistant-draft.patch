@@ -1,0 +1,354 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+new file mode 100644
+index 0000000..e980be3
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+@@ -0,0 +1,135 @@
++"""Google's Gemma 4 assistant draft (multi-token prediction) on the regular runner.
++
++Each Gemma 4 model has a small "assistant" checkpoint (four layers, hidden
++1024 for the 31B): it reads the target's own keys and values (the last
++sliding-window layer's and the last full-attention layer's, no cache of its
++own), takes the target's final hidden state at the newest cached position
++plus the embedding of the token that followed it, and predicts the next
++tokens one at a time, feeding its own hidden state and token back in.
++
++The model class is mlx-vlm's (``speculative/drafters/gemma4_assistant``);
++this module gives it the draft-context interface the runner's lookup decode
++drives (``commit`` / ``propose``, as the DSpark drafts):
++
++* ``NormCapture`` records the output of the target's final norm on every
++  forward, the hidden state the assistant was trained on.
++* ``GemmaMtpContext`` keeps the hidden state of the newest committed position
++  and, to propose, reads the request's keys and values where the runner keeps
++  them.
++
++The target then checks the proposals in one forward, so the tokens are the
++target's own whatever the assistant proposed.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any, Callable
++
++import mlx.core as mx
++
++ASSISTANT_MODEL_TYPES = ("gemma4_assistant", "gemma4_unified_assistant")
++
++
++def is_gemma_assistant(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("model_type") in ASSISTANT_MODEL_TYPES
++
++
++def load_gemma_assistant(draft_dir: str | Path, language_model: Any) -> Any:
++    """Load the assistant and bind the target's input embedding to it."""
++    from mlx_vlm.speculative.drafters import load_drafter
++
++    draft, kind = load_drafter(str(draft_dir), kind="mtp")
++    if kind != "mtp":
++        raise ValueError(f"{draft_dir} is not a multi-token-prediction draft ({kind})")
++    target_hidden = language_model.config.hidden_size
++    if draft.config.backbone_hidden_size != target_hidden:
++        raise ValueError(
++            f"assistant expects a target hidden size of "
++            f"{draft.config.backbone_hidden_size}, the target has {target_hidden}"
++        )
++    draft.bind(language_model)
++    mx.eval(draft.parameters())
++    return draft
++
++
++class NormCapture:
++    """Record the output of the target's final norm on every forward.
++
++    The norm instance gets a subclass whose ``__call__`` keeps its output
++    ``[B, rows, hidden]``. The runner's draft hooks read ``records_windows``
++    (no conv windows here).
++    """
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, text_model: Any):
++        self.out: mx.array | None = None
++        capture = self
++        norm = text_model.norm
++        base = type(norm)
++
++        def call(self, *args, _base=base, **kwargs):
++            out = _base.__call__(self, *args, **kwargs)
++            capture.out = out
++            return out
++
++        norm.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        return self.out
++
++
++def _argmax(logits: mx.array) -> mx.array:
++    return mx.argmax(logits, axis=-1)
++
++
++class GemmaMtpContext:
++    """One request's draft context: the target's final hidden state at the
++    newest committed position, and the count of positions committed."""
++
++    # Only the newest position is read: a new context may start anywhere.
++    restartable = True
++
++    def __init__(self, draft: Any):
++        self.draft = draft
++        self.fed = 0
++        self.hidden: mx.array | None = None
++        self._read_kv: Callable[[], dict | None] | None = None
++
++    def bind_request(self, read_kv: Callable[[], dict | None]) -> None:
++        """``read_kv`` returns the request's shared keys and values by layer
++        type, holding exactly the committed positions."""
++        self._read_kv = read_kv
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add final hidden states ``[1, n, hidden]`` of positions ``start..``.
++        Only the newest is kept, so a context may start anywhere (a
++        prefix-cache hit has no hidden states for the cached prefix)."""
++        if self.hidden is None and start > self.fed:
++            self.fed = start
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        self.hidden = taps[:, -1:]
++        self.fed = start + taps.shape[1]
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        """Up to ``count`` greedy proposals after ``anchor``, the token that
++        follows position ``fed - 1`` and is not in the caches yet."""
++        tokens: list[int] = []
++        shared = self._read_kv() if self._read_kv is not None and count > 0 else None
++        if self.hidden is not None and shared is not None and self.fed > 0:
++            self.draft.set_shared_kv(shared, kv_offset=self.fed, position=self.fed - 1)
++            block = self.draft.draft_block(
++                anchor, self.hidden, None, count + 1, _argmax, greedy=True
++            )
++            tokens = [int(t) for t in block[0].tolist()]
++        return (tokens, None) if confidence else tokens
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+index f2c3d01..2f755f0 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+@@ -315,6 +315,19 @@ class WindowedAttentionKVCache:
+         self.offset += S
+         return start, end
+ 
++    def trim(self, rows: int) -> None:
++        """Drop the newest ``rows`` tokens of the chunk just appended.
++
++        An append keeps the full trailing window in front of its chunk, so
++        after cutting rows of that chunk the buffer still holds the window
++        the remaining tokens need. Rows past the chunk cannot be cut: the
++        tokens before the kept window are gone.
++        """
++        if not 0 <= rows <= self._local:
++            raise ValueError(f"cannot trim {rows} of {self._local} buffered tokens")
++        self._local -= rows
++        self.offset -= rows
++
+     def update_and_fetch(
+         self, keys: mx.array, values: mx.array
+     ) -> tuple[mx.array, mx.array]:
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 1e9c130..7f13b20 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -272,6 +272,11 @@ class MlxModelRunner:
+     # Hybrid drafting: GatedDeltaNet states per row of a drafting forward
+     # (gdn_rollback.py), None when a wrong draft restarts from the forward's start.
+     _gdn_capture = None
++    # Lookup decode on sliding-window layers: a wrong draft's rows are cut from
++    # the windowed caches (set by the Gemma 4 assistant draft).
++    _lookup_trims_windows = False
++    # Gemma 4 assistant draft: the layers whose keys and values it reads.
++    _mtp_kv_layers: tuple[int, int, int] | None = None
+     _dspark_context_cls = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
+@@ -2882,6 +2887,11 @@ class MlxModelRunner:
+         if is_speculators_dspark(draft_dir):
+             self._load_speculators_dspark(draft_dir)
+             return
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import is_gemma_assistant
++
++        if is_gemma_assistant(draft_dir):
++            self._load_gemma_assistant(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+@@ -2981,6 +2991,63 @@ class MlxModelRunner:
+                 self._dspark_drafts,
+             )
+ 
++    def _load_gemma_assistant(self, draft_dir: str) -> None:
++        """Google's Gemma 4 assistant draft (gemma_mtp_draft.py): it reads the
++        target's last sliding-window and last full-attention keys and values
++        and the final hidden state, so lookup decode runs on the windowed
++        caches, cutting a wrong draft's rows from them."""
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import (
++            GemmaMtpContext,
++            NormCapture,
++            load_gemma_assistant,
++        )
++
++        layout = self._cache_layout
++        language_model = getattr(getattr(self.model, "_vlm", None), "language_model", None)
++        text_model = getattr(language_model, "model", None)
++        reason = None
++        if text_model is None or not hasattr(text_model, "norm"):
++            reason = "the target is not an mlx-vlm language model"
++        elif layout.auxiliary_layer_indices:
++            reason = "the target has layers without their own keys and values"
++        elif not layout.full_attention_layer_indices or not layout.swa_attention_layer_indices:
++            reason = "the target needs sliding-window and full-attention layers"
++        if reason is not None:
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Gemma assistant) ignored: %s", reason)
++            return
++        self._dspark = load_gemma_assistant(draft_dir, language_model)
++        self._dspark_context_cls = GemmaMtpContext
++        self._dspark_capture = NormCapture(text_model)
++        swa = layout.swa_attention_layer_indices[-1]
++        self._mtp_kv_layers = (
++            layout.full_attention_layer_indices[-1],
++            swa,
++            layout.layer_window_sizes[swa],
++        )
++        self._lookup_trims_windows = True
++        # A verify row costs a dense target a fifth to a half of a decode
++        # step: two drafts per step unless told otherwise.
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Gemma assistant draft enabled: %s, %d drafts per step, keys "
++            "and values of layers %d (full) and %d (window %d)",
++            draft_dir,
++            self._dspark_drafts,
++            *self._mtp_kv_layers,
++        )
++
++    def _mtp_shared_kv(self, req_id: str) -> dict | None:
++        """The request's keys and values for the assistant draft, by layer type."""
++        cache = self._req_caches.get(req_id)
++        if cache is None:
++            return None
++        full, swa, window = self._mtp_kv_layers
++        return {
++            "full_attention": cache[full].get_kv(),
++            "sliding_attention": cache[swa].get_kv(window),
++        }
++
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+         context is not committed through the token before it."""
+@@ -2999,12 +3066,16 @@ class MlxModelRunner:
+         if taps is None:
+             taps = self._dspark_capture.taps()
+         ctx = self._dspark_ctx.get(req_id)
+-        if ctx is None or start == 0:
+-            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
+-        elif start > ctx.fed:
++        if ctx is not None and start > ctx.fed and not getattr(ctx, "restartable", False):
+             # Positions were decoded without their taps: the request drafts no more.
+             self._dspark_ctx.pop(req_id)
+             return
++        if ctx is None or start == 0 or start > ctx.fed:
++            # A restartable context reads only the newest positions, so after a
++            # gap (steps shared with other requests) it starts again from here.
++            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
++            if self._mtp_kv_layers is not None:
++                ctx.bind_request(lambda: self._mtp_shared_kv(req_id))
+         ctx.commit(taps, start)
+ 
+     def _dspark_commit_shared(self, starts: dict[str, int], order: list[str]) -> None:
+@@ -3258,14 +3329,24 @@ class MlxModelRunner:
+         cache = self._req_caches.get(req_id)
+         if limits is None or tokens is None or cache is None:
+             return None
+-        if self.is_vlm and (
+-            self._req_rope_delta.get(req_id) is None
+-            or self._position_delta(req_id) != 0
++        if (
++            self.is_vlm
++            and self._mtp_kv_layers is None
++            and (
++                self._req_rope_delta.get(req_id) is None
++                or self._position_delta(req_id) != 0
++            )
+         ):
+-            # mlx_vlm: text prompts on a Qwen-family language model only.
++            # mlx_vlm: text prompts on a Qwen-family language model, or any
++            # prompt on Gemma 4 (plain positions).
+             return None
++        allowed = (
++            (ContiguousAttentionKVCache, WindowedAttentionKVCache)
++            if self._lookup_trims_windows
++            else (ContiguousAttentionKVCache,)
++        )
+         if any(
+-            type(cache[layer_idx]) is not ContiguousAttentionKVCache
++            type(cache[layer_idx]) not in allowed
+             for layer_idx in self._cache_layout.attention_layer_indices
+         ):
+             return None
+@@ -3277,7 +3358,12 @@ class MlxModelRunner:
+     def _lookup_set_offset(self, *, cache: list[Any], offset: int) -> None:
+         """Shorten the attention caches; rows past the offset are overwritten."""
+         for layer_idx in self._cache_layout.attention_layer_indices:
+-            cache[layer_idx].offset = offset
++            entry = cache[layer_idx]
++            if type(entry) is WindowedAttentionKVCache:
++                # Its buffer counts tokens too: cut the newest rows.
++                entry.trim(entry.offset - offset)
++            else:
++                entry.offset = offset
+ 
+     def _lookup_rewind(
+         self, *, cache: list[Any], mark: tuple[int, dict[int, Any]]
+@@ -3402,7 +3488,7 @@ class MlxModelRunner:
+         if drafts and self._native_cache_only and not native_trim:
+             # Every native entry may hold rows a wrong draft wrote.
+             state.mark = (consumed, self._native_mark(cache))
+-        elif drafts and self._has_snapshot_state:
++        elif drafts and self._has_snapshot_state and not self._lookup_trims_windows:
+             # Recurrent layers cannot be shortened: keep the state this
+             # forward starts from, to restart from it if a draft is wrong.
+             state.mark = (
+@@ -3529,7 +3615,7 @@ class MlxModelRunner:
+         target = len(tokens) - 1
+         offset = self._first_attention_cache(cache).offset
+         if offset > target:
+-            if not self._has_snapshot_state:
++            if not self._has_snapshot_state or self._lookup_trims_windows:
+                 offset = target
+                 self._lookup_set_offset(cache=cache, offset=offset)
+             else:
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+index cb96627..6e3fa73 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+@@ -235,6 +235,10 @@ class QwenDSparkContext:
+     """One request's draft context: per-layer K/V of the newest committed
+     positions (at most ``W - 1``), and the count of positions committed."""
+ 
++    # The draft reads a window of the newest positions: a new context may
++    # start anywhere, with a shorter window until it fills.
++    restartable = True
++
+     def __init__(self, model: QwenDSparkDraft):
+         self.model = model
+         self.fed = 0
