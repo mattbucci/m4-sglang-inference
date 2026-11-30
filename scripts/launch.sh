@@ -435,7 +435,7 @@ apply_preset() {
             # MXFP8 experts. It needs mlx-lm PR 2086 (new models layout), so it runs
             # from its own conda env (scripts/setup_inkling_env.sh). Patch 045: the
             # runner keeps the model's own 48-entry cache list per request (native
-            # cache mode): one request at a time, a one-entry prefix cache for
+            # cache mode): one request at a time, a prefix cache (several entries) for
             # follow-up turns (patch 048) instead of the radix cache; text only
             # (the Inkling 2 image processor is not ported). enable_thinking does not
             # switch its thinking; reasoning_effort does ("none" to "max", default 0.9).

@@ -1,0 +1,321 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 85a5fd3..6003344 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -81,6 +81,13 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import GRID as PREFIX_GRID
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_TAIL
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import (
++    NativePrefixCache,
++    PrefixEntry,
++)
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import grid_due as prefix_grid_due
+ from sglang.srt.hardware_backend.mlx.sampling import (
+     GREEDY_PARAMS,
+     MlxLazyLogprobs,
+@@ -269,6 +276,7 @@ class MlxModelRunner:
+     _native_batch = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
++    _native_prefixes = None
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
+@@ -535,9 +543,9 @@ class MlxModelRunner:
+         self._dspark_capture = None
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
+-        # Native cache mode's one-entry prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE):
+-        # the newest prompt's cache list, taken NATIVE_PREFIX_TAIL tokens before its end.
+-        self._native_prefix: dict | None = None
++        # Native cache mode's prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE): saved
++        # cache lists by token prefix, see native_prefix_cache.py.
++        self._native_prefixes = self._new_native_prefix_cache()
+         self._native_req: dict[str, dict] = {}
+         self._native_prefix_on = self._native_cache_only and (
+             os.environ.get("SGLANG_MLX_NATIVE_PREFIX_CACHE", "1") != "0"
+@@ -2982,16 +2990,30 @@ class MlxModelRunner:
+             saved.append((kv_state, list(conv.cache)))
+         return saved
+ 
++    @staticmethod
++    def _new_native_prefix_cache() -> NativePrefixCache:
++        # 8 GB and 16 entries are arbitrary defaults: about seven 32K conversations
++        # on Inkling 2 (1.07 GB of full-attention KV each, plus windows).
++        return NativePrefixCache(
++            max_bytes=int(float(os.environ.get("SGLANG_MLX_NATIVE_PREFIX_GB", "8")) * 1024**3),
++            max_entries=int(os.environ.get("SGLANG_MLX_NATIVE_PREFIX_ENTRIES", "16")),
++        )
++
+     def _native_prefix_hit(self, full: list[int]) -> int:
+-        """Tokens of the cached prefix a prompt starts with, when it goes past them."""
+-        snap = self._native_prefix
+-        if snap is None:
+-            return 0
+-        n = len(snap["tokens"])
+-        return n if len(full) > n and full[:n] == snap["tokens"] else 0
++        """Tokens of the deepest cached prefix a prompt starts with and goes past."""
++        entry = self._native_prefixes.lookup(full) if self._native_prefixes else None
++        return len(entry.tokens) if entry is not None else 0
+ 
+-    def _native_save_prefix(self, req_id: str, tokens: list[int], cache: list[Any]) -> None:
+-        """Keep the request's cache list as the prefix cache entry.
++    def _native_save_prefix(
++        self,
++        req_id: str,
++        tokens: list[int],
++        cache: list[Any],
++        *,
++        kind: str = PREFIX_TAIL,
++        supersedes: PrefixEntry | None = None,
++    ) -> None:
++        """Keep the request's cache list as a prefix cache entry.
+ 
+         A full-attention cache only ever writes past its offset, so its arrays are
+         held as they are. A rotating window and the conv states are rewritten in
+@@ -3009,15 +3031,23 @@ class MlxModelRunner:
+                 kv_state = (kv.keys, kv.values, kv.offset, None, False)
+             saved.append((kv_state, list(conv.cache)))
+         ctx = self._dspark_ctx.get(req_id) if self._dspark is not None else None
+-        self._native_prefix = {
+-            "tokens": list(tokens),
+-            "cache": saved,
+-            "dspark": ctx.snapshot() if ctx is not None else None,
+-        }
++        if self._native_prefixes is None:
++            self._native_prefixes = self._new_native_prefix_cache()
++        self._native_prefixes.insert(
++            PrefixEntry(
++                tokens=list(tokens),
++                saved=saved,
++                draft=ctx.snapshot() if ctx is not None else None,
++                kind=kind,
++            ),
++            supersedes=supersedes,
++        )
+ 
+-    def _native_restore_prefix(self) -> list[Any]:
++    def _native_restore_prefix(self, prefix: PrefixEntry | None = None) -> list[Any]:
++        """A fresh cache list holding an entry's state (the newest entry by default)."""
++        prefix = prefix or self._native_prefixes.newest()
+         cache = self._new_native_cache()
+-        for entry, (kv_state, conv_state) in zip(cache, self._native_prefix["cache"]):
++        for entry, (kv_state, conv_state) in zip(cache, prefix.saved):
+             kv, conv = entry[0], entry[1]
+             keys, values, offset, idx, rotating = kv_state
+             if rotating:
+@@ -3047,13 +3077,23 @@ class MlxModelRunner:
+         prompt starts with its tokens. ``full_token_ids`` is the tokens filled so
+         far (this chunk); ``prompt_ids`` the whole prompt."""
+         full = list(prompt_ids)
+-        hit = self._native_prefix_hit(full)
+-        cache = self._native_restore_prefix() if hit else self._acquire_cache(required_len)
+-        self._native_req[req_id] = {"hit": hit, "pos": 0, "full": full}
++        prefix = self._native_prefixes.lookup(full)
++        hit = len(prefix.tokens) if prefix is not None else 0
++        cache = self._native_restore_prefix(prefix) if hit else self._acquire_cache(required_len)
++        # "grid": the deepest position this request has a checkpoint at.
++        self._native_req[req_id] = {
++            "hit": hit, "pos": 0, "full": full, "prefix": prefix, "grid": hit,
++        }
+         if hit:
+-            logger.info("MLX native prefix cache: %d of %d prompt tokens cached", hit, len(full))
+-            if self._dspark is not None and self._native_prefix["dspark"] is not None:
+-                self._dspark_ctx[req_id] = self._native_prefix["dspark"].snapshot()
++            logger.info(
++                "MLX native prefix cache: %d of %d prompt tokens cached (%s entry; %s)",
++                hit,
++                len(full),
++                prefix.kind,
++                self._native_prefixes.summary(),
++            )
++            if self._dspark is not None and prefix.draft is not None:
++                self._dspark_ctx[req_id] = prefix.draft.snapshot()
+         lazy_token, lazy_logprobs = self._native_chunk(
+             req_id, cache, new_token_ids, needs_logits, logit_edit_row, logprob_spec
+         )
+@@ -3072,9 +3112,9 @@ class MlxModelRunner:
+     ):
+         """Run the part of a prompt chunk the prefix cache does not cover.
+ 
+-        The last chunk is split NATIVE_PREFIX_TAIL tokens before the prompt's end and
+-        the cache saved there, so a follow-up whose template tail differs from this
+-        prompt's still matches it.
++        The chunk holding the point NATIVE_PREFIX_TAIL tokens before the prompt's end
++        is split there and the cache saved, so a follow-up whose template tail differs
++        from this prompt's still matches it.
+         """
+         st = self._native_req[req_id]
+         pos, n = st["pos"], len(new_token_ids)
+@@ -3085,17 +3125,31 @@ class MlxModelRunner:
+         if not run:
+             # Covered by the prefix cache; a non-final chunk, whose token is discarded.
+             return mx.array([0], dtype=mx.uint32), None
+-        if st["pos"] == len(st["full"]):
+-            cut = len(st["full"]) - NATIVE_PREFIX_TAIL
+-            if cut > start:
+-                head = cut - start
++        cut = len(st["full"]) - NATIVE_PREFIX_TAIL
++        if cut > 0 and start <= cut < start + len(run):
++            # The tail point lies in this chunk (the last one, or the one before
++            # a last chunk shorter than the tail): run up to it and save there.
++            head = cut - start
++            if head:
+                 self._forward_lazy_token(mx.array([run[:head]], dtype=mx.int32), cache, False, req_id)
+                 run, start = run[head:], cut
+-            if cut == start and cut > 0:
+-                self._native_save_prefix(req_id, st["full"][:cut], cache)
+-        return self._forward_lazy_token(
++            # A conversation's next turn replaces the tail entry it started from.
++            prefix = st["prefix"]
++            self._native_save_prefix(
++                req_id,
++                st["full"][:cut],
++                cache,
++                supersedes=prefix if prefix is not None and prefix.kind == PREFIX_TAIL else None,
++            )
++        out = self._forward_lazy_token(
+             mx.array([run], dtype=mx.int32), cache, needs_logits, req_id, logit_edit_row, logprob_spec
+         )
++        if st["pos"] < len(st["full"]) and prefix_grid_due(position=st["pos"], last=st["grid"]):
++            # A chunk end on the doubling grid: where a prompt sharing only this
++            # much of the present one can start from.
++            self._native_save_prefix(req_id, st["full"][: st["pos"]], cache, kind=PREFIX_GRID)
++            st["grid"] = st["pos"]
++        return out
+ 
+     def _native_trim(
+         self, *, cache: list[Any], windows: dict, rows: int, rejected: int
+diff --git a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+new file mode 100644
+index 0000000000..f24d8bd87f
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+@@ -0,0 +1,124 @@
++"""Multi-entry prefix cache for native cache mode.
++
++Native cache mode keeps each request on the model's own cache list (Inkling 2:
++one KV + short-conv entry per layer visit), outside the radix tree and the
++attention pool. This store plays the radix cache's part for it: saved cache
++lists keyed by the token prefix they hold, looked up by longest match.
++
++Entries are of two kinds:
++
++* ``tail``: a prompt's state a few tokens before its end, where the next turn
++  of the same conversation picks up. A request that started from a tail entry
++  replaces it with its own, so a conversation holds one tail however long it
++  runs.
++* ``grid``: a prompt's state at prefill chunk ends on a doubling grid (the
++  first chunk end, then each one at least twice as deep as the last kept), so
++  a prompt that shares only an earlier part of another (the system prompt and
++  tools of a new session, a history rewritten by compaction) still starts from
++  the deepest shared checkpoint. A sliding window and a conv state cannot be
++  shortened, so only saved lengths can hit; the grid costs about as much
++  again as the tail entry.
++
++Entries are dropped least recently used first when their arrays pass
++``max_bytes`` or their count passes ``max_entries``. A full-attention cache's
++arrays are shared between an entry and the requests restored from it (MLX
++arrays are values: a request's later writes rebind its own), so bytes are
++counted once per distinct array.
++"""
++
++from __future__ import annotations
++
++import itertools
++from typing import Any
++
++import mlx.core as mx
++
++TAIL = "tail"
++GRID = "grid"
++
++
++class PrefixEntry:
++    __slots__ = ("tokens", "saved", "draft", "kind", "used")
++
++    def __init__(self, *, tokens: list[int], saved: list[tuple], draft: Any, kind: str):
++        self.tokens = tokens
++        self.saved = saved
++        self.draft = draft
++        self.kind = kind
++        self.used = 0
++
++    def arrays(self):
++        for kv_state, conv_state in self.saved:
++            for item in itertools.chain(kv_state[:2], conv_state):
++                if isinstance(item, mx.array):
++                    yield item
++
++
++class NativePrefixCache:
++    def __init__(self, *, max_bytes: int, max_entries: int):
++        self.max_bytes = max_bytes
++        self.max_entries = max_entries
++        self.entries: list[PrefixEntry] = []
++        self._tick = 0
++
++    def __len__(self) -> int:
++        return len(self.entries)
++
++    def _touch(self, entry: PrefixEntry) -> None:
++        self._tick += 1
++        entry.used = self._tick
++
++    def lookup(self, prompt: list[int]) -> PrefixEntry | None:
++        """The deepest entry whose tokens the prompt starts with and goes past
++        (an equal prompt's last logits are not kept)."""
++        best = None
++        for entry in self.entries:
++            n = len(entry.tokens)
++            if n >= len(prompt) or (best is not None and n <= len(best.tokens)):
++                continue
++            if prompt[n - 1] == entry.tokens[-1] and prompt[:n] == entry.tokens:
++                best = entry
++        if best is not None:
++            self._touch(best)
++        return best
++
++    def bytes(self) -> int:
++        seen: dict[int, int] = {}
++        for entry in self.entries:
++            for array in entry.arrays():
++                seen[id(array)] = array.nbytes
++        return sum(seen.values())
++
++    def insert(self, entry: PrefixEntry, *, supersedes: PrefixEntry | None = None) -> None:
++        """Add an entry; drop the tail entry it continues, any entry holding
++        the same tokens, then the least recently used past the limits. The new
++        entry itself always stays."""
++        self.entries = [
++            e for e in self.entries
++            if e is not supersedes and e.tokens != entry.tokens
++        ]
++        self.entries.append(entry)
++        self._touch(entry)
++        while len(self.entries) > 1 and (
++            len(self.entries) > self.max_entries or self.bytes() > self.max_bytes
++        ):
++            oldest = min((e for e in self.entries if e is not entry), key=lambda e: e.used)
++            self.entries.remove(oldest)
++
++    def newest(self) -> PrefixEntry | None:
++        return max(self.entries, key=lambda e: e.used) if self.entries else None
++
++    def clear(self) -> None:
++        self.entries = []
++
++    def summary(self) -> str:
++        tails = sum(1 for e in self.entries if e.kind == TAIL)
++        return (
++            f"{len(self.entries)} entries ({tails} tail, {len(self.entries) - tails} grid), "
++            f"{self.bytes() / 1024**3:.2f} GB"
++        )
++
++
++def grid_due(*, position: int, last: int) -> bool:
++    """Whether a chunk end at ``position`` is kept, given the last kept one."""
++    return position >= 2 * last if last else position > 0

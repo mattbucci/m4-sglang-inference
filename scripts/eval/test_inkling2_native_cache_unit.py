@@ -169,5 +169,99 @@ if HAS_INKLING:
     d2 = float(mx.max(mx.abs(again_logits.astype(mx.float32) - hit_logits.astype(mx.float32))))
     check("the entry survives a restored request and serves again", d2 < 1e-5, d2)
 
+if HAS_INKLING:
+    print("6. several entries")
+    from sglang.srt.hardware_backend.mlx import native_prefix_cache as npc
+
+    def fresh(max_gb=1.0, max_entries=16):
+        runner._native_prefixes = npc.NativePrefixCache(max_bytes=int(max_gb * 1024**3), max_entries=max_entries)
+        runner._native_req = {}
+        runner._cache_pool = []
+        runner._max_seq_len = 4096
+        # The chunk forward, without the sampling path: last-position logits.
+        runner._forward_lazy_token = lambda ids, cache, needs, rid, *a: (model(ids, cache=cache)[:, -1], None)
+
+    def prefill(rid, prompt, chunk=8):
+        """A prompt through the runner's native prefill path in chunks; its last logits and cache."""
+        out = runner._native_prefill_start(
+            req_id=rid, new_token_ids=prompt[:chunk], full_token_ids=prompt[:chunk], prompt_ids=prompt,
+            req_pool_idx=0, required_len=None, needs_logits=True, logit_edit_row=None, logprob_spec=None,
+        )
+        cache, logits = out.cache, out.lazy_token
+        for i in range(chunk, len(prompt), chunk):
+            logits, _ = runner._native_chunk(rid, cache, prompt[i : i + chunk], True, None, None)
+        mx.eval(logits)
+        return logits, cache
+
+    def cold(prompt):
+        return model(mx.array([prompt], dtype=mx.int32))[:, -1]
+
+    def close(a, b):
+        return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32)))) < 1e-3
+
+    def kinds():
+        return sorted((e.kind, len(e.tokens)) for e in runner._native_prefixes.entries)
+
+    A = [(7 * i + 3) % 110 for i in range(60)]
+    B = [(11 * i + 5) % 110 for i in range(52)]
+    fresh()
+    la, _ = prefill("a1", A)
+    check("a cold prompt equals one forward", close(la, cold(A)))
+    check("it leaves a tail entry and chunk ends on a doubling grid",
+          kinds() == [("grid", 8), ("grid", 16), ("grid", 32), ("tail", 60 - 16)], kinds())
+    lb, _ = prefill("b1", B)
+    check("a second conversation keeps the first one's tail",
+          ("tail", 44) in kinds() and ("tail", 36) in kinds(), kinds())
+    A2 = A + [5, 9, 17, 33, 2, 8, 41, 7, 19, 23]
+    la2, _ = prefill("a2", A2)
+    check("the first conversation's next turn hits its tail after another conversation ran",
+          runner._native_req["a2"]["hit"] == 44, runner._native_req["a2"]["hit"])
+    check("and equals a cold run", close(la2, cold(A2)))
+    tails = [n for k, n in kinds() if k == "tail"]
+    check("its new tail replaces the one it started from", sorted(tails) == [36, len(A2) - 16], kinds())
+    B2 = B + [3, 4, 5, 6, 7, 8, 9, 10]
+    lb2, _ = prefill("b2", B2)
+    check("the second conversation still hits its own tail", runner._native_req["b2"]["hit"] == 36 and close(lb2, cold(B2)))
+
+    # A prompt that shares only an earlier part: the deepest shared grid checkpoint.
+    C = A[:40] + [(13 * i + 1) % 110 for i in range(30)]
+    lc, _ = prefill("c1", C)
+    check("a branching prompt starts from the deepest shared checkpoint",
+          runner._native_req["c1"]["hit"] == 32, runner._native_req["c1"]["hit"])
+    check("and equals a cold run", close(lc, cold(C)))
+    D = [1] + A[1:]
+    prefill("d1", D)
+    check("a prompt sharing nothing misses", runner._native_req["d1"]["hit"] == 0)
+
+    # Two requests restored from one entry do not disturb each other or the entry.
+    fresh()
+    prefill("a1", A)
+    x1, cx = prefill("x", A + [50, 51, 52, 53, 54, 55, 56, 57, 58])
+    for t in (5, 9, 17, 33):
+        model(mx.array([[t]], dtype=mx.int32), cache=cx)
+    C2 = A[:40] + [99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88]
+    y1, _ = prefill("y", C2)
+    check("an entry serves again after a request restored from it decoded on", close(y1, cold(C2)))
+
+    # Limits: least recently used entries go first, the newest always stays.
+    fresh(max_entries=3)
+    prefill("a1", A)
+    check("the entry count is capped", len(runner._native_prefixes) == 3, kinds())
+    check("the newest entry survives", ("tail", 44) in kinds(), kinds())
+    one = runner._native_prefixes.bytes() // 3
+    fresh(max_gb=(2 * one + one // 2) / 1024**3)
+    prefill("a1", A)
+    check("the byte budget evicts", len(runner._native_prefixes) <= 3 and runner._native_prefixes.bytes() <= 2 * one + one // 2,
+          (kinds(), runner._native_prefixes.bytes(), one))
+    fresh(max_gb=1e-9)
+    prefill("a1", A)
+    check("an entry over the budget alone is still kept", kinds() == [("tail", 44)], kinds())
+    P = [9] * 20
+    c = npc.NativePrefixCache(max_bytes=1 << 30, max_entries=4)
+    c.insert(npc.PrefixEntry(tokens=P[:10], saved=[], draft=None, kind=npc.TAIL))
+    check("an equal prompt does not hit; a longer one does", c.lookup(P[:10]) is None and c.lookup(P[:11]) is not None)
+    check("the doubling grid", [p for p in range(8, 200, 8) if npc.grid_due(position=p, last=0)][:1] == [8]
+          and not npc.grid_due(position=24, last=16) and npc.grid_due(position=32, last=16))
+
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)
