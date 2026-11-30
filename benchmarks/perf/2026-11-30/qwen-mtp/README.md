@@ -50,5 +50,8 @@ than the kept tokens return on prose.
 | 2 drafts | 90.6 | 84.8 | 55.4 |
 | 3 drafts | 84.5 | 77.3 | 56.1 |
 
-At 27.5K the head keeps 85 to 92 % of its drafts and still loses a quarter: a four-row verify forward
-takes 62 ms against 13.4 ms for a plain step. The head stays opt-in on this model.
+These 256-token runs count the head's one-time prompt feed (about 1.4 s at 27.5K) as decode. With
+per-forward timing in the server log (`MLX lookup decode` line), three drafts at 27.5K read 65.2 tok/s
+in steady state: 8.8 ms proposing and about 35 ms for the four-row verify, which is the raw model's own
+cost (33 ms; 23 ms at 1K), for 2.8 tokens, against 13.4 ms a token plain. Each extra row costs this MoE
+about 7 ms, so the head stays opt-in on this model.

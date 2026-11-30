@@ -40,4 +40,19 @@ target's rows only: 23.9 / 18.1 / 14.7 on gemma4-31b).
 gemma4-31b: validator 3/3, thinking VERIFIED, vision / video / codegen STRONG, defaults 8/8, follow-up
 turns 0.85 s, streams 27.9 / 23.5 / 30.7 tok/s total at 1 / 2 / 4. gemma4: validator 3/3, thinking
 VERIFIED, vision and codegen STRONG, video PARTIAL (as before), defaults 8/8, follow-up turns 0.20 s,
-streams 75.9 / 90.7 / 110.3. Steps shared by several requests keep MLX's kernel.
+streams 75.9 / 90.7 / 110.3 (180-word prompts, below the kernel's 1,024-key floor).
+
+## Steps shared by several requests (patch 070; `streams/`), total tok/s, no draft
+
+| gemma4, about 8K context | 1 | 2 | 4 | 8 streams |
+|---|---|---|---|---|
+| MLX kernel (padded, masked) | 44.2 | 51.7 | 57.7 | 64.8 |
+| shared loads, one launch per request | 54.6 | 71.2 | 82.7 | 99.5 |
+
+| gemma4-31b, about 4K context | 1 | 2 | 4 streams |
+|---|---|---|---|
+| MLX kernel | 10.7 | 15.3 | 18.4 |
+| shared loads | 11.7 | 18.2 | 23.4 |
+
+Three conversations of 8K tokens sent at once on gemma4 (`gemma4-sessions-concurrent.json`): code words
+right, follow-up first token 0.52 s.

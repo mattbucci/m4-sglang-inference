@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v0.5.23** (`297e54f`) + 59 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v0.5.23** (`297e54f`) + 60 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -16,8 +16,8 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**: qwen36 engages 26/26 sealed instances and resolves 9/26 = 34.6 % on the
   official Docker harness ([docs/agentic.md](docs/agentic.md)).
-- **Against the hardware ceiling**: dense presets decode at 82–95 % of what the memory bus
-  allows, MoE presets at 60–77 % ([docs/performance-ceiling.md](docs/performance-ceiling.md)).
+- **Drafts on the dense models**: the Qwen3.8-27B, Qwen3.6-27B and `gemma4-31b` launches verify
+  drafted tokens and decode at 24–26 tok/s at 1K against 12–15 plain (‖ below).
 
 ### Single-user decode across the fleet
 
@@ -65,8 +65,8 @@ targets: [docs/flint.md](docs/flint.md).
 ![Measured tok/s as a share of the hardware ceiling](benchmarks/all_models_ceiling.png)
 
 Decode is bound by the memory bus (243 GB/s measured), prefill by GPU arithmetic (7,534 GFLOPS).
-Dense presets are on the wall; MoE presets carry 3–5 ms of fixed work per step that no byte
-accounts for. Method, gap breakdown and levers: [docs/performance-ceiling.md](docs/performance-ceiling.md).
+Without drafts dense presets decode at 82–95 % of that ceiling; MoE presets carry 3–5 ms of fixed
+work per step that no byte accounts for ([docs/performance-ceiling.md](docs/performance-ceiling.md)).
 
 ![Aggregate decode tok/s against concurrent streams](benchmarks/all_models_concurrency.png)
 
@@ -164,7 +164,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 59 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 60 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
@@ -209,7 +209,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v0.5.23** (`297e54f`) + 59 patches |
+| SGLang | **v0.5.23** (`297e54f`) + 60 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |

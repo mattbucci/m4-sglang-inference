@@ -1,0 +1,120 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 46a47c2..36264ea 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -380,31 +380,35 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         for i in range(B):
+             layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+-
+             k_all, v_all = layer_caches[i].get_kv(window)
+-
+-            pad = pad_sizes[i]
+-            if pad > 0:
+-                k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
+-                v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
+-                k_all = mx.concatenate([k_all, k_pad], axis=2)
+-                v_all = mx.concatenate([v_all, v_pad], axis=2)
+-
+             all_k.append(k_all)
+             all_v.append(v_all)
+ 
+-        keys_b = mx.concatenate(all_k, axis=0)
+-        values_b = mx.concatenate(all_v, axis=0)
+-
+         output = None
+-        if B == 1 and window is None and attn_mask is None and not self._sink_kwargs:
+-            # Grouped-query heads share each key load (gqa_shared_attention.py).
+-            output = shared_rows_attention(queries, keys_b, values_b, scale=self._scale)
++        if window is None and not self._sink_kwargs:
++            # Grouped-query heads share each key load (gqa_shared_attention.py),
++            # one launch per request over its own keys, so nothing is padded.
++            rows = [
++                shared_rows_attention(
++                    queries[i : i + 1], all_k[i], all_v[i], scale=self._scale
++                )
++                for i in range(B)
++            ]
++            if all(row is not None for row in rows):
++                output = rows[0] if B == 1 else mx.concatenate(rows, axis=0)
+         if output is None:
++            for i in range(B):
++                pad = pad_sizes[i]
++                if pad > 0:
++                    k_all, v_all = all_k[i], all_v[i]
++                    k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
++                    v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
++                    all_k[i] = mx.concatenate([k_all, k_pad], axis=2)
++                    all_v[i] = mx.concatenate([v_all, v_pad], axis=2)
+             output = mx.fast.scaled_dot_product_attention(
+                 queries,
+-                keys_b,
+-                values_b,
++                mx.concatenate(all_k, axis=0),
++                mx.concatenate(all_v, axis=0),
+                 scale=self._scale,
+                 mask=attn_mask,
+                 **self._sink_kwargs,
+diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+index 4b1cd61..5caa0be 100644
+--- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
++++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+@@ -154,6 +154,8 @@ class LookupStream:
+         "proposed_draft_ct",
+         "correct_draft_ct",
+         "replay_row_ct",
++        "draft_s",
++        "verify_s",
+     )
+ 
+     def __init__(self, *, tokens: list[int], stop_ids: frozenset[int], limit: int):
+@@ -172,6 +174,9 @@ class LookupStream:
+         self.correct_draft_ct = 0
+         # Rows a forward ran again after a hybrid's rollback.
+         self.replay_row_ct = 0
++        # Wall time proposing drafts, and waiting on drafting forwards.
++        self.draft_s = 0.0
++        self.verify_s = 0.0
+ 
+     def propose(self, max_rows: int) -> list[int]:
+         """The guess for the tokens after the stream's end; may be empty."""
+@@ -226,6 +231,12 @@ class LookupStream:
+             f"ordinary forwards, {self.correct_draft_ct} of "
+             f"{self.proposed_draft_ct} drafted tokens kept, "
+             f"{self.replay_row_ct} rows replayed"
++            + (
++                f"; per drafting forward {1e3 * self.draft_s / self.draft_forward_ct:.1f} ms "
++                f"proposing, {1e3 * self.verify_s / self.draft_forward_ct:.1f} ms waiting on it"
++                if self.draft_forward_ct and self.draft_s
++                else ""
++            )
+         )
+ 
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 9989f0a..93d9698 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -3576,9 +3576,11 @@ class MlxModelRunner:
+             self._lookup_leave(rid)
+             return None, None
+         if self._dspark is not None:
++            started = time.perf_counter()
+             drafts = state.clip(
+                 self._dspark_propose(rid, stream, room=self._lookup_rows - len(inputs))
+             )
++            state.draft_s += time.perf_counter() - started
+         else:
+             drafts = (
+                 state.propose(self._lookup_rows) if len(inputs) <= CARRY_LIMIT else []
+@@ -3641,7 +3643,10 @@ class MlxModelRunner:
+     def _lookup_finalize(self, *, req_id: str, step: LookupStep) -> list[int]:
+         """Check a drafting forward and roll back what it got wrong."""
+         state = step.state
++        started = time.perf_counter()
+         picks = [int(t) for t in step.lazy_rows.tolist()]
++        if step.drafts:
++            state.verify_s += time.perf_counter() - started
+         if self._lookup_state.get(req_id) is not state:
+             # The request left lookup decode with this forward in flight.
+             return picks[:1]
