@@ -373,6 +373,15 @@ apply_preset() {
             # four slots. Greedy text then depends on which steps had company
             # (one row and several round differently); =0 keeps solo text.
             export SGLANG_MLX_BATCH_MROPE_DECODE="${SGLANG_MLX_BATCH_MROPE_DECODE:-1}"
+            # Qwen3.8-27B has a published DSpark draft (RedHatAI, Apache-2.0;
+            # patches 061, 062, 065): a request decoding alone verifies two
+            # drafted tokens per step (14 -> 21 tok/s on prose, 14 -> 28 on
+            # code, greedy and sampled). The Qwopus fine-tune keeps nearly the
+            # same acceptance (20 / 27). DSPARK_DRAFT= (empty) runs without it.
+            case "$MODEL" in
+                mlx-community/Qwen3.8-27B-4bit|mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit)
+                    DSPARK_DRAFT="${DSPARK_DRAFT-RedHatAI/Qwen3.8-27B-speculator.dspark}";;
+            esac
             CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser qwen3"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
@@ -598,12 +607,12 @@ CHAT_TEMPLATE=$(eval echo "$CHAT_TEMPLATE")
 activate_venv
 setup_mlx_env
 
-# DSpark draft: resolve a repo id to its cached snapshot (fetched once, ~0.6 GB).
+# DSpark draft: resolve a repo id to its cached snapshot (fetched once).
 if [[ -n "${DSPARK_DRAFT:-}" && -z "${SGLANG_MLX_DSPARK_DRAFT:-}" ]]; then
     if [[ -d "$DSPARK_DRAFT" ]]; then
         SGLANG_MLX_DSPARK_DRAFT="$DSPARK_DRAFT"
     else
-        SGLANG_MLX_DSPARK_DRAFT=$(python3 -c 'import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], allow_patterns=["mtp.safetensors", "config.json"]))' "$DSPARK_DRAFT")
+        SGLANG_MLX_DSPARK_DRAFT=$(python3 -c 'import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], allow_patterns=["mtp.safetensors", "model.safetensors", "config.json"]))' "$DSPARK_DRAFT")
     fi
     export SGLANG_MLX_DSPARK_DRAFT
 fi

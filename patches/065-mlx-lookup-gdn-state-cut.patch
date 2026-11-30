@@ -1,0 +1,327 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 3cd5d1d..4f4f070 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -42,6 +42,21 @@ INKLING2_FORWARD_MS = {
+ INKLING2_DRAFT_MS_PER_TOKEN = 1.2
+ 
+ 
++# Qwen3.8-27B-4bit (dense, DeltaNet hybrid) with the speculators DSpark draft:
++# ms per drafting step by verify rows, proposal included, at a 1K prompt
++# (benchmarks/perf/2026-11-29/qwen38-dspark/k*.json: tokens / tok/s / forwards).
++# A row past the first costs 15 to 48 ms against 68 ms for a plain step, with a
++# step up past five rows. The 27.5K row has two measured points (one row, five
++# rows); the others add the 1K increments to them.
++QWEN27B_STEP_MS = {
++    1024: {1: 68.0, 2: 84.0, 3: 98.0, 4: 126.0, 5: 146.0, 6: 194.0, 7: 228.0, 9: 269.0},
++    27528: {1: 75.0, 2: 92.0, 3: 108.0, 4: 138.0, 5: 166.0, 6: 214.0, 7: 248.0, 9: 289.0},
++}
++# Greedy acceptance of that draft by position, as run lengths h_1..h_8, from
++# the tokens kept per forward at 1 to 8 drafts on the same receipts.
++QWEN27B_RUN_RATES = (0.85, 0.70, 0.50, 0.40, 0.30, 0.25, 0.18, 0.13)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -190,3 +205,11 @@ def inkling2_policy(max_drafts: int) -> DraftPolicy:
+         max_drafts=max_drafts,
+         cost=CostTable(INKLING2_FORWARD_MS, INKLING2_DRAFT_MS_PER_TOKEN),
+     )
++
++
++def qwen27b_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(QWEN27B_STEP_MS, 0.0),
++        prior=conditional_rates(QWEN27B_RUN_RATES),
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
+new file mode 100644
+index 0000000..371f57e
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
+@@ -0,0 +1,149 @@
++"""Cut a GatedDeltaNet layer's state back to a row inside a drafting forward.
++
++A recurrent state cannot be shortened, so a drafting forward on a hybrid that
++got a draft wrong used to restart from the state it began with and feed the
++kept rows again with the next forward: every miss cost the next forward its
++draft room. mlx-vlm's Qwen3.5 ``GatedDeltaNet`` can hand out what a call fed
++its delta rule (``gdn_sink``, the path its own speculative decoders use), and
++the conv state after a row is a slice of the conv input, so the caches can be
++put at the last kept row: the delta rule runs again over the kept rows only,
++from the state the forward started with, without the rest of the layer stack.
++
++mlx-vlm's sink path also writes the state after every row (3 MB a row and
++layer on a 27B: 1.4 GB for nine rows, 40 ms a forward whether or not a draft
++was wrong), so while a capture is armed its per-row kernel is replaced by the
++ordinary one, which is also the kernel the same rows take as a prompt chunk.
++
++``GatedDeltaStateCapture`` swaps the class of each listed layer's
++``linear_attn`` for one that passes a sink while armed; ``accept`` sets each
++layer cache to the state after ``kept`` rows of the recorded forward.
++"""
++
++from __future__ import annotations
++
++import inspect
++import sys
++from typing import Any
++
++import mlx.core as mx
++
++# Positions in the tuple mlx-vlm's GatedDeltaNet appends to its sink:
++# q, k, v, a, b, A_log, dt_bias, the state the call started from, mask,
++# conv input, conv kernel size, per-row states.
++_RULE_INPUTS = slice(0, 8)
++_MASK, _CONV_INPUT, _KERNEL_SIZE = 8, 9, 10
++_VERIFY_UPDATE = "_gated_delta_update_verify_decode"
++
++
++class GatedDeltaStateCapture:
++    def __init__(self, layers: list[Any], layer_indices: tuple[int, ...]):
++        self.layer_indices = tuple(layer_indices)
++        self.armed = False
++        self.records: dict[int, tuple] = {}
++        self._update = None
++        capture = self
++        for idx in self.layer_indices:
++            module = layers[idx].linear_attn
++            base = type(module)
++
++            def call(self, *args, _base=base, _idx=idx, **kwargs):
++                if not capture.armed or kwargs.get("gdn_sink") is not None:
++                    return _base.__call__(self, *args, **kwargs)
++                sink: list = []
++                kwargs["gdn_sink"] = sink
++                out = _base.__call__(self, *args, **kwargs)
++                entry = sink[-1]
++                if entry[_MASK] is None:
++                    capture.records[_idx] = (
++                        entry[_CONV_INPUT],
++                        int(entry[_KERNEL_SIZE]),
++                        tuple(entry[_RULE_INPUTS]),
++                    )
++                return out
++
++            module.__class__ = type(base.__name__, (base,), {"__call__": call})
++            self._skip_row_states(base)
++
++    def _skip_row_states(self, base: type) -> None:
++        """While armed, the sink path runs the ordinary delta-rule kernel and
++        records no per-row states."""
++        for cls in base.__mro__:
++            module = sys.modules.get(cls.__module__)
++            original = getattr(module, _VERIFY_UPDATE, None)
++            if original is None or getattr(original, "_sglang_capture", None) is self:
++                continue
++            update = getattr(module, "gated_delta_update", None)
++            if update is None:
++                continue
++            capture = self
++
++            def verify_update(*args, _original=original, _update=update, **kwargs):
++                if not capture.armed:
++                    return _original(*args, **kwargs)
++                out, state = _update(*args, **kwargs)
++                return out, state, None
++
++            verify_update._sglang_capture = self
++            setattr(module, _VERIFY_UPDATE, verify_update)
++            self._update = update
++            return
++
++    @classmethod
++    def build(
++        cls, layers: list[Any], layer_indices: tuple[int, ...]
++    ) -> "GatedDeltaStateCapture | None":
++        """A capture over ``layer_indices``, or None when one of them is not a
++        GatedDeltaNet layer that takes a state sink."""
++        if not layer_indices:
++            return None
++        for idx in layer_indices:
++            module = getattr(layers[idx], "linear_attn", None)
++            if module is None:
++                return None
++            try:
++                params = inspect.signature(type(module).__call__).parameters
++            except (TypeError, ValueError):
++                return None
++            if "gdn_sink" not in params:
++                return None
++        return cls(layers, layer_indices)
++
++    def arm(self) -> None:
++        self.records = {}
++        self.armed = True
++
++    def take(self) -> dict[int, tuple]:
++        """The armed forward's records; disarms."""
++        self.armed = False
++        records, self.records = self.records, {}
++        return records
++
++    def accept(self, *, cache: list[Any], records: dict[int, tuple], kept: int, rows: int) -> bool:
++        """Put every recorded layer cache at the state after ``kept`` of the
++        forward's ``rows`` rows. False (caches untouched) when the records do
++        not cover the layers or hold no state for that row."""
++        if set(records) != set(self.layer_indices) or not 0 < kept <= rows:
++            return False
++        if self._update is None:
++            return False
++        for idx, (conv_input, kernel_size, rule) in records.items():
++            if rule[0].shape[0] != 1 or rule[0].shape[1] != rows:
++                return False
++            if conv_input.shape[1] != rows + kernel_size - 1:
++                return False
++            if getattr(cache[idx], "lengths", None) is not None:
++                return False
++        for idx, (conv_input, kernel_size, rule) in records.items():
++            entry = cache[idx]
++            q, k, v, a, b, a_log, dt_bias, start = rule
++            # conv_input is the kept conv state followed by the forward's rows:
++            # the state after row r is the kernel_size - 1 rows ending at it.
++            entry[0] = mx.contiguous(conv_input[:, kept : kept + kernel_size - 1, :])
++            _, entry[1] = self._update(
++                q[:, :kept], k[:, :kept], v[:, :kept], a[:, :kept], b[:, :kept],
++                a_log, dt_bias, start, None, use_kernel=True,
++            )
++            offset = getattr(entry, "offset", None)
++            if isinstance(offset, int):
++                entry.offset = offset - (rows - kept)
++        return True
+diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+index f34c1d5..4b1cd61 100644
+--- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
++++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+@@ -247,3 +247,5 @@ class LookupStep(msgspec.Struct):
+     # a rejected draft suffix is cut in place instead of replayed.
+     windows: Any = None
+     rows: int = 0
++    # Hybrids: GatedDeltaNet states per row of the forward (gdn_rollback.py).
++    gdn: Any = None
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 75b6489..1e9c130 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -269,6 +269,9 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    # Hybrid drafting: GatedDeltaNet states per row of a drafting forward
++    # (gdn_rollback.py), None when a wrong draft restarts from the forward's start.
++    _gdn_capture = None
+     _dspark_context_cls = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
+@@ -543,6 +546,7 @@ class MlxModelRunner:
+         self._dspark_capture = None
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
++        self._maybe_capture_gdn_states()
+         # Native cache mode's prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE): saved
+         # cache lists by token prefix, see native_prefix_cache.py.
+         self._native_prefixes = self._new_native_prefix_cache()
+@@ -2913,6 +2917,30 @@ class MlxModelRunner:
+                 self._dspark_drafts,
+             )
+ 
++    def _maybe_capture_gdn_states(self) -> None:
++        """Drafting on a hybrid whose recurrent layers are all mlx-vlm
++        GatedDeltaNet: record the state after every row of a drafting forward,
++        so a wrong draft cuts the caches at the last kept row instead of
++        restarting the forward (``SGLANG_MLX_LOOKUP_GDN_ROLLBACK=0`` restarts)."""
++        if (
++            not self._lookup_rows
++            or self._native_cache_only
++            or not self._has_snapshot_state
++            or os.environ.get("SGLANG_MLX_LOOKUP_GDN_ROLLBACK", "1") == "0"
++        ):
++            return
++        from sglang.srt.hardware_backend.mlx.gdn_rollback import GatedDeltaStateCapture
++
++        self._gdn_capture = GatedDeltaStateCapture.build(
++            list(self._cache_layout.layers), tuple(self._snapshot_layer_indices)
++        )
++        if self._gdn_capture is not None:
++            logger.info(
++                "MLX lookup decode: wrong drafts cut %d GatedDeltaNet states at "
++                "the last kept row (no replay)",
++                len(self._snapshot_layer_indices),
++            )
++
+     def _load_speculators_dspark(self, draft_dir: str) -> None:
+         """A speculators-format DSpark draft (qwen_dspark_draft.py) on the target's
+         own decoder layers: taps from the layers it names, the target's embedding
+@@ -2930,8 +2958,12 @@ class MlxModelRunner:
+         self._dspark_capture = LayerTapCapture(list(self._cache_layout.layers), capture_ids)
+         block = self._dspark.config.block_size
+         self._lookup_rows = block + 1
++        # A verify row costs a dense target a fifth to a half of a decode step,
++        # so the block's later drafts cost more than they return: two by
++        # default (fastest on prose, greedy and sampled; four is 8 % faster on
++        # greedy code and slower everywhere else).
+         self._dspark_drafts = min(
+-            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", block)), block
++            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", min(2, block))), block
+         )
+         logger.info(
+             "MLX DSpark draft enabled (speculators format): %s, %d drafts per "
+@@ -2940,6 +2972,14 @@ class MlxModelRunner:
+             self._dspark_drafts,
+             capture_ids,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import qwen27b_policy
++
++            self._dspark_policy = qwen27b_policy(self._dspark_drafts)
++            logger.info(
++                "MLX DSpark adaptive draft count: 0 to %d per step (dense 27B step costs)",
++                self._dspark_drafts,
++            )
+ 
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+@@ -3372,7 +3412,13 @@ class MlxModelRunner:
+                     for layer_idx in self._snapshot_layer_indices
+                 },
+             )
+-        logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++        capture = self._gdn_capture if drafts and state.mark is not None else None
++        if capture is not None:
++            capture.arm()
++        try:
++            logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++        finally:
++            gdn = capture.take() if capture is not None else None
+         taps = self._dspark_capture.taps() if self._dspark is not None else None
+         windows = self._dspark_capture.windows if native_trim and drafts else None
+         base = len(inputs) - 1
+@@ -3395,6 +3441,7 @@ class MlxModelRunner:
+                     num_inputs=len(inputs),
+                     windows=windows,
+                     rows=len(inputs) + len(drafts),
++                    gdn=gdn,
+                 ),
+             ),
+             state,
+@@ -3429,6 +3476,18 @@ class MlxModelRunner:
+                 rows=step.rows,
+                 rejected=num_wrong_drafts,
+             )
++        elif num_wrong_drafts and step.gdn and self._gdn_capture.accept(
++            cache=self._req_caches[req_id],
++            records=step.gdn,
++            kept=step.num_inputs + num_correct_drafts,
++            rows=step.rows,
++        ):
++            # The recurrent layers sit at the last kept row; the attention
++            # caches are shortened to it. The mark stays a valid older point.
++            self._lookup_set_offset(
++                cache=self._req_caches[req_id],
++                offset=step.start + step.num_inputs + num_correct_drafts,
++            )
+         elif num_wrong_drafts:
+             cache = self._req_caches[req_id]
+             mark, state.mark = state.mark, None

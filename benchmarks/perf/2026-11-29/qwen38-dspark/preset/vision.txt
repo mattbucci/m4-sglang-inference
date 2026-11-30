@@ -1,0 +1,22 @@
+============================================================
+finish_reason: stop
+usage: {'prompt_tokens': 126, 'total_tokens': 218, 'completion_tokens': 92, 'prompt_tokens_details': {'cached_tokens': 0, 'image_tokens': 64}, 'reasoning_tokens': 74, 'completion_tokens_details': {'reasoning_tokens': 74}}
+
+--- content ---
+'\n\nA solid red circle with a thin black outline is centered on a white background.'
+
+--- reasoning_content ---
+"The user wants a one-sentence description of the image. The image shows a solid red circle with a thin black outline, centered on a white background. I need to be concise and accurate. Among possible phrasings, the most direct and complete description captures the color, shape, outline, and background. I'll keep it to a single short sentence.\n"
+
+=== content checks ===
+color hit (red/crimson/...)    : True
+shape hit (circle/round/...)   : True
+degradation keywords found     : none
+
+VERDICT: STRONG
+
+Notes:
+- STRONG = real content recognition.
+- DEGRADED = keyword grep passes but content reads 'pixels/scatter/
+  gradient' style (Gemma 4 calibration-side issue on Ampere).
+- FAIL = vision tower not engaging or model emits unrelated text.

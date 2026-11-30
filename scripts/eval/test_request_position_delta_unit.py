@@ -170,12 +170,17 @@ def main():
         "prefill_start and extend_start forward through _forward_lazy_token",
         len(calls("prefill_start", "_forward_lazy_token")) >= 3 and len(calls("extend_start", "_forward_lazy_token")) == 1,
     )
-    for fn, ids in (("decode_batch_start", "req_ids"), ("decode_batch_start_chained", "prev.req_ids")):
-        native = calls(fn, "_decode_with_native_cache")
+    for fn, ids in (("decode_batch_start", "list(req_ids)"), ("decode_batch_start_chained", "prev.req_ids")):
+        step = calls(fn, "_decode_step_logits")
         check(
-            f"{fn} passes the request ids to the serial decode",
-            len(native) == 1 and len(native[0].args) == 3 and ast.unparse(native[0].args[2]) == ids,
+            f"{fn} passes the request ids to the decode step",
+            len(step) == 1 and len(step[0].args) == 3 and ast.unparse(step[0].args[2]) == ids,
         )
+    native = calls("_decode_step_logits", "_decode_with_native_cache")
+    check(
+        "the decode step passes the request ids to the serial decode",
+        len(native) == 1 and len(native[0].args) == 3 and ast.unparse(native[0].args[2]) == "req_ids",
+    )
     check("remove_request drops the delta", "self._req_rope_delta.pop(req_id, None)" in text_of("remove_request"))
     check("clear drops every delta", "self._req_rope_delta.clear()" in text_of("clear"))
     check(

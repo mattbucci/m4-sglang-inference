@@ -15,8 +15,10 @@ directory loads the draft on the regular runner (not native cache mode):
      loop's greedy tokens, drafting forwards run, and the draft context is
      fed through every committed position.
   4. Oracle drafts: the draft's proposals replaced by the reference tokens
-     with planned errors; the tokens are still the ordinary loop's, drafts
-     are kept, and the hybrid replays what a missed forward kept.
+     with planned errors; the tokens are still the ordinary loop's and drafts
+     are kept, both when a missed forward restarts and replays what it kept
+     and when the GatedDeltaNet states are cut at the last kept row (patch
+     065, nothing replayed).
   5. A context that starts after a prefix-cache hit drafts.
 
   python scripts/eval/test_qwen_dspark_runner_unit.py   (sglang-0523 env)
@@ -66,13 +68,16 @@ def write_draft(path, seed=3):
     mx.save_safetensors(os.path.join(path, "model.safetensors"), weights)
 
 
-def load(r, draft_dir):
+def load(r, draft_dir, drafts=None):
     r._dspark, r._dspark_ctx, r._dspark_policy = None, {}, None
     os.environ["SGLANG_MLX_DSPARK_DRAFT"] = draft_dir
+    if drafts:
+        os.environ["SGLANG_MLX_DSPARK_DRAFTS"] = str(drafts)
     try:
         r._maybe_load_dspark()
     finally:
         os.environ.pop("SGLANG_MLX_DSPARK_DRAFT")
+        os.environ.pop("SGLANG_MLX_DSPARK_DRAFTS", None)
 
 
 def admit(r, rid, ids):
@@ -99,6 +104,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         write_draft(tmp)
         load(r, tmp)
+        check("two drafts per step by default", r._dspark_drafts == 2, r._dspark_drafts)
+        load(r, tmp, drafts=BLOCK)
     check("the speculators draft loads on the regular runner", isinstance(r._dspark, qd.QwenDSparkDraft))
     check("taps after layers one below the speculators ids", r._dspark_capture.order == [1, 5])
     check("verify rows are the anchor plus block_size drafts", r._lookup_rows == BLOCK + 1 and r._dspark_drafts == BLOCK)
@@ -122,26 +129,41 @@ def main():
 
     print("4. oracle drafts")
     n_prompt = len(ids)
-    for pattern in ([None], [2, None, 0], [None, 1]):
-        calls = [0]
+    for cut in (False, True):
+        r._gdn_capture = None
+        if cut:
+            r._maybe_capture_gdn_states()
+            check("the state capture covers every recurrent layer",
+                  r._gdn_capture is not None
+                  and r._gdn_capture.layer_indices == tuple(r._snapshot_layer_indices))
+        how = "cut" if cut else "replay"
+        for pattern in ([None], [2, None, 0], [None, 1], [0], [3, 1]):
+            calls = [0]
 
-        def propose(self, anchor, count, *, confidence=False, _pattern=pattern, _calls=calls):
-            plan = _pattern[_calls[0] % len(_pattern)]
-            _calls[0] += 1
-            k = self.fed + 1 - n_prompt  # anchor sits at position fed: next token index
-            draft = list(ref[k : k + count])
-            if isinstance(plan, int) and plan < len(draft):
-                draft[plan:] = [(t + 1) % 200 for t in draft[plan:]]
-            return draft
+            def propose(self, anchor, count, *, confidence=False, _pattern=pattern, _calls=calls):
+                plan = _pattern[_calls[0] % len(_pattern)]
+                _calls[0] += 1
+                k = self.fed + 1 - n_prompt  # anchor sits at position fed: next token index
+                draft = list(ref[k : k + count])
+                if isinstance(plan, int) and plan < len(draft):
+                    draft[plan:] = [(t + 1) % 200 for t in draft[plan:]]
+                return draft
 
-        with mock.patch.object(qd.QwenDSparkContext, "propose", propose):
-            out, state = decode(r, "o", ids)
-        check(f"pattern {pattern}: tokens are the ordinary loop's", out == ref, (out, ref))
-        check(f"pattern {pattern}: drafts are kept", state.correct_draft_ct > 0, state.summary())
-        if pattern != [None]:
-            check(f"pattern {pattern}: the hybrid replays what a missed forward kept",
-                  state.replay_row_ct > 0, state.summary())
-        lt.drop(r, "o")
+            with mock.patch.object(qd.QwenDSparkContext, "propose", propose):
+                out, state = decode(r, "o", ids)
+            check(f"{how}, pattern {pattern}: tokens are the ordinary loop's", out == ref, (out, ref))
+            if pattern != [0]:
+                check(f"{how}, pattern {pattern}: drafts are kept", state.correct_draft_ct > 0, state.summary())
+            if cut:
+                check(f"{how}, pattern {pattern}: nothing is replayed",
+                      state.replay_row_ct == 0 and state.replay_forward_ct == 0, state.summary())
+            elif pattern not in ([None], [0]):
+                check(f"{how}, pattern {pattern}: the hybrid replays what a missed forward kept",
+                      state.replay_row_ct > 0, state.summary())
+            lt.drop(r, "o")
+    out, state = decode(r, "real", ids)
+    check("cut, real drafts: tokens are the ordinary loop's", out == ref, (out, ref))
+    lt.drop(r, "real")
 
     print("5. a context after a prefix-cache hit")
     late = r._dspark_context_cls(r._dspark)

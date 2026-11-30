@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v0.5.23** (`297e54f`) + 54 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v0.5.23** (`297e54f`) + 55 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -43,8 +43,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
 | `qwen36-27b` | `Qwen3.6-27B-4bit` | DeltaNet hybrid+VL | 14 GB | 15.0 / 14.4 / 13.1 | 298 s | 32K measured, 256K label |
-| `qwen36-27b` + `MODEL=…/Qwen3.8-27B-4bit` | `Qwen3.8-27B-4bit` | DeltaNet hybrid+VL | 15 GB | 15.2 / 14.7 / 13.5‡ | 279 s | 32K measured, 131K served |
-| `qwen36-27b` + `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` | in-house build, published | DeltaNet hybrid+VL | 15 GB | 14.6 / 14.2 / 13.2 | 302 s | 32K measured, 131K served |
+| `qwen36-27b` + `MODEL=…/Qwen3.8-27B-4bit` | `Qwen3.8-27B-4bit` + DSpark draft | DeltaNet hybrid+VL | 15 GB | 15.2 / 14.7 / 13.5‡‖ | 279 s | 32K measured, 131K served |
+| `qwen36-27b` + `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` | in-house build, published, + DSpark draft | DeltaNet hybrid+VL | 15 GB | 14.6 / 14.2 / 13.2‖ | 302 s | 32K measured, 131K served |
 | `qwen35` | `Qwen3.5-27B-4bit` | DeltaNet hybrid+VL | 15 GB | 14.5 / 14.1 / 12.8 | 310 s | 32K measured, 256K label |
 | `qwen3-32b` | `Qwen3-32B-4bit-DWQ` | Dense | 18 GB | 12.0 / 10.5 / 7.5† | 494 s | 32K at `MEM_FRAC=0.5` |
 | `gemma4-31b` | `gemma-4-31b-it-mxfp4` | Dense 31B, SWA + VL | 16 GB | 11.5 / 9.0 / 5.9§ | 384 s | 32K preset |
@@ -54,6 +54,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 § Display awake. ¶ Display awake, DSpark on (patches 046-047, the preset default); without the draft
 29.9 / 28.2 / 25.5. The instrument's random-token prompts draft unusually well; on repo text, 256 greedy
 tokens read 30.6 → 42.3 tok/s at 1K and 16.9 → 20.8 at 131K (`benchmarks/dspark/`).
+‖ Without the draft. Both launches load RedHatAI's DSpark draft by default (patch 065): Qwen3.8-27B
+reads 26.2 tok/s at 1K, 22.4 at 27.5K on repo text (`benchmarks/perf/2026-11-29/qwen38-dspark/`).
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while full-attention models halve or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
@@ -130,7 +132,7 @@ Checkpoint audits and the in-house 4-bit builds:
 | `qwen3-32b` [OK] | Qwen3-32B-DWQ dense | 32K ceiling (dense attention) |
 | `qwen35` [OK] | Qwen3.5-27B DeltaNet hybrid+VL | |
 | `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident |
-| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3) |
+| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4; `DSPARK_DRAFT=` runs without the draft); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3) |
 | `devstral` [OK] | Devstral 24B + image VLM | custom chat template (`scripts/devstral_chat_template.jinja`) |
 | `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser; eight slots, decode steps of several requests run as one forward (patch 060) |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
@@ -162,7 +164,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 54 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 55 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
@@ -207,7 +209,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v0.5.23** (`297e54f`) + 54 patches |
+| SGLang | **v0.5.23** (`297e54f`) + 55 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |
