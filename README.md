@@ -69,7 +69,7 @@ accounts for. Method, gap breakdown and levers: [docs/performance-ceiling.md](do
 ![Aggregate decode tok/s against concurrent streams](benchmarks/all_models_concurrency.png)
 
 Aggregate tok/s at 1 / 2 / 4 / 8 streams on the preset defaults (`MAX_RUNNING=8`): coder-30b
-and qwen3-moe 95 / 120 / 149 / 181, flint 68 / 91 / 127 / 151, nemotron-30b 93 / 109 / 117 / 92,
+and qwen3-moe 95 / 120 / 149 / 181, flint 68 / 91 / 127 / 151, nemotron-30b 92 / 129 / 153 / 161,
 qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 
 ### SWE-bench Lite (26 sealed instances)
@@ -132,7 +132,7 @@ Checkpoint audits and the in-house 4-bit builds:
 | `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident |
 | `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3) |
 | `devstral` [OK] | Devstral 24B + image VLM | custom chat template (`scripts/devstral_chat_template.jinja`) |
-| `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser |
+| `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser; eight slots, decode steps of several requests run as one forward (patch 060) |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; 52.8 / 40.8 tok/s decode at 1K / 8.4K, a 32K cold read in 69 s and its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |

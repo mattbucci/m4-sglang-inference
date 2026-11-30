@@ -406,11 +406,17 @@ apply_preset() {
             # Block pattern "MEMEM*EMEMEM*..." → ArraysCache for M (Mamba)
             # layers, KVCache for * (attention), nothing for E (MoE) / -
             # (MLP). _detect_hybrid catches it via ArraysCache; patch 013
-            # routes make_cache() through language_model. Smoke-test at
-            # MAX_RUNNING=1 like the other hybrids.
+            # routes make_cache() through language_model.
+            # Eight slots: a decode step of several requests runs as one forward
+            # (patch 060; attention without rotation, Mamba2 blocks on merged
+            # state). Aggregate 92 / 129 / 153 / 161 tok/s at 1 / 2 / 4 / 8
+            # streams, against 92 / 105 / 114 / 92 one forward per request. The
+            # pool holds what the running requests can (CTX * MAX_RUNNING).
             MODEL="${MODEL:-mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit}"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$KEEP_HISTORY_THINKING}"
-            CTX=32768; MAX_RUNNING=1; CHUNKED=4096
+            export SGLANG_MLX_BATCH_NOPE_DECODE="${SGLANG_MLX_BATCH_NOPE_DECODE:-1}"
+            CTX=32768; MAX_RUNNING=8; CHUNKED=4096
+            MAX_TOTAL_FROM_CTX=1
             # Radix cache enabled: Mamba2 state rides the same
             # MlxAuxiliaryStatePool snapshot path as DeltaNet.
             # --reasoning-parser nemotron_3 — Nemotron-3-Nano emits verbose
