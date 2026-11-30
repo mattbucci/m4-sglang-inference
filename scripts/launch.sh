@@ -159,6 +159,14 @@ apply_preset() {
             # requests can (CTX * MAX_RUNNING, as on gemma4-31b); 1024-token chunks.
             CTX=32768; MAX_RUNNING=8; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
+            # Google's assistant draft (patch 066), one drafted token per step:
+            # a verify row costs this MoE more of its 16 ms step than it costs
+            # the dense 31B, so the gain is 64 -> 71 tok/s on prose, 78 on code,
+            # and two drafts lose on prose. DSPARK_DRAFT= (empty) runs without.
+            if [[ "$MODEL" == "mlx-community/gemma-4-26b-a4b-it-4bit" ]]; then
+                DSPARK_DRAFT="${DSPARK_DRAFT-google/gemma-4-26B-A4B-it-assistant}"
+                export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-1}"
+            fi
             REASONING="--reasoning-parser gemma4"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser gemma4"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800

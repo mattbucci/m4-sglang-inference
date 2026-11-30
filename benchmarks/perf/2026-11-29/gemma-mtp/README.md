@@ -32,3 +32,24 @@ proposes, the target verifies in one forward; a wrong draft's rows are cut from 
 Gates with the draft: validator 3/3, thinking VERIFIED, vision STRONG, video STRONG, codegen STRONG,
 defaults 8/8. Three conversations of 3K tokens taking turns: first token 24.6 s opening, 0.85 s on
 follow-ups, code words right. Wired memory after the run: 31.7 GB.
+
+## gemma4 (26B-A4B MoE) with `google/gemma-4-26B-A4B-it-assistant` (`gemma4-26b/`)
+
+| Arm | greedy prose | greedy code | sampled prose | sampled code |
+|---|---|---|---|---|
+| plain | 64.4 | 63.8 | 63.7 | 62.8 |
+| 1 draft (preset default) | 70.8 | 77.9 | 65.9 | 73.5 |
+| 2 drafts | 63.0 | 77.5 | 58.3 | 73.0 |
+
+Preset as shipped (eight slots; `gemma4-26b/preset/`), per stream / total tok/s:
+
+| Streams | draft | no draft |
+|---|---|---|
+| 1 | 75.0 / 75.0 | 62.3 / 62.3 |
+| 2 | 44.8 / 89.7 | 45.3 / 90.6 |
+| 4 | 26.9 / 107.8 | 26.5 / 106.0 |
+| 8 | 16.7 / 133.7 | 17.1 / 136.4 |
+
+Gates with the draft: validator 3/3, thinking VERIFIED, vision STRONG, codegen STRONG, defaults 8/8;
+conversations taking turns 3.9 s opening, 0.20 s follow-ups, code words right. Video PARTIAL (horizontal
+direction wrong) in three runs with the draft and two without.
