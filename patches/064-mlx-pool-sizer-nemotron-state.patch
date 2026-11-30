@@ -1,0 +1,14 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 6003344..75b6489 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1391,6 +1391,9 @@ class MlxModelRunner:
+         total = 0
+         for layer_idx in self._cache_layout.auxiliary_layer_indices:
+             layer = self._cache_layout.layers[layer_idx]
++            if getattr(layer, "block_type", None) in ("E", "-"):
++                # NemotronH MoE / MLP blocks carry no state.
++                continue
+             size = None
+             for _, module in layer.named_modules():
+                 size = _recurrent_state_elements(module)

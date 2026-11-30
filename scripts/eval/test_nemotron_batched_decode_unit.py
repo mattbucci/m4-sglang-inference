@@ -155,6 +155,11 @@ def main():
         solo[name] = rows
         solo_state[name] = mamba_states(r, cache)
 
+    per_request = r._recurrent_bytes_per_request()
+    # 3 Mamba2 blocks: conv (4 - 1) x (64 + 2 * 2 * 64) + state 4 x 16 x 64, float32.
+    check("the pool sizer counts the Mamba2 state and skips cache-less blocks",
+          per_request == 3 * (3 * 320 + 4 * 16 * 64) * 4, per_request)
+
     print("2. batched against solo")
     caches, toks, pos = {}, {}, {}
     for name, ids in prompts.items():
