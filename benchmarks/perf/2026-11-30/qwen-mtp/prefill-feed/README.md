@@ -18,10 +18,10 @@ chunk. Rows in `off.jsonl` / `on.jsonl`: two cold prompts of about 26K tokens, t
 | 1.2K | off | 9.2 | 0.294 | 24.1 |
 | 1.2K | on | 9.5 | 0.118 | 25.3 |
 
-Result: no stall at depth in either arm. A chunked prefill reaches the draft context only with its
-last chunk (the context restarts there), so the head never holds more than one chunk of hidden
-states; the server's per-forward proposing time is 11 ms in both arms at 26K. The hook moves about
-0.17 s on a short prompt (one sample). Not worth a patch; the code is not in the tree.
+Result: no stall at depth in either arm, and the server's per-forward proposing time is 11 ms in
+both arms at 26K (about 0.45 s over the whole answer), so the shipped launch does not feed 26K held
+positions at the first proposal. The hook moves about 0.17 s on a short prompt (one sample). Not
+worth a patch; the code is not in the tree.
 
-The 1.4 s first-proposal feed seen on `qwen36` at 27.5K came from a bench launch that prefills the
-prompt in one piece, not from a preset launch.
+Not traced: why the shipped launch holds so little at depth (the draft context evidently restarts
+late in a chunked prefill), and why the `qwen36` depth bench saw a 1.4 s first-proposal feed at 27.5K.
