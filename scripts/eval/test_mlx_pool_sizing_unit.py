@@ -150,13 +150,13 @@ class RecurrentElements(unittest.TestCase):
         m = SimpleNamespace(
             conv_kernel_size=4, conv_dim=10, num_v_heads=2, head_v_dim=3, head_k_dim=5
         )
-        self.assertEqual(mr._recurrent_state_elements(m), 3 * 10 + 2 * 3 * 5)
+        self.assertEqual(mr._recurrent_state_elements(m), (3 * 10, 2 * 3 * 5))
 
     def test_mamba2(self):
         m = SimpleNamespace(
             conv_kernel_size=4, conv_dim=12, num_heads=3, head_dim=4, ssm_state_size=8
         )
-        self.assertEqual(mr._recurrent_state_elements(m), 3 * 12 + 3 * 4 * 8)
+        self.assertEqual(mr._recurrent_state_elements(m), (3 * 12, 3 * 4 * 8))
 
     def test_unknown(self):
         self.assertIsNone(mr._recurrent_state_elements(SimpleNamespace(conv_dim=4)))
@@ -166,8 +166,8 @@ class RecurrentElements(unittest.TestCase):
 
     def test_qwen36_shape(self):
         """Qwen3.6-35B-A3B: 30 DeltaNet layers, 32 v heads x 128 x 128, conv
-        8192 wide, bf16 -- about 33 MB per request (launch.sh's measured
-        figure for a slot)."""
+        8192 wide in bf16, the matrix in float32 -- about 64 MB per request
+        (a stored snapshot measures 0.060 GiB)."""
         m = SimpleNamespace(
             conv_kernel_size=4,
             conv_dim=2 * 16 * 128 + 32 * 128,
@@ -175,8 +175,9 @@ class RecurrentElements(unittest.TestCase):
             head_v_dim=128,
             head_k_dim=128,
         )
-        per_request = 30 * mr._recurrent_state_elements(m) * 2
-        self.assertAlmostEqual(per_request / 1e6, 33, delta=1.5)
+        conv, matrix = mr._recurrent_state_elements(m)
+        per_request = 30 * (conv * 2 + matrix * 4)
+        self.assertAlmostEqual(per_request / 1024**3, 0.060, delta=0.001)
 
     def test_no_auxiliary_layers(self):
         self.assertEqual(runner_for(tiny_model())._recurrent_bytes_per_request(), 0)

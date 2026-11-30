@@ -62,7 +62,7 @@ MAX_RUNNING="${MAX_RUNNING:-8}"
 # prompt-side tracked state, the end state). Unset, SGLang sizes the pool at
 # 4 x MAX_RUNNING, so a single-user server keeps four checkpoints in the
 # whole tree and a 52K prompt evicts its own chunk states before the next
-# turn. A slot is ~79 MB on Qwen3.8-27B, ~33 MB on Qwen3.6-35B-A3B, filled
+# turn. A slot is ~154 MB on Qwen3.8-27B, ~64 MB on Qwen3.6-35B-A3B, filled
 # lazily. AUX_SLOTS= (empty) restores the upstream sizing.
 AUX_SLOTS="${AUX_SLOTS-64}"
 HYBRID_AUX=0

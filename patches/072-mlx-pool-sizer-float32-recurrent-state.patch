@@ -1,0 +1,56 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index fff4d4d..25685b2 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -111,12 +111,15 @@ from sglang.srt.runtime_context import (
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def _recurrent_state_elements(module: Any) -> int | None:
+-    """Elements of one request's state for a known recurrent mixer, or None.
++def _recurrent_state_elements(module: Any) -> tuple[int, int] | None:
++    """Elements of one request's state for a known recurrent mixer, as
++    ``(conv, matrix)``, or None.
+ 
+     Gated DeltaNet (Qwen3-Next / 3.5 / 3.6): conv ``(kernel - 1, conv_dim)``
+     and a ``(v_heads, v_dim, k_dim)`` matrix. Mamba2 (NemotronH): conv
+     ``(kernel - 1, conv_dim)`` and a ``(heads, head_dim, state)`` matrix.
++    The conv rows are at the activation dtype; both libraries keep the
++    matrix in float32 whatever the weights are.
+     """
+     kernel = getattr(module, "conv_kernel_size", None)
+     conv_dim = getattr(module, "conv_dim", None)
+@@ -126,11 +129,11 @@ def _recurrent_state_elements(module: Any) -> int | None:
+     names = ("num_v_heads", "head_v_dim", "head_k_dim")
+     if all(isinstance(getattr(module, n, None), int) for n in names):
+         heads, v_dim, k_dim = (getattr(module, n) for n in names)
+-        return conv + heads * v_dim * k_dim
++        return conv, heads * v_dim * k_dim
+     names = ("num_heads", "head_dim", "ssm_state_size")
+     if all(isinstance(getattr(module, n, None), int) for n in names):
+         heads, head_dim, state = (getattr(module, n) for n in names)
+-        return conv + heads * head_dim * state
++        return conv, heads * head_dim * state
+     return None
+ 
+ 
+@@ -1408,8 +1411,8 @@ class MlxModelRunner:
+     def _recurrent_bytes_per_request(self) -> int | None:
+         """Bytes of one request's recurrent layer state (DeltaNet, Mamba2), read
+         off each auxiliary layer's mixer: a conv state of ``kernel - 1`` rows
+-        of ``conv_dim`` and the recurrent matrix, at the module's float dtype.
+-        None when a layer's mixer is not one of the known shapes."""
++        of ``conv_dim`` at the module's float dtype and the recurrent matrix
++        in float32. None when a layer's mixer is not one of the known shapes."""
+         total = 0
+         for layer_idx in self._cache_layout.auxiliary_layer_indices:
+             layer = self._cache_layout.layers[layer_idx]
+@@ -1421,7 +1424,7 @@ class MlxModelRunner:
+                 size = _recurrent_state_elements(module)
+                 if size is not None:
+                     dtype = self._module_float_dtype(module) or mx.float32
+-                    size *= dtype.size
++                    size = size[0] * dtype.size + size[1] * mx.float32.size
+                     break
+             if size is None:
+                 return None
