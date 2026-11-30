@@ -1,0 +1,158 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 8013855..dd8e6ea 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -272,6 +272,10 @@ class MlxModelRunner:
+     # Hybrid drafting: GatedDeltaNet states per row of a drafting forward
+     # (gdn_rollback.py), None when a wrong draft restarts from the forward's start.
+     _gdn_capture = None
++    # Prompt forwards whose next-token row held NaN (lazy flags by request,
++    # then the requests found broken): see _note_prompt_row.
++    _prompt_nan_guard = False
++    _prompt_nan_inject = 0
+     # Lookup decode on sliding-window layers: a wrong draft's rows are cut from
+     # the windowed caches (set by the Gemma 4 assistant draft).
+     _lookup_trims_windows = False
+@@ -552,6 +556,14 @@ class MlxModelRunner:
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
+         self._maybe_capture_gdn_states()
++        # A prompt whose next-token row holds NaN is aborted and kept out of
++        # the prefix caches (SGLANG_MLX_PREFILL_NAN_GUARD=0 serves it as
++        # before; SGLANG_MLX_PREFILL_NAN_INJECT=N reports the Nth prompt
++        # broken, for the gate).
++        self._prompt_nan_guard = os.environ.get("SGLANG_MLX_PREFILL_NAN_GUARD", "1") != "0"
++        self._prompt_nan_inject = int(os.environ.get("SGLANG_MLX_PREFILL_NAN_INJECT", "0"))
++        self._prompt_nan_flags: dict[str, Any] = {}
++        self._prompt_nan_found: set[str] = set()
+         # Native cache mode's prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE): saved
+         # cache lists by token prefix, see native_prefix_cache.py.
+         self._native_prefixes = self._new_native_prefix_cache()
+@@ -2075,6 +2087,7 @@ class MlxModelRunner:
+         self._req_pool_idx[pending.req_id] = pending.req_pool_idx
+         self._req_synced_offset[pending.req_id] = pending.synced_offset
+         self._store_auxiliary_state(pending.req_pool_idx, pending.cache)
++        self._settle_prompt_row(pending.req_id)
+         return next_token
+ 
+     def extend_start(
+@@ -2182,6 +2195,7 @@ class MlxModelRunner:
+             self._req_pool_idx[pending.req_id],
+             self._req_caches[pending.req_id],
+         )
++        self._settle_prompt_row(pending.req_id)
+         return next_token
+ 
+     def _trunk_forward(self, input_ids: mx.array, cache: list[Any]) -> mx.array | None:
+@@ -2283,6 +2297,7 @@ class MlxModelRunner:
+             if not needs_logits:
+                 return mx.argmax(logits[:, -1, :], axis=-1), None
+             edits = logit_edit_row[None, :] if logit_edit_row is not None else None
++            self._note_prompt_row(req_id, logits[:, -1, :])
+             return self._select_tokens_with_logprobs(
+                 logits[:, -1, :], [req_id], [cache], edits, logprob_spec
+             )
+@@ -2298,10 +2313,48 @@ class MlxModelRunner:
+             return mx.argmax(logits[:, -1, :], axis=-1), None
+         logits = self._last_position_logits(input_ids, cache)
+         edits = logit_edit_row[None, :] if logit_edit_row is not None else None
++        self._note_prompt_row(req_id, logits[:, -1, :])
+         return self._select_tokens_with_logprobs(
+             logits[:, -1, :], [req_id], [cache], edits, logprob_spec
+         )
+ 
++    def _note_prompt_row(self, req_id: str, row: mx.array) -> None:
++        """Keep a lazy "this prompt's next-token row holds NaN" flag; the
++        finalize reads it with the token. NaN reaches the last row from any
++        earlier position it attends to, and selection would turn it into an
++        ordinary-looking token whose state the prefix caches then serve."""
++        if not self._prompt_nan_guard:
++            return
++        flag = mx.any(mx.isnan(row))
++        if self._prompt_nan_inject > 0:
++            self._prompt_nan_inject -= 1
++            if self._prompt_nan_inject == 0:
++                flag = mx.array(True)
++        self._prompt_nan_flags[req_id] = flag
++
++    def _settle_prompt_row(self, req_id: str) -> None:
++        if not self._prompt_nan_guard:
++            return
++        flag = self._prompt_nan_flags.pop(req_id, None)
++        if flag is None or not bool(flag.item()):
++            return
++        self._prompt_nan_found.add(req_id)
++        if self._native_prefix_on:
++            # Native cache mode saved entries while the prompt ran: drop the
++            # ones this prompt would start from again.
++            tokens = self._req_token_ids.get(req_id, [])
++            prefixes = self._native_prefixes
++            prefixes.entries = [
++                e for e in prefixes.entries if tokens[: len(e.tokens)] != e.tokens
++            ]
++
++    def take_broken_prompt(self, req_id: str) -> bool:
++        """Whether the request's prompt returned NaN (reported once)."""
++        if self._prompt_nan_guard and req_id in self._prompt_nan_found:
++            self._prompt_nan_found.discard(req_id)
++            return True
++        return False
++
+     def _last_position_logits(self, input_ids: mx.array, cache: list[Any]) -> mx.array:
+         """Logits for the chunk's last position only.
+ 
+@@ -3881,6 +3934,9 @@ class MlxModelRunner:
+         only through release_request_row, while the request owns its row."""
+         self._req_token_ids.pop(req_id, None)
+         self._req_sampling.pop(req_id, None)
++        if self._prompt_nan_guard:
++            self._prompt_nan_flags.pop(req_id, None)
++            self._prompt_nan_found.discard(req_id)
+         if req_id in self._req_penalties:
+             self._req_penalties.pop(req_id)
+         if self._native_prefix_on:
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index cedc1c6..437d9f5 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -14,6 +14,7 @@ normal ``GenerationBatchResult``.
+ 
+ import logging
+ from dataclasses import dataclass
++from http import HTTPStatus
+ from typing import Optional
+ 
+ import mlx.core as mx
+@@ -33,7 +34,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     request_penalized,
+     request_stop_ids,
+ )
+-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
++from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
+ from sglang.srt.managers.tp_worker import TpModelWorker
+ from sglang.srt.managers.utils import GenerationBatchResult
+ from sglang.srt.model_executor.forward_batch_info import (
+@@ -873,6 +874,23 @@ class MlxTpModelWorker(TpModelWorker):
+                 else:
+                     next_tokens_list.append(prefill_map[req.rid])
+ 
++            took_broken = getattr(self._mlx_runner, "take_broken_prompt", None)
++            for req in reqs if took_broken is not None else ():
++                if took_broken(req.rid):
++                    # Do not sample from, or cache, a broken prompt forward.
++                    logger.error(
++                        "Prompt of request %s returned NaN logits (%d prompt "
++                        "tokens); aborted, not cached.",
++                        req.rid,
++                        len(req.origin_input_ids),
++                    )
++                    req.skip_radix_cache_insert = True
++                    if req.discard_output_reason is None:
++                        req.discard_output_reason = FINISH_ABORT(
++                            "Prompt forward returned non-finite logits; retry the request",
++                            HTTPStatus.INTERNAL_SERVER_ERROR,
++                        )
++
+         else:
+             raise ValueError(f"Unknown MLX async mode: {launch.mode}")
+ 
