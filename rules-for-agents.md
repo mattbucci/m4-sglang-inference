@@ -71,7 +71,7 @@ Levers that actually optimize memory on M4 (not `MEM_FRAC`):
 - Request-side `max_tokens` — caps per-request decode activation
 - `chat_template_kwargs={"enable_thinking": false}` — skips the `<think>` channel for non-reasoning workloads, frees the budget for the actual response
 - `--max-mamba-cache-size` / `AUX_SLOTS` (hybrid presets, default 64) — the auxiliary-state pool: one slot per live request plus one per radix checkpoint (every prefill chunk end, the prompt-side tracked state, the end state). Unset, SGLang sizes it at 4 × `MAX_RUNNING`, so a single-user server keeps four DeltaNet/Mamba checkpoints in the whole tree and a long prompt evicts its own before the next turn. Slots fill lazily; `AUX_SLOTS=` gives the upstream sizing.
-- `--mamba-max-states-per-path` / `AUX_PATH_STATES` (3 on the Gemma presets) — the most checkpoints one conversation keeps in the tree; uncapped, gemma4-31b's sixteen slots hold three short conversations (rationale in `scripts/launch.sh`).
+- `AUX_PATH_STATES` (3 on the Gemma presets) — checkpoints one conversation keeps in the tree; see `scripts/launch.sh`.
 - `--kv-cache-dtype` — accepted for CLI compatibility only; the MLX pool stores KV in the attention compute dtype (bf16/fp16), so `turboquant`/`fp8` change nothing on this backend
 
 ### Memory Bandwidth
