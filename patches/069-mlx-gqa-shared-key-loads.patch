@@ -1,0 +1,307 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+index e980be3..d4b23aa 100644
+--- a/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+@@ -29,6 +29,8 @@ from typing import Any, Callable
+ 
+ import mlx.core as mx
+ 
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import draft_query
++
+ ASSISTANT_MODEL_TYPES = ("gemma4_assistant", "gemma4_unified_assistant")
+ 
+ 
+@@ -128,8 +130,11 @@ class GemmaMtpContext:
+         shared = self._read_kv() if self._read_kv is not None and count > 0 else None
+         if self.hidden is not None and shared is not None and self.fed > 0:
+             self.draft.set_shared_kv(shared, kv_offset=self.fed, position=self.fed - 1)
+-            block = self.draft.draft_block(
+-                anchor, self.hidden, None, count + 1, _argmax, greedy=True
+-            )
++            # Every key is visible to the draft's query: its full-attention
++            # layer takes the shared-load kernel where the target's does.
++            with draft_query():
++                block = self.draft.draft_block(
++                    anchor, self.hidden, None, count + 1, _argmax, greedy=True
++                )
+             tokens = [int(t) for t in block[0].tolist()]
+         return (tokens, None) if confidence else tokens
+diff --git a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+new file mode 100644
+index 0000000..e2cc1b5
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+@@ -0,0 +1,192 @@
++"""Decode attention that loads each key once for two query heads of its group.
++
++MLX's vector SDPA kernel gives every query head its own simdgroup, and each
++one loads the keys and values of its KV head from memory. With grouped-query
++attention that is ``Hq / Hkv`` loads of the same bytes: on Gemma 4 31B's
++full-attention layers (32 query heads on 4 KV heads of width 512) a one-row
++visit over 29K keys moves 1.9 GB to use 241 MB, 9.5 ms at the bus rate.
++
++The split-KV kernels written for Inkling's verify rows
++(``inkling2_verify_attention``) already let one simdgroup carry several rows
++over a single load of each key. A query head of a group is such a row: this
++module hands the kernel ``[1, Hkv, rows * Hq / Hkv, D]`` queries with a
++grouping factor of 1, two per simdgroup (more per simdgroup measured slower:
++the registers of a 512-wide head run out). Per row the arithmetic is MLX's
++two-pass kernel step for step, so with MLX's own block count the output has
++the same bits; the visit above takes 1.7 ms.
++
++A one-row decode step reaches it from the attention wrapper. The several rows
++of a draft-verify forward go through the model's own attention call, so
++``install`` swaps the ``scaled_dot_product_attention`` a model module calls
++for one that takes this kernel while ``verify_rows()`` is open and the layer's
++cache holds the full context; each row then reads the keys up to its own
++position, which is the causal mask of that call. The Gemma 4 assistant draft
++reads the same keys with one query row per drafted token and no cache of its
++own; ``draft_query()`` covers that call.
++
++``SGLANG_MLX_GQA_SHARED_ATTENTION=0`` keeps MLX's kernel.
++"""
++
++from __future__ import annotations
++
++import os
++from contextlib import contextmanager
++from functools import cache
++from typing import Any
++
++import mlx.core as mx
++
++from sglang.srt.hardware_backend.mlx import inkling2_verify_attention as split_kv
++
++# Query heads one simdgroup carries over a shared key load.
++HEADS_PER_GROUP = 2
++# Below this many keys the launch is not worth it.
++MIN_KEYS = 1024
++# Where MLX's kernel falls away from the bus rate: wide heads in large groups.
++# A 2-way group of 256-wide heads over a 1,024-key window is 3.5x slower on
++# this kernel, and an 8-way group of 256-wide heads (Qwen3.6-35B-A3B) is even.
++MIN_GROUP = 4
++MIN_HEAD_WIDTH = 512
++# Verify rows times grouped heads the kernel is asked to carry.
++MAX_KERNEL_ROWS = 96
++
++
++@cache
++def enabled() -> bool:
++    return os.environ.get("SGLANG_MLX_GQA_SHARED_ATTENTION", "1") != "0"
++
++
++def shared_rows_attention(q: mx.array, k: mx.array, v: mx.array, *, scale: float):
++    """Attention of ``L`` consecutive query rows over a full-attention cache.
++
++    ``q`` is ``[1, Hq, L, D]``; ``k`` and ``v`` are ``[1, Hkv, S, D]`` holding
++    the rows' own keys last, so row ``r`` reads the first ``S - L + 1 + r``.
++    Returns ``[1, Hq, L, D]``, or None for shapes the kernel does not take
++    (the caller keeps MLX's path).
++    """
++    b, hq, length, d = q.shape
++    hkv, s = k.shape[1], k.shape[2]
++    gqa = hq // hkv if hkv else 0
++    rows = length * gqa
++    if (
++        not enabled()
++        or mx.default_device() != mx.gpu
++        or b != 1
++        or gqa < MIN_GROUP
++        or gqa % HEADS_PER_GROUP
++        or d < MIN_HEAD_WIDTH
++        or hq != gqa * hkv
++        or d % 32
++        or v.shape[-1] != d
++        or s - length + 1 < MIN_KEYS
++        or rows > MAX_KERNEL_ROWS
++        or q.dtype not in (mx.float16, mx.bfloat16)
++        or k.dtype != q.dtype
++        or v.dtype != q.dtype
++    ):
++        return None
++    dt = q.dtype
++    # MLX's block count for a one-row call of this grouping, so a one-row
++    # visit reduces its partial sums in MLX's order.
++    blocks = split_kv._blocks(s, gqa)
++    # Kernel rows are (query row, head of the group), query row outermost: a
++    # simdgroup's heads then share one key count and counts never decrease.
++    grouped = mx.contiguous(
++        q.reshape(1, hkv, gqa, length, d).transpose(0, 1, 3, 2, 4).reshape(1, hkv, rows, d)
++    )
++    n_keys = [s - length + 1 + r for r in range(length) for _ in range(gqa)]
++    groups = (rows + HEADS_PER_GROUP - 1) // HEADS_PER_GROUP
++    partials, sums, maxs = split_kv._pass1_shared()(
++        inputs=[
++            grouped,
++            k,
++            v,
++            _zero_bias(rows, hkv, dt),
++            _no_sink(rows, hkv, dt),
++            mx.array(n_keys, dtype=mx.int32),
++            mx.array([scale], dtype=mx.float32),
++        ],
++        template=[
++            ("T", dt), ("D", d), ("V", d), ("L", rows), ("HQ", hkv), ("GQA", 1),
++            ("R", 1), ("BLOCKS", blocks), ("RPS", HEADS_PER_GROUP),
++        ],
++        grid=(32 * hkv, 1, groups * blocks),
++        threadgroup=(32, 1, 1),
++        output_shapes=[(hkv * rows * blocks * d,), (hkv * rows * blocks,), (hkv * rows * blocks,)],
++        output_dtypes=[dt, mx.float32, mx.float32],
++    )
++    out = split_kv._pass2()(
++        inputs=[partials, sums, maxs, mx.array([blocks], dtype=mx.int32)],
++        template=[("T", dt), ("D", d), ("L", rows), ("HQ", hkv)],
++        grid=(1024 * hkv, rows, 1),
++        threadgroup=(1024, 1, 1),
++        output_shapes=[(1, rows, hkv, d)],
++        output_dtypes=[dt],
++    )[0]
++    # [1, L, gqa, Hkv, D] -> [1, Hkv, gqa, L, D] -> [1, Hq, L, D]
++    return out.reshape(1, length, gqa, hkv, d).transpose(0, 3, 2, 1, 4).reshape(1, hq, length, d)
++
++
++@cache
++def _zero_bias(rows: int, hkv: int, dt) -> mx.array:
++    # The kernel adds a relative bias band; one zero wide here.
++    return mx.zeros((1, rows, hkv, 1), dtype=dt)
++
++
++@cache
++def _no_sink(rows: int, hkv: int, dt) -> mx.array:
++    # The kernel's attention sink, at a score that adds nothing.
++    return mx.full((1, rows, hkv), float("-inf"), dtype=dt)
++
++
++_verify_rows = False
++
++
++@contextmanager
++def verify_rows():
++    """Open while a draft-verify forward is built: its rows are consecutive
++    text positions under a plain causal mask."""
++    global _verify_rows
++    _verify_rows, before = True, _verify_rows
++    try:
++        yield
++    finally:
++        _verify_rows = before
++
++
++_draft_query = False
++
++
++@contextmanager
++def draft_query():
++    """Open while a cache-less draft reads a target's keys with one query row
++    and every key visible (the Gemma 4 assistant's full-attention layer)."""
++    global _draft_query
++    _draft_query, before = True, _draft_query
++    try:
++        yield
++    finally:
++        _draft_query = before
++
++
++def install(module: Any, full_cache_type: type) -> bool:
++    """Route ``module.scaled_dot_product_attention`` through the kernel for
++    verify rows on caches of ``full_cache_type``. Returns whether it was
++    installed (once per module)."""
++    stock = getattr(module, "scaled_dot_product_attention", None)
++    if not enabled() or stock is None or getattr(stock, "_sglang_gqa_shared", False):
++        return False
++
++    def scaled_dot_product_attention(queries, keys, values, cache, scale, mask, **kwargs):
++        if not kwargs and (
++            (_verify_rows and type(cache) is full_cache_type and queries.shape[2] > 1)
++            or (_draft_query and cache is None and queries.shape[2] == 1)
++        ):
++            out = shared_rows_attention(queries, keys, values, scale=scale)
++            if out is not None:
++                return out
++        return stock(queries, keys, values, cache=cache, scale=scale, mask=mask, **kwargs)
++
++    scaled_dot_product_attention._sglang_gqa_shared = True
++    module.scaled_dot_product_attention = scaled_dot_product_attention
++    return True
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index d1da15c..46a47c2 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -21,6 +21,7 @@ from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+     get_num_kv_heads,
+     shares_key_value_projection,
+ )
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import shared_rows_attention
+ from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_cache import (
+     ContiguousAttentionKVCache,
+     WindowedAttentionKVCache,
+@@ -395,14 +396,19 @@ class MLXAttentionWrapper(nn.Module):
+         keys_b = mx.concatenate(all_k, axis=0)
+         values_b = mx.concatenate(all_v, axis=0)
+ 
+-        output = mx.fast.scaled_dot_product_attention(
+-            queries,
+-            keys_b,
+-            values_b,
+-            scale=self._scale,
+-            mask=attn_mask,
+-            **self._sink_kwargs,
+-        )
++        output = None
++        if B == 1 and window is None and attn_mask is None and not self._sink_kwargs:
++            # Grouped-query heads share each key load (gqa_shared_attention.py).
++            output = shared_rows_attention(queries, keys_b, values_b, scale=self._scale)
++        if output is None:
++            output = mx.fast.scaled_dot_product_attention(
++                queries,
++                keys_b,
++                values_b,
++                scale=self._scale,
++                mask=attn_mask,
++                **self._sink_kwargs,
++            )
+ 
+         output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
+         if gate is not None:
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index dd8e6ea..9989f0a 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -78,6 +78,7 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+     ensure_remote_code_allowed,
+     resolve_model_directory,
+ )
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+@@ -3083,6 +3084,18 @@ class MlxModelRunner:
+             layout.layer_window_sizes[swa],
+         )
+         self._lookup_trims_windows = True
++        # Verify rows on the full-attention layers share key loads between
++        # grouped query heads, as one-row steps do (gqa_shared_attention.py).
++        import sys
++
++        from sglang.srt.hardware_backend.mlx import gqa_shared_attention
++
++        full = layout.full_attention_layer_indices[-1]
++        attention = getattr(layout.layers[full], layout.attention_attrs[full])
++        inner = getattr(attention, "_inner", attention)
++        gqa_shared_attention.install(
++            sys.modules[type(inner).__module__], ContiguousAttentionKVCache
++        )
+         # A verify row costs a dense target a fifth to a half of a decode
+         # step: two drafts per step unless told otherwise.
+         self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
+@@ -3485,7 +3498,8 @@ class MlxModelRunner:
+         input_ids = mx.array([rows], dtype=mx.int32)
+         if not head and self._trunk_forward(input_ids, cache) is not None:
+             return None
+-        return self._extract_logits(self.model(input_ids, cache=cache))
++        with verify_rows():
++            return self._extract_logits(self.model(input_ids, cache=cache))
+ 
+     def _lookup_select(
+         self, *, req_id: str, rows: mx.array, position: int

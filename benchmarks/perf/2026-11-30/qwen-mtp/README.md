@@ -40,3 +40,15 @@ follow-ups, code words right.
 
 83 to 90 % of drafts are kept; a verify row and the head's own step cost more of this model's 10 ms step
 than the kept tokens return on prose.
+
+### qwen36 at depth (`qwen36/depth/`), 256 greedy tokens on repo text, tok/s
+
+| Arm | 1K | 7K | 27.5K |
+|---|---|---|---|
+| plain | 92.8 | 89.0 | 74.9 |
+| 1 draft | 88.2 | 83.6 | 52.8 |
+| 2 drafts | 90.6 | 84.8 | 55.4 |
+| 3 drafts | 84.5 | 77.3 | 56.1 |
+
+At 27.5K the head keeps 85 to 92 % of its drafts and still loses a quarter: a four-row verify forward
+takes 62 ms against 13.4 ms for a plain step. The head stays opt-in on this model.
