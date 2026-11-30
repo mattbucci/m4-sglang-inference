@@ -61,7 +61,8 @@ def main():
     ap.add_argument("--sessions", type=int, default=3)
     ap.add_argument("--tokens", type=int, default=8000)
     ap.add_argument("--turns", type=int, default=3)
-    ap.add_argument("--max-tokens", type=int, default=48)
+    ap.add_argument("--max-tokens", type=int, default=600,
+                    help="per turn; thinking models spend most of it before the answer")
     ap.add_argument("--concurrent", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
@@ -92,6 +93,7 @@ def main():
             row = {"turn": turn + 1, "session": i, "ttft_s": res["ttft_s"], "total_s": res["total_s"]}
             if last and turn:
                 row["code_word_ok"] = CODES[i % len(CODES)] in res["text"]
+                row["answer"] = res["text"][:80]
             rows.append(row)
             print(row, flush=True)
     opening = [r["ttft_s"] for r in rows if r["turn"] == 1]
