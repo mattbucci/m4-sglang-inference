@@ -44,6 +44,8 @@ CELLS = [
      "run": "runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08", "wall_min": 780},
     {"key": "inkling2-omp", "label": "Inkling-2-Mini, omp", "preset": "inkling2", "scaffold": "omp",
      "run": "runs/inkling2-26inst-omp-2026-11-29", "wall_min": 441},
+    {"key": "inkling2-loopcd-omp", "label": "Inkling-2-Mini + LoopCD, omp", "preset": "inkling2", "scaffold": "omp",
+     "run": "runs/inkling2-loopcd-26inst-omp-2026-11-29", "wall_min": 475},
 ]
 
 

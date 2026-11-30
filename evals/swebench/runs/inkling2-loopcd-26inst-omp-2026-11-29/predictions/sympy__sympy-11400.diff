@@ -1,0 +1,26 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..ec54bd3d0 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -181,6 +181,21 @@ def _print_Infinity(self, expr):
+     def _print_NegativeInfinity(self, expr):
+         return '-HUGE_VAL'
+ 
++    def _print_Relational(self, expr):
++        lhs_code = self._print(expr.lhs)
++        rhs_code = self._print(expr.rhs)
++        return "{0} {1} {2}".format(lhs_code, expr.rel_op, rhs_code)
++
++    def _print_sinc(self, expr):
++        from sympy.core.relational import Ne
++        from sympy.functions.elementary.piecewise import Piecewise
++        from sympy.functions.elementary.trigonometric import sin
++        arg = expr.args[0]
++        # math.h has no sinc function, so print it as the equivalent
++        # piecewise definition: sin(arg)/arg for arg != 0, else 1
++        piecewise = Piecewise((sin(arg)/arg, Ne(arg, S.Zero)), (S.One, True))
++        return '(' + self._print(piecewise) + ')'
++
+     def _print_Piecewise(self, expr):
+         if expr.args[-1].cond != True:
+             # We need the last conditional to be a True, otherwise the resulting

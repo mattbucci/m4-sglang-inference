@@ -1,0 +1,42 @@
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index a977256525..1016d461a2 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1078,6 +1078,8 @@ class MultiValueField(Field):
+ class FilePathField(ChoiceField):
+     def __init__(self, path, *, match=None, recursive=False, allow_files=True,
+                  allow_folders=False, **kwargs):
++        if callable(path):
++            path = path()
+         self.path, self.match, self.recursive = path, match, recursive
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         super().__init__(choices=(), **kwargs)
+diff --git a/docs/ref/forms/fields.txt b/docs/ref/forms/fields.txt
+index d7bc32c412..5eccea9921 100644
+--- a/docs/ref/forms/fields.txt
++++ b/docs/ref/forms/fields.txt
+@@ -638,7 +638,8 @@ For each field, we describe the default widget used if you don't specify
+     .. attribute:: path
+ 
+         The absolute path to the directory whose contents you want listed. This
+-        directory must exist.
++        directory must exist. May also be a callable returning such a path, in
++        which case it will be called to obtain the path.
+ 
+     .. attribute:: recursive
+ 
+diff --git a/docs/ref/models/fields.txt b/docs/ref/models/fields.txt
+index e352e8b007..f043c6775b 100644
+--- a/docs/ref/models/fields.txt
++++ b/docs/ref/models/fields.txt
+@@ -867,6 +867,10 @@ directory on the filesystem. Has three special arguments, of which the first is
+ 
+     Required. The absolute filesystem path to a directory from which this
+     :class:`FilePathField` should get its choices. Example: ``"/home/images"``.
++    May also be a callable that returns such a path, in which case it will be
++    called when the field is used (e.g. when it is used in a form), not when
++    the field is defined. Example: ``get_files_path`` where
++    ``get_files_path()`` returns ``os.path.join(settings.BASE_DIR, "files")``.
+ 
+ .. attribute:: FilePathField.match
+ 
