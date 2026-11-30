@@ -1,0 +1,131 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 93d9698..fff4d4d 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1885,7 +1885,7 @@ class MlxModelRunner:
+                 else GREEDY_PARAMS
+             )
+         if self._lookup_rows:
+-            self._lookup_forget(req_id)
++            self._lookup_forget(req_id, keep_prompt_draft=True)
+             if req is not None:
+                 self._lookup_limits[req_id] = request_limits(req)
+ 
+@@ -2273,6 +2273,9 @@ class MlxModelRunner:
+         self._keep_position_delta(req_id)
+         if self._dspark is not None:
+             self._dspark_commit(req_id, start)
++            ctx = self._dspark_ctx.get(req_id)
++            if getattr(ctx, "keeps_prompt", False):
++                ctx.feed_prompt(input_ids[0].tolist(), start)
+         return out
+ 
+     def _forward_prompt_chunk(
+@@ -3410,13 +3413,17 @@ class MlxModelRunner:
+             for i, state in enumerate(conv_state):
+                 conv.cache[i] = state
+ 
+-    def _lookup_forget(self, req_id: str) -> None:
+-        """Drop every lookup record of a request without touching its caches."""
++    def _lookup_forget(self, req_id: str, *, keep_prompt_draft: bool = False) -> None:
++        """Drop every lookup record of a request without touching its caches;
++        ``keep_prompt_draft`` leaves a draft context that follows the prompt
++        chunk by chunk."""
+         self._lookup_close(req_id)
+         self._lookup_limits.pop(req_id, None)
+         self._lookup_off.discard(req_id)
+         if self._dspark is not None:
+-            self._dspark_ctx.pop(req_id, None)
++            ctx = self._dspark_ctx.get(req_id)
++            if not (keep_prompt_draft and getattr(ctx, "keeps_prompt", False)):
++                self._dspark_ctx.pop(req_id, None)
+             if self._dspark_policy is not None:
+                 self._dspark_policy.forget(req_id)
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+index 7419b82..6556819 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+@@ -16,6 +16,9 @@ interface the runner's lookup decode drives (``commit`` / ``propose``):
+ 
+ * ``commit`` receives the target's final hidden states for new positions and
+   holds them until the tokens that follow them are known;
++* ``feed_prompt`` feeds held positions during prefill, a chunk's tokens
++  being the next tokens of the positions before them, so the first proposal
++  does not stall on a long prompt;
+ * ``propose_stream`` drops what the last round fed from the head's own
+   guesses, feeds every held position with its real next token, and drafts.
+ 
+@@ -26,6 +29,7 @@ target's own whatever the head proposed.
+ from __future__ import annotations
+ 
+ import json
++import os
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -35,6 +39,9 @@ MTP_MODEL_TYPE = "qwen3_5_mtp"
+ # Rows per feed of held positions: the head's layer attends over everything
+ # it has been fed, so a long prompt goes in pieces.
+ FEED_ROWS = 1024
++# The head keeps the whole prompt, fed chunk by chunk during prefill;
++# SGLANG_MLX_MTP_PROMPT_HISTORY=0 leaves held positions to the first proposal.
++PROMPT_HISTORY = os.environ.get("SGLANG_MLX_MTP_PROMPT_HISTORY", "1") != "0"
+ 
+ 
+ def is_qwen_mtp(draft_dir: str | Path) -> bool:
+@@ -79,6 +86,8 @@ class QwenMtpContext:
+ 
+     # A head cache that starts mid-sequence attends over a shorter history.
+     restartable = True
++    # The runner keeps the context across a prompt's prefill chunks and feeds each.
++    keeps_prompt = PROMPT_HISTORY
+ 
+     def __init__(self, draft: Any):
+         self.draft = draft
+@@ -116,6 +125,29 @@ class QwenMtpContext:
+     def _pick(self, hidden: mx.array) -> int:
+         return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
+ 
++    def _feed_held(self, tokens: list[int]) -> None:
++        """Feed the oldest held positions, ``tokens[j]`` following the j-th."""
++        hidden = self.held[0] if len(self.held) == 1 else mx.concatenate(self.held, axis=1)
++        count = min(len(tokens), hidden.shape[1])
++        self.held = [hidden[:, count:]] if count < hidden.shape[1] else []
++        for lo in range(0, count, FEED_ROWS):
++            rows = hidden[:, lo : min(lo + FEED_ROWS, count)]
++            self.last_hidden = self._feed(tokens[lo : lo + rows.shape[1]], rows)[:, -1:]
++            mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++
++    def feed_prompt(self, tokens: list[int], start: int) -> None:
++        """Feed held positions whose next token a prompt chunk (``tokens`` at
++        positions ``start..``) gives, so the first proposal does not pay for
++        the whole prompt."""
++        if self.position is None or self.guessed or not self.held:
++            return
++        first = self.position + 1 - start
++        if first < 0:
++            return
++        known = tokens[first:]
++        if known:
++            self._feed_held(known)
++
+     def propose_stream(self, stream: list[int], count: int) -> list[int]:
+         """Up to ``count`` greedy proposals after ``stream[-1]``, the token at
+         position ``fed``; ``stream[i]`` is the token at position ``i``."""
+@@ -129,14 +161,7 @@ class QwenMtpContext:
+             self.position -= self.guessed
+             self.guessed = 0
+         if self.held:
+-            hidden = self.held[0] if len(self.held) == 1 else mx.concatenate(self.held, axis=1)
+-            self.held = []
+-            first = self.position
+-            for lo in range(0, hidden.shape[1], FEED_ROWS):
+-                rows = hidden[:, lo : lo + FEED_ROWS]
+-                tokens = stream[first + lo + 1 : first + lo + 1 + rows.shape[1]]
+-                self.last_hidden = self._feed(tokens, rows)[:, -1:]
+-                mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++            self._feed_held(stream[self.position + 1 :])
+         if self.last_hidden is None:
+             return []
+         hidden = self.last_hidden

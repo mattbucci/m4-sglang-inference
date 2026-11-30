@@ -5,7 +5,9 @@ Each finished request leaves its windowed / recurrent state in the radix tree
 (a chunk-boundary snapshot and an end state), and the slots fill lazily, so a
 short stream benchmark never reaches the steady state the pool sizer has to
 plan for (issue #51). This sends N distinct prompts (no shared prefix beyond
-the chat template) at a fixed concurrency, then samples wired memory and
+the chat template) at a fixed concurrency; with --turns each prompt opens a
+conversation and the conversations take turns, so the tree keeps a prefix per
+conversation alive. It samples wired memory and
 kern.memorystatus_level after every completion and every --sample seconds.
 
   python scripts/bench/aux_slot_fill.py --port 23334 --prompts 32 --concurrency 4 \
@@ -58,11 +60,11 @@ def served_model(port):
         return json.load(r)["data"][0]["id"]
 
 
-def send(port, model, text, max_tokens):
+def send(port, model, messages, max_tokens):
     body = json.dumps(
         {
             "model": model,
-            "messages": [{"role": "user", "content": text}],
+            "messages": messages,
             "max_tokens": max_tokens,
             "temperature": 0,
         }
@@ -75,7 +77,7 @@ def send(port, model, text, max_tokens):
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=3600) as r:
         out = json.load(r)
-    return time.time() - t0, out.get("usage", {})
+    return time.time() - t0, out.get("usage", {}), out["choices"][0]["message"].get("content") or ""
 
 
 def main():
@@ -85,6 +87,8 @@ def main():
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--prompt-tokens", type=int, default=6000)
     ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--turns", type=int, default=1,
+                    help="each prompt opens a conversation; conversations take turns for this many rounds")
     ap.add_argument("--sample", type=float, default=5.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--label", default="")
@@ -111,18 +115,25 @@ def main():
     sample("start")
     threading.Thread(target=sampler, daemon=True).start()
 
+    history = [[{"role": "user", "content": prompt(i, a.prompt_tokens, a.seed)}] for i in range(a.prompts)]
+    total = a.prompts * a.turns
+
     def one(i):
-        sec, usage = send(a.port, model, prompt(i, a.prompt_tokens, a.seed), a.max_tokens)
+        sec, usage, text = send(a.port, model, history[i], a.max_tokens)
+        turn = (len(history[i]) + 1) // 2
+        history[i].append({"role": "assistant", "content": text})
+        history[i].append({"role": "user", "content": f"Name one more word from document {i}."})
         with lock:
-            done.append({"i": i, "seconds": round(sec, 1),
+            done.append({"i": i, "turn": turn, "seconds": round(sec, 1),
                          "prompt_tokens": usage.get("prompt_tokens")})
-        row = sample(f"done {i}")
-        print(f"[{len(done)}/{a.prompts}] prompt {i}: {sec:.1f}s, "
+        row = sample(f"done {i}.{turn}")
+        print(f"[{len(done)}/{total}] prompt {i} turn {turn}: {sec:.1f}s, "
               f"{usage.get('prompt_tokens')} tokens, wired {row['wired_gb']} GB, "
               f"level {row['level']}", flush=True)
 
     with ThreadPoolExecutor(a.concurrency) as pool:
-        list(pool.map(one, range(a.prompts)))
+        for _ in range(a.turns):
+            list(pool.map(one, range(a.prompts)))
     time.sleep(a.sample)
     stop.set()
     sample("end")
@@ -132,6 +143,7 @@ def main():
         "label": a.label,
         "model": model,
         "prompts": a.prompts,
+        "turns": a.turns,
         "concurrency": a.concurrency,
         "prompt_tokens_target": a.prompt_tokens,
         "max_tokens": a.max_tokens,
@@ -140,7 +152,7 @@ def main():
         "min_level": min(r["level"] for r in samples),
         "wired_after_each_quarter": {
             f"{q}/4": max((r["wired_gb"] for r in samples
-                           if r["done"] <= a.prompts * q // 4), default=None)
+                           if r["done"] <= total * q // 4), default=None)
             for q in (1, 2, 3, 4)
         },
         "requests": done,

@@ -23,5 +23,4 @@ both arms at 26K (about 0.45 s over the whole answer), so the shipped launch doe
 positions at the first proposal. The hook moves about 0.17 s on a short prompt (one sample). Not
 worth a patch; the code is not in the tree.
 
-Not traced: why the shipped launch holds so little at depth (the draft context evidently restarts
-late in a chunked prefill), and why the `qwen36` depth bench saw a 1.4 s first-proposal feed at 27.5K.
+Follow-up: the stall is real when the final prefill chunk is short; see `../prompt-history/` (patch 071).

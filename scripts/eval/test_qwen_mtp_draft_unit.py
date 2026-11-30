@@ -115,7 +115,21 @@ def main():
     ctx = r._dspark_ctx["c"]
     check("the prompt's hidden states are held, not fed", ctx.fed == len(ids) and ctx.position == 0 and ctx.held)
     stream = ids + [ref[0]]
+    early = qm.QwenMtpContext(r._dspark)
+    taps = mx.concatenate(ctx.held, axis=1)
+    cut = len(ids) // 2
+    early.commit(taps[:, :cut], 0)
+    early.feed_prompt(ids[:cut], 0)
+    check("a prompt chunk feeds all but its last position", early.position == cut - 1 and early.held[0].shape[1] == 1,
+          early.position)
+    early.commit(taps[:, cut:], cut)
+    early.feed_prompt(ids[cut:], cut)
+    check("the next chunk feeds through the one before the prompt's last", early.position == len(ids) - 1, early.position)
     drafts = ctx.propose_stream(stream, 3)
+    check("a prompt fed during prefill drafts the same tokens", early.propose_stream(stream, 3) == drafts)
+    r._lookup_forget("c", keep_prompt_draft=True)
+    check("a new prefill chunk keeps the head's context", r._dspark_ctx.get("c") is ctx)
+    r._dspark_ctx["c"] = ctx
     check("a proposal feeds the held positions and drafts", len(drafts) == 3 and ctx.position == len(ids) + 2
           and not ctx.held and ctx.guessed == 2, (drafts, ctx.position, ctx.guessed))
     check("the head cache holds one entry per position fed", ctx.cache[0].offset == ctx.position, ctx.cache[0].offset)
