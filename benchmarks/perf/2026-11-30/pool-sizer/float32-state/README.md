@@ -16,5 +16,14 @@ first-snapshot check (`Auxiliary-state snapshot holds ...`).
 Cause: the recurrent matrix (Gated DeltaNet in mlx-vlm, Mamba2 in mlx-lm) is
 float32 on bf16 checkpoints; the sizer counted it at the weight dtype.
 
-Not run: capability gates (the change moves only the pool token count) and a
-64-slot fill on the new plan.
+On the new plan, 40 distinct 2.4K prompts four at a time (`aux_slot_fill.py`),
+then the validator:
+
+| Preset | Peak wired | Lowest `memorystatus_level` | Validator |
+|---|---|---|---|
+| `qwen36-27b` | 33.5 GB | 49 | 3/3 |
+| `qwen36` | 39.7 GB | 39 | 3/3 |
+
+`qwen36` with eight conversations of 2.4K taking three turns at once: follow-ups
+1.2 s mean, 1.38 s worst, against 12.3 s for the opening turn; code words 8/8
+(`qwen36-sessions-8c.json`).
