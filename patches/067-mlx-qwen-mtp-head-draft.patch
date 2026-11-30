@@ -1,0 +1,224 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 7f13b20..8013855 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -2892,6 +2892,11 @@ class MlxModelRunner:
+         if is_gemma_assistant(draft_dir):
+             self._load_gemma_assistant(draft_dir)
+             return
++        from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import is_qwen_mtp
++
++        if is_qwen_mtp(draft_dir):
++            self._load_qwen_mtp(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+@@ -3037,6 +3042,32 @@ class MlxModelRunner:
+             *self._mtp_kv_layers,
+         )
+ 
++    def _load_qwen_mtp(self, draft_dir: str) -> None:
++        """The multi-token-prediction head of a Qwen3.5-family checkpoint
++        (qwen_mtp_draft.py), fed the target's final hidden states."""
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import NormCapture
++        from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import (
++            QwenMtpContext,
++            load_qwen_mtp,
++        )
++
++        language_model = getattr(getattr(self.model, "_vlm", None), "language_model", None)
++        text_model = getattr(language_model, "model", None)
++        if text_model is None or not hasattr(text_model, "norm"):
++            logger.warning(
++                "SGLANG_MLX_DSPARK_DRAFT (Qwen MTP head) ignored: the target is "
++                "not an mlx-vlm language model"
++            )
++            return
++        self._dspark = load_qwen_mtp(draft_dir, language_model)
++        self._dspark_context_cls = QwenMtpContext
++        self._dspark_capture = NormCapture(text_model)
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
++        )
++
+     def _mtp_shared_kv(self, req_id: str) -> dict | None:
+         """The request's keys and values for the assistant draft, by layer type."""
+         cache = self._req_caches.get(req_id)
+@@ -3058,8 +3089,15 @@ class MlxModelRunner:
+             count = self._dspark_policy.choose(
+                 req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
+             )
+-            return ctx.propose(stream[-1], count) if count else []
+-        return ctx.propose(stream[-1], min(self._dspark_drafts, room))
++            return self._dspark_ask(ctx, stream, count) if count else []
++        return self._dspark_ask(ctx, stream, min(self._dspark_drafts, room))
++
++    @staticmethod
++    def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
++        # A head that pairs hidden states with the tokens after them reads the stream.
++        if hasattr(ctx, "propose_stream"):
++            return ctx.propose_stream(stream, count)
++        return ctx.propose(stream[-1], count)
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+         """Add a forward's taps (the newest forward's by default) to the request's draft context."""
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+new file mode 100644
+index 0000000..7419b82
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+@@ -0,0 +1,151 @@
++"""The multi-token-prediction head Qwen3.5-family checkpoints ship, as a draft.
++
++The original Qwen3.5 / 3.6 checkpoints carry ``mtp.*`` weights: one decoder
++layer with its own keys and values behind a projection of ``[embedding of
++token i + 1, target's final hidden state at position i]``, whose output goes
++through the target's LM head to predict token ``i + 2``. Fed its own output
++and prediction, it predicts further tokens. MLX conversions drop the head;
++mlx-vlm's ``speculative/drafters/qwen3_5_mtp/split.py`` writes it to a
++standalone directory (``model_type: qwen3_5_mtp``) and its
++``Qwen3_5MTPDraftModel`` is the model class used here.
++
++That class keeps one stream's state on the model object. A server has
++several requests, so ``QwenMtpContext`` keeps each request's head cache and
++position itself and calls the model's layer directly. It follows the draft
++interface the runner's lookup decode drives (``commit`` / ``propose``):
++
++* ``commit`` receives the target's final hidden states for new positions and
++  holds them until the tokens that follow them are known;
++* ``propose_stream`` drops what the last round fed from the head's own
++  guesses, feeds every held position with its real next token, and drafts.
++
++The target then checks the proposals in one forward, so the tokens are the
++target's own whatever the head proposed.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++
++MTP_MODEL_TYPE = "qwen3_5_mtp"
++# Rows per feed of held positions: the head's layer attends over everything
++# it has been fed, so a long prompt goes in pieces.
++FEED_ROWS = 1024
++
++
++def is_qwen_mtp(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("model_type") == MTP_MODEL_TYPE
++
++
++def load_qwen_mtp(draft_dir: str | Path, language_model: Any, quantize_bits: int | None = 8) -> Any:
++    """Load the head and bind the target's embedding and LM head to it; its
++    projections are quantized to ``quantize_bits`` (None keeps bf16)."""
++    import mlx.nn as nn
++    from mlx_vlm.speculative.drafters import load_drafter
++
++    draft, kind = load_drafter(str(draft_dir), kind="mtp")
++    if kind != "mtp":
++        raise ValueError(f"{draft_dir} is not a multi-token-prediction draft ({kind})")
++    target_hidden = language_model.args.hidden_size
++    draft_hidden = draft.config.text_config.hidden_size
++    if draft_hidden != target_hidden:
++        raise ValueError(
++            f"the head has hidden size {draft_hidden}, the target {target_hidden}"
++        )
++    if quantize_bits:
++        nn.quantize(
++            draft,
++            group_size=64,
++            bits=quantize_bits,
++            class_predicate=lambda path, m: isinstance(m, nn.Linear)
++            and m.weight.shape[-1] % 64 == 0,
++        )
++    draft.bind(language_model)
++    mx.eval(draft.parameters())
++    return draft
++
++
++class QwenMtpContext:
++    """One request's head state: the head layer's cache through position
++    ``position - 1``, hidden states committed but not fed yet, and the count
++    of positions committed."""
++
++    # A head cache that starts mid-sequence attends over a shorter history.
++    restartable = True
++
++    def __init__(self, draft: Any):
++        self.draft = draft
++        self.fed = 0
++        self.cache = draft.make_cache()
++        # Next position the head cache takes (= positions fed since `start`).
++        self.position: int | None = None
++        self.held: list[mx.array] = []
++        # Entries of the head cache written from its own guesses last round.
++        self.guessed = 0
++        self.last_hidden: mx.array | None = None
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add final hidden states ``[1, n, hidden]`` of positions ``start..``."""
++        if self.position is None:
++            self.position = self.fed = start
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        self.held.append(taps[:, skip:])
++        self.fed = start + taps.shape[1]
++
++    def _feed(self, tokens: list[int], hidden: mx.array) -> mx.array:
++        draft = self.draft
++        ids = mx.array([tokens], dtype=mx.int32)
++        embed = draft._input_embed(ids) * draft._input_embed_scale
++        n = len(tokens)
++        positions = (mx.arange(n, dtype=mx.int32) + self.position)[None, :]
++        out = draft._forward_hidden(embed, hidden, self.cache, positions)
++        self.position += n
++        return out
++
++    def _pick(self, hidden: mx.array) -> int:
++        return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
++
++    def propose_stream(self, stream: list[int], count: int) -> list[int]:
++        """Up to ``count`` greedy proposals after ``stream[-1]``, the token at
++        position ``fed``; ``stream[i]`` is the token at position ``i``."""
++        if self.position is None or count <= 0 or len(stream) != self.fed + 1:
++            return []
++        if self.guessed:
++            # Last round's guesses stood in for hidden states the target has
++            # since computed: feed those positions again from the real ones.
++            for entry in self.cache:
++                entry.trim(self.guessed)
++            self.position -= self.guessed
++            self.guessed = 0
++        if self.held:
++            hidden = self.held[0] if len(self.held) == 1 else mx.concatenate(self.held, axis=1)
++            self.held = []
++            first = self.position
++            for lo in range(0, hidden.shape[1], FEED_ROWS):
++                rows = hidden[:, lo : lo + FEED_ROWS]
++                tokens = stream[first + lo + 1 : first + lo + 1 + rows.shape[1]]
++                self.last_hidden = self._feed(tokens, rows)[:, -1:]
++                mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++        if self.last_hidden is None:
++            return []
++        hidden = self.last_hidden
++        drafts = [self._pick(hidden)]
++        while len(drafts) < count:
++            hidden = self._feed([drafts[-1]], hidden)
++            self.guessed += 1
++            drafts.append(self._pick(hidden))
++        return drafts
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        raise NotImplementedError("the head pairs hidden states with tokens: use propose_stream")

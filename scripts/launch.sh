@@ -393,9 +393,16 @@ apply_preset() {
             # drafted tokens per step (14 -> 21 tok/s on prose, 14 -> 28 on
             # code, greedy and sampled). The Qwopus fine-tune keeps nearly the
             # same acceptance (20 / 27). DSPARK_DRAFT= (empty) runs without it.
+            # Qwen3.6-27B drafts with the MTP head of its original checkpoint
+            # (patch 067; scripts/extract_qwen_mtp.sh Qwen/Qwen3.6-27B writes
+            # it once): 14 -> 25 tok/s on prose, 27 on code. Without the
+            # extracted head the preset decodes plain.
+            MTP_HEAD="${MTP_DRAFTS:-$HOME/AI/models/mtp-drafts}/Qwen3.6-27B-mtp"
             case "$MODEL" in
                 mlx-community/Qwen3.8-27B-4bit|mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit)
                     DSPARK_DRAFT="${DSPARK_DRAFT-RedHatAI/Qwen3.8-27B-speculator.dspark}";;
+                mlx-community/Qwen3.6-27B-4bit)
+                    [[ -f "$MTP_HEAD/config.json" ]] && DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}";;
             esac
             CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser qwen3"
