@@ -435,8 +435,8 @@ apply_preset() {
             # MXFP8 experts. It needs mlx-lm PR 2086 (new models layout), so it runs
             # from its own conda env (scripts/setup_inkling_env.sh). Patch 045: the
             # runner keeps the model's own 48-entry cache list per request (native
-            # cache mode): one request at a time, a prefix cache (several entries) for
-            # follow-up turns (patch 048) instead of the radix cache; text only
+            # cache mode), a prefix cache of several conversations for follow-up turns
+            # (patches 048, 063) instead of the radix cache; text only
             # (the Inkling 2 image processor is not ported). enable_thinking does not
             # switch its thinking; reasoning_effort does ("none" to "max", default 0.9).
             # SGLANG_MLX_INKLING_LOOPCD=1 (patch 053, off by default) decodes with
@@ -451,7 +451,13 @@ apply_preset() {
             export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
             CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
-            CTX=32768; MAX_RUNNING=1; CHUNKED=2048
+            # Four slots: requests decoding in the same step share one forward
+            # (patches 056-058). One stream 45 tok/s as before, four 69 tok/s
+            # aggregate; a request alone drafts with DSpark, shared steps do not.
+            # Prefill is one request at a time. SGLANG_MLX_INKLING_BATCH=0 with
+            # MAX_RUNNING=1 is the one-at-a-time server.
+            export SGLANG_MLX_INKLING_BATCH="${SGLANG_MLX_INKLING_BATCH:-1}"
+            CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser inkling"
             EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser inkling2 --disable-radix-cache"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
