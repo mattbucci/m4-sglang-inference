@@ -66,6 +66,12 @@ MAX_RUNNING="${MAX_RUNNING:-8}"
 # lazily. AUX_SLOTS= (empty) restores the upstream sizing.
 AUX_SLOTS="${AUX_SLOTS-64}"
 HYBRID_AUX=0
+# AUX_PATH_STATES (--mamba-max-states-per-path): the most checkpoints one
+# conversation's path keeps in the tree; the shallowest go first. The Gemma
+# presets set 3, since their slots are large (0.78 GB on gemma4-31b) and few,
+# and a 1024-token prefill chunk leaves one each: uncapped, sixteen slots hold
+# three 3K conversations or one 9K one. Two loses hits when requests overlap.
+AUX_PATH_STATES="${AUX_PATH_STATES-}"
 CHUNKED="${CHUNKED:-4096}"
 # Generation config of the Qwen3 and Qwen3.5 base models (Qwen/Qwen3-32B,
 # Qwen/Qwen3-30B-A3B, Qwen/Qwen3.5-27B), for conversions that dropped it.
@@ -159,6 +165,7 @@ apply_preset() {
             # requests can (CTX * MAX_RUNNING, as on gemma4-31b); 1024-token chunks.
             CTX=32768; MAX_RUNNING=8; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
+            AUX_PATH_STATES="${AUX_PATH_STATES:-3}"
             # Google's assistant draft (patch 066), one drafted token per step:
             # a verify row costs this MoE more of its 16 ms step than it costs
             # the dense 31B, so the gain is 64 -> 71 tok/s on prose, 78 on code,
@@ -194,6 +201,7 @@ apply_preset() {
             # the OOM guard killed the server at 1.4K tokens in flight.
             CTX=32768; MAX_RUNNING=4; CHUNKED=1024
             MAX_TOTAL_FROM_CTX=1
+            AUX_PATH_STATES="${AUX_PATH_STATES:-3}"
             # Google's assistant draft for this model (0.9 GB, patch 066): a
             # request decoding alone verifies two drafted tokens per step
             # (12.5 -> 21 tok/s on prose, 23 on code). DSPARK_DRAFT= (empty)
@@ -694,6 +702,7 @@ CMD=(python3 -m sglang.launch_server
 [[ -n "$REASONING" ]] && CMD+=($REASONING)
 [[ -n "$WARMUP" ]] && CMD+=($WARMUP)
 [[ -n "$AUX_SLOTS" && "$HYBRID_AUX" == 1 ]] && CMD+=(--max-mamba-cache-size "$AUX_SLOTS")
+[[ -n "$AUX_PATH_STATES" ]] && CMD+=(--mamba-max-states-per-path "$AUX_PATH_STATES")
 [[ -n "${SAMPLING_FALLBACK:-}" ]] && CMD+=(--sampling-defaults-fallback "$SAMPLING_FALLBACK")
 [[ -n "${TEMPLATE_KWARGS:-}" ]] && CMD+=(--default-chat-template-kwargs "$TEMPLATE_KWARGS")
 # Hybrid presets keep the pipelined (overlap) decode loop under the radix
