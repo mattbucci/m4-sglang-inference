@@ -1,0 +1,32 @@
+diff --git a/lib/matplotlib/__init__.py b/lib/matplotlib/__init__.py
+index b657a35cf..fd5566b27 100644
+--- a/lib/matplotlib/__init__.py
++++ b/lib/matplotlib/__init__.py
+@@ -129,6 +129,10 @@ __bibtex__ = r"""@Article{Hunter:2007,
+   year      = 2007
+ }"""
+ 
++def _get_version_info():
++    # Get the version from the _version.py setuptools_scm file.
++    return _version.version
++
+ 
+ def __getattr__(name):
+     if name == "__version__":
+@@ -151,6 +155,16 @@ def __getattr__(name):
+     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+ 
+ 
++def _version_info():
++    """
++    Return a tuple of the Matplotlib version components.
++    """
++    version = _get_version_info()
++    version = version.split("+")[0].split(".")  # in case of a build tag.
++    version = tuple(int(p) if p.isdigit() else p for p in version)
++    return version
++
++
+ def _check_versions():
+ 
+     # Quickfix to ensure Microsoft Visual C++ redistributable

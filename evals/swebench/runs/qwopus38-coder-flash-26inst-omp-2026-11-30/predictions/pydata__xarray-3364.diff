@@ -1,0 +1,155 @@
+diff --git a/xarray/core/concat.py b/xarray/core/concat.py
+index ecae2566..737e52d9 100644
+--- a/xarray/core/concat.py
++++ b/xarray/core/concat.py
+@@ -2,7 +2,7 @@ import pandas as pd
+ 
+ from . import dtypes, utils
+ from .alignment import align
+-from .merge import _VALID_COMPAT, unique_variable
++from .merge import _VALID_COMPAT, construct_missing_variable, unique_variable
+ from .variable import IndexVariable, Variable, as_variable
+ from .variable import concat as concat_vars
+ 
+@@ -310,24 +310,43 @@ def _dataset_concat(
+     result_vars = {}
+     if variables_to_merge:
+         to_merge = {var: [] for var in variables_to_merge}
++        present_counts = {var: 0 for var in variables_to_merge}
+ 
+-        for ds in datasets:
+-            absent_merge_vars = variables_to_merge - set(ds.variables)
+-            if absent_merge_vars:
+-                raise ValueError(
+-                    "variables %r are present in some datasets but not others. "
+-                    % absent_merge_vars
+-                )
+-
++        for pos, ds in enumerate(datasets):
+             for var in variables_to_merge:
+-                to_merge[var].append(ds.variables[var])
++                if var in ds.variables:
++                    to_merge[var].append(ds.variables[var])
++                    present_counts[var] += 1
++                else:
++                    # variable is missing from this dataset; create a
++                    # placeholder from the first dataset that has it
++                    reference = next(
++                        other.variables[var]
++                        for other in datasets
++                        if var in other.variables
++                    )
++                    to_merge[var].append(
++                        construct_missing_variable(
++                            var, reference, dim, pos, dims_sizes, fill_value
++                        )
++                    )
+ 
+         for var in variables_to_merge:
+-            result_vars[var] = unique_variable(
+-                var, to_merge[var], compat=compat, equals=equals.get(var, None)
+-            )
+-    else:
+-        result_vars = {}
++            if present_counts[var] == len(datasets):
++                result_vars[var] = unique_variable(
++                    var, to_merge[var], compat=compat, equals=equals.get(var, None)
++                )
++            else:
++                # variable is absent from at least one dataset; `align()` has
++                # already reindexed the present copy to the common coordinate
++                # index, so no equality check is needed. Take the real data
++                # from the first dataset that contains it.
++                present_vars = [
++                    ds.variables[var] for ds in datasets if var in ds.variables
++                ]
++                result_vars[var] = unique_variable(
++                    var, present_vars, compat=compat, equals=True
++                )
+     result_vars.update(dim_coords)
+ 
+     # assign attrs and encoding from first dataset
+@@ -358,21 +377,28 @@ def _dataset_concat(
+     # n.b. this loop preserves variable order, needed for groupby.
+     for k in datasets[0].variables:
+         if k in concat_over:
+-            try:
+-                vars = ensure_common_dims([ds.variables[k] for ds in datasets])
+-            except KeyError:
+-                raise ValueError("%r is not present in all datasets." % k)
++            vars = [ds.variables[k] for ds in datasets if k in ds.variables]
++            if any(isinstance(v, IndexVariable) for v in vars):
++                # index variables (dimension coordinates) are never missing;
++                # keep the original strict behavior (raises if absent)
++                vars = [ds.variables[k] for ds in datasets]
++            else:
++                vars = list(ensure_common_dims(vars))
++                # create placeholders for datasets where this variable is missing,
++                # then concatenate in dataset order; the placeholder must share
++                # the common (expanded) dimensions of the aligned variables
++                reference = vars[0]
++                for pos in range(len(datasets)):
++                    if k not in datasets[pos].variables:
++                        vars.append(
++                            construct_missing_variable(
++                                k, reference, dim, pos, dims_sizes, fill_value
++                            )
++                        )
+             combined = concat_vars(vars, dim, positions)
+             assert isinstance(combined, Variable)
+             result_vars[k] = combined
+-
+     result = Dataset(result_vars, attrs=result_attrs)
+-    absent_coord_names = coord_names - set(result.variables)
+-    if absent_coord_names:
+-        raise ValueError(
+-            "Variables %r are coordinates in some datasets but not others."
+-            % absent_coord_names
+-        )
+     result = result.set_coords(coord_names)
+     result.encoding = result_encoding
+ 
+diff --git a/xarray/core/merge.py b/xarray/core/merge.py
+index 012898ac..ae4c8ab2 100644
+--- a/xarray/core/merge.py
++++ b/xarray/core/merge.py
+@@ -15,6 +15,7 @@ from typing import (
+     Union,
+ )
+ 
++import numpy as np
+ import pandas as pd
+ 
+ from . import dtypes, pdcompat
+@@ -55,6 +56,31 @@ _VALID_COMPAT = Frozen(
+ )
+ 
+ 
++
++def construct_missing_variable(
++    name: Hashable,
++    reference: Variable,
++    dim: Hashable,
++    dim_positions: Sequence[int],
++    dims_sizes: Dict[Hashable, int],
++    fill_value: object = dtypes.NA,
++) -> Variable:
++    """Return a variable filled with `fill_value` for a missing dataset slot.
++
++    The returned variable has the same dimensions and shape as the `reference`
++    variable, which is a variable of the same name from a dataset where it is
++    present. `fill_value` is passed through `dtypes.get_fill_value` when it is
++    `dtypes.NA`, and the resulting dtype is promoted so it can hold the fill
++    value, matching the promotion xarray applies when filling missing values
++    during alignment.
++    """
++    if fill_value is dtypes.NA:
++        fill_value = dtypes.get_fill_value(reference.dtype)
++    dtype, _ = dtypes.maybe_promote(reference.dtype)
++    data = np.full(reference.shape, fill_value, dtype=dtype)
++    return Variable(reference.dims, data, reference._attrs)
++
++
+ def broadcast_dimension_size(variables: List[Variable],) -> Dict[Hashable, int]:
+     """Extract dimension sizes from a dictionary of variables.
+ 

@@ -82,13 +82,13 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 |------|----------|:---------:|:--------:|-----:|
 | **`qwen36`** | omp | 26/26 | local 4/26 | 81 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | **local 6/26** | 476 min |
+| Qwopus3.8-27B-Coder-Flash | omp | 23/26 | local 4/26 | 384 min |
 | `coder-30b` | omp | 25/26 | local 1/26 | 147 min |
 | `qwen3-moe` | omp | 11/26 | local 1/26 | 58 min |
 | `nemotron-30b` | omp | 10/26 | local 1/26 | 126 min |
 | `flint` (oQ8e, bash-only) | omp | 5/26 | local 0/26 | 13 h |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | local 5/26 | 441 min |
 | `qwen36` | opencode | 26/26 | local 5/26; **Docker 9/26 = 34.6 %** (21 scored) | 87 min |
-| Qwopus3.8-27B-Coder-Flash | opencode | 23/26 | unscored | 9–10 h |
 | Qwen3.8-27B | opencode | 22/26 | unscored | 9–10 h |
 
 Qwen3.8-27B resolves the most on the local scorer at six times qwen36's wall (1800 s cap against

@@ -38,7 +38,10 @@ across all 12 ecosystems in the 26-instance test set.**
   patches xarray-3364, pylint-6506 and sphinx-10451 where stock does), and each cell takes
   9–10 h where qwen36's took 87 min at 13 vs 57 tok/s decode
   (`evals/swebench/runs/{qwopus38-27b-coder-flash,qwen38-27b-community}-26inst-sealed-2026-11-02/`;
-  both exports await Docker scoring).
+  both exports await Docker scoring). Under omp the same pair reads 23/26 non-empty and local
+  4/26 for Qwopus against 24/26 and 6/26 for stock (one flip for Qwopus, three for stock, exact
+  McNemar p = 0.63: not separable from sampling noise;
+  `evals/swebench/runs/qwopus38-coder-flash-26inst-omp-2026-11-30/`).
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
   (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
   keeps the tools in that prompt, and the `qwen36` / `qwen36-27b` presets pass

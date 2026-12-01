@@ -1,0 +1,88 @@
+diff --git a/sympy/functions/elementary/exponential.py b/sympy/functions/elementary/exponential.py
+index fbd80fc02..45ef8b793 100644
+--- a/sympy/functions/elementary/exponential.py
++++ b/sympy/functions/elementary/exponential.py
+@@ -448,6 +448,11 @@ def _eval_rewrite_as_cos(self, arg):
+         I = S.ImaginaryUnit
+         return cos(I*arg) + I*cos(I*arg + S.Pi/2)
+ 
++    def _eval_rewrite_as_sinc(self, arg):
++        from sympy.functions.special.bessel import sinc
++        I = S.ImaginaryUnit
++        return sinc(I*arg + S.Pi/2) - I*sinc(I*arg)
++
+     def _eval_rewrite_as_tanh(self, arg):
+         from sympy import tanh
+         return (1 + tanh(arg/2))/(1 - tanh(arg/2))
+diff --git a/sympy/functions/elementary/trigonometric.py b/sympy/functions/elementary/trigonometric.py
+index b2a3f3d6a..05b2b1011 100644
+--- a/sympy/functions/elementary/trigonometric.py
++++ b/sympy/functions/elementary/trigonometric.py
+@@ -13,6 +13,7 @@
+ from sympy.functions.elementary.integers import floor
+ from sympy.functions.elementary.hyperbolic import (acoth, asinh, atanh, cosh,
+     coth, HyperbolicFunction, sinh, tanh)
++from sympy.functions.special.bessel import jn, yn, sinc
+ from sympy.sets.sets import FiniteSet
+ from sympy.utilities.iterables import numbered_symbols
+ from sympy.core.compatibility import range
+@@ -376,6 +377,11 @@ def _eval_rewrite_as_exp(self, arg):
+             arg = arg.func(arg.args[0]).rewrite(exp)
+         return (exp(arg*I) - exp(-arg*I)) / (2*I)
+ 
++    def _eval_rewrite_as_sinc(self, arg):
++        if isinstance(arg, TrigonometricFunction) or isinstance(arg, HyperbolicFunction):
++            arg = arg.func(arg.args[0]).rewrite(sinc)
++        return sinc(I*arg + S.Pi/2) - I*sinc(I*arg)
++
+     def _eval_rewrite_as_Pow(self, arg):
+         if isinstance(arg, log):
+             I = S.ImaginaryUnit
+@@ -669,6 +675,11 @@ def _eval_rewrite_as_exp(self, arg):
+             arg = arg.func(arg.args[0]).rewrite(exp)
+         return (exp(arg*I) + exp(-arg*I)) / 2
+ 
++    def _eval_rewrite_as_sinc(self, arg):
++        if isinstance(arg, TrigonometricFunction) or isinstance(arg, HyperbolicFunction):
++            arg = arg.func(arg.args[0]).rewrite(sinc)
++        return sinc(I*arg) + I*sinc(I*arg + S.Pi/2)
++
+     def _eval_rewrite_as_Pow(self, arg):
+         if isinstance(arg, log):
+             I = S.ImaginaryUnit
+diff --git a/sympy/functions/special/bessel.py b/sympy/functions/special/bessel.py
+index 3f608641d..2782b6152 100644
+--- a/sympy/functions/special/bessel.py
++++ b/sympy/functions/special/bessel.py
+@@ -13,6 +13,7 @@
+ from sympy.functions.elementary.complexes import re, im
+ from sympy.functions.special.gamma_functions import gamma
+ from sympy.functions.special.hyper import hyper
++from sympy.functions.elementary.exponential import exp
+ from sympy.polys.orthopolys import spherical_bessel_fn as fn
+ 
+ 
+@@ -200,6 +201,11 @@ def _eval_rewrite_as_bessely(self, nu, z):
+     def _eval_rewrite_as_jn(self, nu, z):
+         return sqrt(2*z/pi)*jn(nu - S.Half, self.argument)
+ 
++    def _eval_rewrite_as_exp(self, nu, z):
++        if nu.is_zero:
++            return exp(I*z + S.Pi/2) - I*exp(I*z)
++        return self
++
+     def _eval_is_real(self):
+         nu, z = self.args
+         if nu.is_integer and z.is_real:
+@@ -681,6 +687,11 @@ def _eval_rewrite_as_bessely(self, nu, z):
+     def _eval_rewrite_as_yn(self, nu, z):
+         return (-1)**(nu) * yn(-nu - 1, z)
+ 
++    def _eval_rewrite_as_exp(self, nu, z):
++        if not nu.is_zero:
++            return self
++        return exp(I*z + S.Pi/2) - I*exp(I*z)
++
+     def _expand(self, **hints):
+         return _jn(self.order, self.argument)
+ 

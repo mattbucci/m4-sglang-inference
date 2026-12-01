@@ -1,0 +1,39 @@
+diff --git a/changelog/11143.bugfix.rst b/changelog/11143.bugfix.rst
+new file mode 100644
+index 000000000..90146ca97
+--- /dev/null
++++ b/changelog/11143.bugfix.rst
+@@ -0,0 +1,3 @@
++Fixed assertion rewriting failing with `TypeError: argument of type 'int' is not iterable` when the first
++expression of a module is a non-string constant (e.g. a bare `0`) which was then mistaken for the module
++docstring.
+diff --git a/src/_pytest/assertion/rewrite.py b/src/_pytest/assertion/rewrite.py
+index 157903faf..1b357aa85 100644
+--- a/src/_pytest/assertion/rewrite.py
++++ b/src/_pytest/assertion/rewrite.py
+@@ -15,6 +15,7 @@ import tokenize
+ import types
+ from pathlib import Path
+ from pathlib import PurePath
++from ast import get_docstring
+ from typing import Callable
+ from typing import Dict
+ from typing import IO
+@@ -665,7 +666,7 @@ class AssertionRewriter(ast.NodeVisitor):
+ 
+         # We'll insert some special imports at the top of the module, but after any
+         # docstrings and __future__ imports, so first figure out where that is.
+-        doc = getattr(mod, "docstring", None)
++        doc = get_docstring(mod, clean=False)
+         expect_docstring = doc is None
+         if doc is not None and self.is_rewrite_disabled(doc):
+             return
+@@ -678,7 +679,7 @@ class AssertionRewriter(ast.NodeVisitor):
+                 and isinstance(item.value, ast.Constant)
+             ):
+                 doc = item.value.value
+-                if self.is_rewrite_disabled(doc):
++                if isinstance(doc, str) and self.is_rewrite_disabled(doc):
+                     return
+                 expect_docstring = False
+             elif (

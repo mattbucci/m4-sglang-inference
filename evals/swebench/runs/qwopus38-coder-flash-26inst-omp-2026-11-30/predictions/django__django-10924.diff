@@ -1,0 +1,39 @@
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index a977256525..1016d461a2 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1078,6 +1078,8 @@ class MultiValueField(Field):
+ class FilePathField(ChoiceField):
+     def __init__(self, path, *, match=None, recursive=False, allow_files=True,
+                  allow_folders=False, **kwargs):
++        if callable(path):
++            path = path()
+         self.path, self.match, self.recursive = path, match, recursive
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         super().__init__(choices=(), **kwargs)
+diff --git a/docs/ref/models/fields.txt b/docs/ref/models/fields.txt
+index e352e8b007..3e26e0a9ed 100644
+--- a/docs/ref/models/fields.txt
++++ b/docs/ref/models/fields.txt
+@@ -867,6 +867,7 @@ directory on the filesystem. Has three special arguments, of which the first is
+ 
+     Required. The absolute filesystem path to a directory from which this
+     :class:`FilePathField` should get its choices. Example: ``"/home/images"``.
++    Optionally, it may be a callable that will be evaluated to return the path.
+ 
+ .. attribute:: FilePathField.match
+ 
+diff --git a/docs/releases/3.0.txt b/docs/releases/3.0.txt
+index b78d4bd6ab..8f8885a6b4 100644
+--- a/docs/releases/3.0.txt
++++ b/docs/releases/3.0.txt
+@@ -188,6 +188,9 @@ Migrations
+ 
+ * ...
+ 
++* :class:`~django.db.models.FilePathField` now allows its ``path`` argument to
++  be a callable that will be evaluated to return the path.
++
+ Models
+ ~~~~~~
+ 

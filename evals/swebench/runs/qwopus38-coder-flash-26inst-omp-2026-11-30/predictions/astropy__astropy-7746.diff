@@ -1,0 +1,144 @@
+diff --git a/astropy/wcs/src/astropy_wcs.c b/astropy/wcs/src/astropy_wcs.c
+index 080598f7d..b54b21e68 100644
+--- a/astropy/wcs/src/astropy_wcs.c
++++ b/astropy/wcs/src/astropy_wcs.c
+@@ -242,6 +242,13 @@ Wcs_all_pix2world(
+ 
+   /* Make the call */
+   Py_BEGIN_ALLOW_THREADS
++  /* If ncoord is zero, wcslib would fail with an
++     InconsistentAxisTypesError. Short-circuit to
++     an empty result. */
++  if (PyArray_DIM(pixcrd, 0) == 0) {
++    status = 0;
++    goto exit;
++  }
+   preoffset_array(pixcrd, origin);
+   wcsprm_python2c(self->x.wcs);
+   status = pipeline_all_pixel2world(&self->x,
+@@ -319,7 +326,10 @@ Wcs_p4_pix2foc(
+   }
+ 
+   Py_BEGIN_ALLOW_THREADS
+-  preoffset_array(pixcrd, origin);
++  if (PyArray_DIM(pixcrd, 0) == 0) {
++    status = 0;
++    goto exit;
++  }
+   status = p4_pix2foc(2, (void *)self->x.cpdis,
+                       (unsigned int)PyArray_DIM(pixcrd, 0),
+                       (double*)PyArray_DATA(pixcrd),
+@@ -387,7 +397,10 @@ Wcs_det2im(
+   }
+ 
+   Py_BEGIN_ALLOW_THREADS
+-  preoffset_array(detcrd, origin);
++  if (PyArray_DIM(detcrd, 0) == 0) {
++    status = 0;
++    goto exit;
++  }
+   status = p4_pix2foc(2, (void *)self->x.det2im,
+                       (unsigned int)PyArray_DIM(detcrd, 0),
+                       (double*)PyArray_DATA(detcrd),
+@@ -449,6 +462,10 @@ Wcs_pix2foc(
+   }
+ 
+   Py_BEGIN_ALLOW_THREADS
++  if (PyArray_DIM(pixcrd, 0) == 0) {
++    status = 0;
++    goto _exit;
++  }
+   preoffset_array(pixcrd, origin);
+   status = pipeline_pix2foc(&self->x,
+                             (unsigned int)PyArray_DIM(pixcrd, 0),
+diff --git a/astropy/wcs/src/pipeline.c b/astropy/wcs/src/pipeline.c
+index 8dee785bd..67eab1337 100644
+--- a/astropy/wcs/src/pipeline.c
++++ b/astropy/wcs/src/pipeline.c
+@@ -82,6 +82,13 @@ pipeline_all_pixel2world(
+     return WCSERR_NULL_POINTER;
+   }
+ 
++  /* If ncoord is zero, wcslib would fail with an
++     InconsistentAxisTypesError. Short-circuit to
++     an empty result. */
++  if (ncoord == 0) {
++    return 0;
++  }
++
+   err = &(pipeline->err);
+ 
+   has_det2im = pipeline->det2im[0] != NULL || pipeline->det2im[1] != NULL;
+diff --git a/astropy/wcs/src/wcslib_wrap.c b/astropy/wcs/src/wcslib_wrap.c
+index 1d7841ca1..9970723f6 100644
+--- a/astropy/wcs/src/wcslib_wrap.c
++++ b/astropy/wcs/src/wcslib_wrap.c
+@@ -1262,6 +1262,13 @@ PyWcsprm_p2s(
+   Py_BEGIN_ALLOW_THREADS
+   ncoord = PyArray_DIM(pixcrd, 0);
+   nelem = PyArray_DIM(pixcrd, 1);
++  /* If ncoord is zero, wcslib would fail with an
++     InconsistentAxisTypesError. Short-circuit to
++     an empty result. */
++  if (ncoord == 0) {
++    status = 0;
++    goto exit;
++  }
+   preoffset_array(pixcrd, origin);
+   wcsprm_python2c(&self->x);
+   status = wcsp2s(
+@@ -1405,6 +1412,13 @@ PyWcsprm_s2p(
+   Py_BEGIN_ALLOW_THREADS
+   ncoord = (int)PyArray_DIM(world, 0);
+   nelem = (int)PyArray_DIM(world, 1);
++  /* If ncoord is zero, wcslib would fail with an
++     InconsistentAxisTypesError. Short-circuit to
++     an empty result. */
++  if (ncoord == 0) {
++    status = 0;
++    goto exit;
++  }
+   /* preoffset_array(world, origin); */
+   wcsprm_python2c(&self->x);
+   status = wcss2p(
+diff --git a/astropy/wcs/wcs.py b/astropy/wcs/wcs.py
+index d3a06f2b3..b4b862ca8 100644
+--- a/astropy/wcs/wcs.py
++++ b/astropy/wcs/wcs.py
+@@ -1147,6 +1147,10 @@ reduce these to 2 dimensions using the naxis kwarg.
+         return keywords
+ 
+     def _denormalize_sky(self, sky):
++        if sky.shape[0] == 0:
++            # Nothing to denormalize; short-circuit so that the
++            # output shape is still correct for empty input.
++            return np.zeros((0, self.wcs.naxis))
+         if self.wcs.lngtyp != 'RA':
+             raise ValueError(
+                 "WCS does not have longitude type of 'RA', therefore " +
+@@ -1177,6 +1181,10 @@ reduce these to 2 dimensions using the naxis kwarg.
+             return out
+ 
+     def _normalize_sky(self, sky):
++        if sky.shape[0] == 0:
++            # Nothing to normalize; short-circuit so that the
++            # output shape is still correct for empty input.
++            return np.zeros((0, 2))
+         if self.wcs.lngtyp != 'RA':
+             raise ValueError(
+                 "WCS does not have longitude type of 'RA', therefore " +
+@@ -1623,6 +1631,14 @@ reduce these to 2 dimensions using the naxis kwarg.
+         # #            INITIALIZE ITERATIVE PROCESS:                ##
+         # ############################################################
+ 
++        # If the input contains no coordinates, there is nothing to
++        # do: return an empty array of the appropriate shape. This
++        # avoids calling the inverse transformation with an empty
++        # array, which fails in numpy (< 1.10) or in the C-level
++        # transformation.
++        if world.shape[0] == 0:
++            return np.zeros(world.shape)
++
+         # initial approximation (linear WCS based only)
+         pix0 = self.wcs_world2pix(world, origin)
+ 

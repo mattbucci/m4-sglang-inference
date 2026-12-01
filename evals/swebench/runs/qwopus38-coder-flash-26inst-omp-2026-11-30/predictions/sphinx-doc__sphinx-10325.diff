@@ -1,0 +1,94 @@
+diff --git a/CHANGES b/CHANGES
+index d0b6bc4f4..67ec6d472 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -61,6 +61,10 @@ Features added
+ * #10028: Removed internal usages of JavaScript frameworks (jQuery and
+   underscore.js) and modernised ``doctools.js`` and ``searchtools.js`` to
+   EMCAScript 2018.
++* #10325: autodoc: The ``:inherited-members:`` option of ``automodule``,
++  ``autoclass`` and ``autoexception`` directives accepts a list of ancestor
++  class names.  The members from the specified ancestor classes (and their
++  super classes) will be ignored.
+ 
+ Bugs fixed
+ ----------
+diff --git a/doc/usage/extensions/autodoc.rst b/doc/usage/extensions/autodoc.rst
+index e3d551dd4..1624b5721 100644
+--- a/doc/usage/extensions/autodoc.rst
++++ b/doc/usage/extensions/autodoc.rst
+@@ -252,14 +252,15 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+      This can be combined with ``undoc-members`` to document *all* available
+      members of the class or module.
+ 
+-     It can take an ancestor class not to document inherited members from it.
+-     By default, members of ``object`` class are not documented.  To show them
+-     all, give ``None`` to the option.
++     It can take one or more ancestor class names (comma-separated) not to
++     document inherited members from them.  By default, members of ``object``
++     class are not documented.  To show them all, give ``None`` to the option.
+ 
+      For example; If your class ``Foo`` is derived from ``list`` class and
+      you don't want to document ``list.__len__()``, you should specify a
+      option ``:inherited-members: list`` to avoid special members of list
+-     class.
++     class.  If you want to ignore ``list`` and ``tuple`` at the same time,
++     you can give ``:inherited-members: list, tuple``.
+ 
+      Another example; If your class Foo has ``__str__`` special method and
+      autodoc directive has both ``inherited-members`` and ``special-members``,
+@@ -275,6 +276,10 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+ 
+         It takes an ancestor class name as an argument.
+ 
++     .. versionchanged:: 5.0
++
++        It accepts a list of ancestor class names.
++
+    * It's possible to override the signature for explicitly documented callable
+      objects (functions, methods, classes) with the regular syntax that will
+      override the signature gained from introspection::
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..2ed775cac 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -113,8 +113,10 @@ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+     """Used to convert the :members: option to auto directives."""
+     if arg in (None, True):
+         return 'object'
++    elif arg is False:
++        return None
+     else:
+-        return arg
++        return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -681,8 +683,26 @@ class Documenter:
+         """
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
++                if self.options.inherited_members in (False, None):
++                    return False
++
++                # collect all ancestors of the specified super class(es)
++                if isinstance(self.options.inherited_members, str):
++                    if self.options.inherited_members == 'object':
++                        exclude_ancestors = [object]
++                    else:
++                        exclude_ancestors = [cls for cls in self.object.__mro__
++                                            if cls.__name__ == self.options.inherited_members]
++                else:
++                    exclude_ancestors = []
++                    for cls in self.object.__mro__:
++                        if cls.__name__ in self.options.inherited_members and cls != self.object:
++                            exclude_ancestors.append(cls)
++
++                # skip the specified ancestors *and* the ancestors above them (MRO
++                # is linear; everything after the first matched ancestor is ignored)
+                 for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
++                    if cls in exclude_ancestors:
+                         # given member is a member of specified *super class*
+                         return True
+                     elif name in cls.__dict__:
