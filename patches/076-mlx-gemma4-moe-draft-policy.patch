@@ -1,0 +1,65 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 4f4f070..221e7e7 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -57,6 +57,22 @@ QWEN27B_STEP_MS = {
+ QWEN27B_RUN_RATES = (0.85, 0.70, 0.50, 0.40, 0.30, 0.25, 0.18, 0.13)
+ 
+ 
++# gemma-4-26b-a4b-it-4bit (MoE) with Google's assistant draft, early
++# submission on: ms per drafting step by verify rows, proposal included
++# (benchmarks/perf/2026-12-01/moe-step/gemma4-rows-k*.json: decode time over
++# forwards). A verify row costs two thirds of a plain step, so a draft pays
++# only above that acceptance.
++GEMMA4_MOE_STEP_MS = {
++    957: {1: 14.9, 2: 24.8, 3: 34.6},
++    7599: {1: 15.8, 2: 26.0, 3: 36.1},
++    27840: {1: 18.5, 2: 32.0, 3: 44.9},
++}
++# The prior is the acceptance of text the assistant follows well (code, 0.8 and
++# up), so a request starts out drafting and stops when its own acceptance says
++# so: starting from a low prior costs 16 undrafted steps per probe to recover.
++GEMMA4_MOE_RUN_RATES = (0.80, 0.72)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -213,3 +229,12 @@ def qwen27b_policy(max_drafts: int) -> DraftPolicy:
+         cost=CostTable(QWEN27B_STEP_MS, 0.0),
+         prior=conditional_rates(QWEN27B_RUN_RATES),
+     )
++
++
++def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(GEMMA4_MOE_STEP_MS, 0.0),
++        prior=conditional_rates(GEMMA4_MOE_RUN_RATES),
++        probe_every=8,
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 8ce249a..7091887 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -3177,6 +3177,20 @@ class MlxModelRunner:
+             self._dspark_drafts,
+             *self._mtp_kv_layers,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            if getattr(language_model.config, "enable_moe_block", False):
++                from sglang.srt.hardware_backend.mlx.dspark_policy import gemma4_moe_policy
++
++                self._dspark_policy = gemma4_moe_policy(self._dspark_drafts)
++                logger.info(
++                    "MLX Gemma assistant adaptive draft count: 0 to %d per step "
++                    "(Gemma 4 MoE step costs)",
++                    self._dspark_drafts,
++                )
++            else:
++                logger.warning(
++                    "SGLANG_MLX_DSPARK_ADAPTIVE ignored: no step costs for this Gemma target"
++                )
+ 
+     def _load_qwen_mtp(self, draft_dir: str) -> None:
+         """The multi-token-prediction head of a Qwen3.5-family checkpoint

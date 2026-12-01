@@ -170,6 +170,9 @@ apply_preset() {
             # a verify row costs this MoE more of its 16 ms step than it costs
             # the dense 31B, so the gain is 64 -> 71 tok/s on prose, 78 on code,
             # and two drafts lose on prose. DSPARK_DRAFT= (empty) runs without.
+            # SGLANG_MLX_DSPARK_ADAPTIVE=1 SGLANG_MLX_DSPARK_DRAFTS=2 (patch 076, off by
+            # default) picks 0 to 2 drafts per step from the request's acceptance:
+            # ahead on long replies, 2 to 3 % behind on short greedy ones.
             if [[ "$MODEL" == "mlx-community/gemma-4-26b-a4b-it-4bit" ]]; then
                 DSPARK_DRAFT="${DSPARK_DRAFT-google/gemma-4-26B-A4B-it-assistant}"
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-1}"

@@ -23,7 +23,7 @@ construction; the text hashes of every pair of arms are equal.
 
 Cold prefill of 7,599 tokens over eight boots per arm (`gemma4_cold_prefill_ab.sh`, `gemma4-cold-prefill.txt`): 11.96 s
 with one submission, 11.92 s with five parts. At 7.6K the draft arm is slower than the no-draft arm with five parts
-(60.9 against 62.8): the preset's draft pays at short depth and not at this one.
+(60.9 against 62.8): that prompt's drafts are kept 61 % of the time (next section but one).
 
 ## inkling2 (`inkling2_parts_ab.sh`, `dspark_depth_decode.py`; `gates_and_arms.sh`, `concurrent_decode_probe.py`)
 
@@ -41,6 +41,36 @@ First token at 7.7K: 17.2 and 18.7 s with one submission, 17.5 and 18.5 s with f
 
 31.8 and 31.3 tok/s with one submission, 31.4 and 32.0 with five parts at 948 prompt tokens: no difference, so the
 `qwen36-27b` preset keeps the single submission.
+
+## gemma4 draft count by acceptance (patch 076; `gemma4_rows_cost.sh`, `gemma4_adaptive_ab.sh`)
+
+The 7.6K prompt is not slower with the draft because of depth: its drafts are kept 61 % of the time, against 98 % on the
+1K and 28K prompts. Step cost by verify rows, proposal included (`gemma4-rows-k*.json`, decode time over forwards):
+
+| Prompt tokens | 1 row | 2 rows | 3 rows |
+|---|---:|---:|---:|
+| 957 | 14.9 ms | 24.8 | 34.6 |
+| 7,599 | 15.8 | 26.0 | 36.1 |
+| 27,840 | 18.5 | 32.0 | 44.9 |
+
+A verify row costs two thirds of a plain step, so one draft pays above about 65 % acceptance (73 % at 28K).
+`SGLANG_MLX_DSPARK_ADAPTIVE=1 SGLANG_MLX_DSPARK_DRAFTS=2` picks 0 to 2 drafts per step from these costs and the
+request's own acceptance. Greedy unless marked, tok/s, means over the boots listed:
+
+| Arm (boots) | Prose | Code | Prose, sampled | Code, sampled | 957 | 7,599 | 27,840 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| No draft (2) | 73.6 | 73.6 | 71.1 | 70.8 | 67.1 | 63.2 | 54.6 |
+| One draft, the preset default (4) | 76.5 | 84.4 | 71.7 | 79.8 | 79.4 | 62.0 | 61.7 |
+| Adaptive, prior 0.80 / 0.72 (2), as shipped | 74.2 | 83.0 | 71.1 | 80.0 | 84.9 | 76.1 | 64.0 |
+| Adaptive, prior 0.80 / 0.68 (2) | 74.9 | 83.0 | 71.6 | 78.8 | 84.1 | 71.0 | 63.9 |
+| Adaptive, prior 0.61 / 0.40 (2) | 74.4 | 81.4 | 71.6 | 78.6 | 77.1 | 68.1 | 54.4 |
+
+Prose and code are six 256-token replies to short prompts (`draft_mix_decode.py`); the three depth columns are one
+256-token reply each (`decode_ab.py`). The adaptive arm wins where a reply's acceptance is far from the default's
+assumption (+6.9 % at 957, +22.7 % at 7,599, +3.7 % at 27,840) and loses 1.7 to 3.0 % on the short greedy mix, so it
+ships opt-in and the preset keeps one fixed draft. A prior below the break-even point (last row) starts every request
+undrafted and takes 16 steps per probe to recover. The adaptive arms of the last two rounds ran after their fixed arm
+in both rounds, not mirrored.
 
 ## nemotron-30b (`nemotron_parts_ab.sh`)
 

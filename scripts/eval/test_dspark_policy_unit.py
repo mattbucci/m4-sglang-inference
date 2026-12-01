@@ -25,6 +25,7 @@ from sglang.srt.hardware_backend.mlx.dspark_policy import (  # noqa: E402
     CostTable,
     DraftPolicy,
     conditional_rates,
+    gemma4_moe_policy,
     inkling2_policy,
 )
 
@@ -136,6 +137,37 @@ class Choice(unittest.TestCase):
         self.assertEqual(p.choose("b", depth=1024), 3)
         p.forget("a")
         self.assertEqual(p.choose("a", depth=1024), 3)
+
+
+class GemmaMoe(unittest.TestCase):
+    """Gemma 4 MoE: a verify row costs two thirds of a plain step."""
+
+    def test_starts_drafting(self):
+        p = gemma4_moe_policy(2)
+        self.assertGreaterEqual(p.choose("r", depth=1000), 1)
+
+    def test_low_acceptance_stops_and_probes(self):
+        p = gemma4_moe_policy(2)
+        feed(p, "r", (0.4, 0.4), steps=60, drafted=1)
+        picks = [p.choose("r", depth=8000) for _ in range(16)]
+        self.assertEqual(picks.count(0), 14)
+        self.assertEqual(picks.count(1), 2)
+
+    def test_high_acceptance_takes_two(self):
+        p = gemma4_moe_policy(2)
+        feed(p, "r", (0.98, 0.95), steps=60, drafted=2)
+        for depth in (1000, 8000, 28000):
+            self.assertEqual(p.choose("r", depth=depth), 2)
+
+    def test_prose_acceptance_takes_one(self):
+        p = gemma4_moe_policy(2)
+        feed(p, "r", (0.78, 0.5), steps=200, drafted=2)
+        self.assertEqual(p.choose("r", depth=1000), 1)
+
+    def test_one_draft_cap(self):
+        p = gemma4_moe_policy(1)
+        feed(p, "r", (0.98,), steps=60, drafted=1)
+        self.assertEqual(p.choose("r", depth=1000), 1)
 
 
 class Observe(unittest.TestCase):
