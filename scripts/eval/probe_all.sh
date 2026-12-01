@@ -17,6 +17,7 @@
 #   - gemma4 / gemma4-31b:                  codegen + thinking + vision + video
 #   - nemotron-30b:                         codegen + thinking (text-only Mamba2+Attn+MoE)
 #   - nemotron-omni:                        codegen + vision + video + thinking (patch 017 aligns multi-image token/feature counts)
+#   - gemma4 / gemma4-31b / qwen36 / qwen36-27b: sessions (four conversations keep their prefix cache)
 #   - every preset:                         defaults (what a client that sends no temperature gets)
 #
 # Output: JSON-per-preset under benchmarks/quality/probe-trio/<preset>.json with
@@ -51,14 +52,14 @@ probes_for() {
         coder-30b)         echo "codegen" ;;
         coder-next)        echo "codegen" ;;
         devstral)          echo "codegen vision video" ;;  # Mistral-Small-3.1 supports multi-image
-        gemma4)            echo "codegen thinking vision video" ;;
-        gemma4-31b)        echo "codegen thinking vision video" ;;
+        gemma4)            echo "codegen thinking vision video sessions" ;;
+        gemma4-31b)        echo "codegen thinking vision video sessions" ;;
         qwen3-moe)         echo "codegen" ;;   # --no-thinking in evals
         qwen3-32b)         echo "codegen" ;;   # --no-thinking in evals
         qwen35)            echo "codegen vision video" ;;  # thinking skipped — known greedy loop
         qwen35-9b-8bit)    echo "codegen vision video" ;;
-        qwen36)            echo "codegen vision video thinking" ;;
-        qwen36-27b)        echo "codegen vision video thinking" ;;
+        qwen36)            echo "codegen vision video thinking sessions" ;;
+        qwen36-27b)        echo "codegen vision video thinking sessions" ;;
         nemotron-30b)      echo "codegen thinking" ;;
         flint)             echo "codegen thinking" ;;   # text-only MoE; reasons when it decides to
         nemotron-omni)     echo "codegen vision video thinking" ;;  # patch 017 enables multi-image

@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--concurrent", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
+    ap.add_argument("--gate", action="store_true",
+                    help="print a VERDICT line and exit 1 unless follow-ups keep their cache")
     a = ap.parse_args()
     with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/v1/models", timeout=30) as r:
         model = json.load(r)["data"][0]["id"]
@@ -111,6 +113,14 @@ def main():
     if a.out:
         with open(a.out, "w") as fh:
             json.dump(out, fh, indent=1)
+    if a.gate:
+        # A follow-up that kept its history pays its new tokens only; one that
+        # lost it pays the document again, about the opening turn's time.
+        kept = bool(follow) and out["followup_ttft_max_s"] <= 0.25 * out["opening_ttft_mean_s"]
+        verdict = "STRONG" if kept and out["code_words_ok"] else "WEAK"
+        print(f"VERDICT: {verdict} ({a.sessions} conversations, worst follow-up {out['followup_ttft_max_s']} s, "
+              f"opening {out['opening_ttft_mean_s']} s, code words {'ok' if out['code_words_ok'] else 'wrong'})")
+        raise SystemExit(0 if verdict == "STRONG" else 1)
 
 
 if __name__ == "__main__":
