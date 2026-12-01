@@ -1,0 +1,369 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+index 32b8da5..f7f3950 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+@@ -23,11 +23,30 @@ thinking block skips its reference visits and keeps the first pass's state
+ instead; the next forward that needs a guided row runs the reference visits
+ over the kept rows and its own in one block, so a thinking token costs what it
+ costs without LoopCD.
++
++Options of the logit mode: a fixed strength (``adaptive=False``: ``w = w_max``
++on every guided row) and a plausibility cutoff (Yu et al., arXiv:2609.24196,
++after Li et al. 2023: a token under ``alpha`` times the final pass's largest
++probability is masked out of a guided row).
++
++LoopCD-Hidden (``patch_inkling2_loopcd_hidden``) contrasts ahead of the coda,
++
++    h' = h_R + w (h_R - h_1),    w = strength (0.25 by default),
++
++on the hidden state and on the block states the loop core wrote (the coda and
++the readout attend over them), in float32. The coda, the readout and the LM
++head run once: no reference visits and no cache entries for them. The weight
++is fixed (there is no unguided distribution to read a margin from) and per
++row: rows in a thinking block keep ``w = 0``, which leaves them bit for bit
++the stock model's. Every row of every forward is contrasted, prompt rows
++included, so a position's coda cache is the same whether it was prefilled or
++decoded. The design follows the R9700 rig's port (its patch 153).
+ """
+ 
+ from __future__ import annotations
+ 
+ import logging
++import math
+ from types import SimpleNamespace
+ from typing import Any
+ 
+@@ -37,6 +56,8 @@ logger = logging.getLogger(__name__)
+ 
+ # oMLX's setting for Inkling 2 Mini, from the paper's author.
+ MAX_STRENGTH = 0.5
++# LoopCD-Hidden's fixed strength (the R9700 port's default).
++HIDDEN_STRENGTH = 0.25
+ # Inkling's control alphabet starts here; <|content_thinking|> opens a thinking block.
+ FIRST_CONTROL_TOKEN = 199_998
+ THINKING_TOKEN = 200_008
+@@ -123,26 +144,183 @@ def guide(
+     thinking: mx.array | None,
+     *,
+     strength: float = MAX_STRENGTH,
++    adaptive: bool = True,
++    alpha: float = 0.0,
+     first_control: int = FIRST_CONTROL_TOKEN,
+ ) -> mx.array:
+-    """LoopCD-Logits with the adaptive rule. ``final`` and ``reference`` are float32
+-    logits ``[..., vocab]``. ``thinking`` (``[...]`` bool, or None to guide every
+-    position and token) switches the guide off inside thinking blocks and keeps
+-    control-token probabilities."""
+-    weight = strength * (1.0 - _top_two_margin(final))
++    """LoopCD-Logits. ``final`` and ``reference`` are float32 logits ``[..., vocab]``.
++    ``thinking`` (``[...]`` bool, or None to guide every position and token)
++    switches the guide off inside thinking blocks and keeps control-token
++    probabilities. ``adaptive`` scales the strength by one minus the final pass's
++    top-two probability margin; ``alpha`` masks the tokens of a guided row whose
++    final-pass probability is under alpha times the row's largest."""
++    weight = strength * (1.0 - _top_two_margin(final)) if adaptive else strength
++    implausible = None
++    if alpha > 0:
++        implausible = final < mx.max(final, axis=-1, keepdims=True) + math.log(alpha)
+     if thinking is None:
+-        return final + weight * (final - reference)
+-    weight = mx.where(thinking[..., None], 0.0, weight)
++        guided = final + weight * (final - reference)
++        return guided if implausible is None else mx.where(implausible, -mx.inf, guided)
++    thinking = thinking[..., None]
++    if implausible is not None:
++        # A row whose plausible tokens are all control tokens has nothing to guide.
++        thinking = thinking | mx.all(implausible[..., :first_control], axis=-1, keepdims=True)
++    weight = mx.where(thinking, 0.0, weight)
+     guided = final + weight * (final - reference)
++    if implausible is not None:
++        guided = mx.where(implausible & ~thinking, -mx.inf, guided)
+     return _keep_control_probabilities(final, guided, first_control)
+ 
+ 
++def contrast_hidden(
++    hidden: mx.array, blocks: mx.array, first_hidden: mx.array, first_blocks: mx.array, weight: mx.array
++) -> tuple[mx.array, mx.array]:
++    """LoopCD-Hidden: the final pass's hidden state ``[B, T, D]`` and block states
++    ``[N, B, T, D]`` pushed away from the first pass's, ``x' = x_R + w (x_R - x_1)``
++    in float32 with one weight per row (``[B, T]``). Block states both passes
++    share (the prelude's) come out as they went in, and so does a row of weight 0."""
++    weight = weight.astype(mx.float32)[..., None]
++
++    def push(final, first, w):
++        x = final.astype(mx.float32)
++        return (x + w * (x - first.astype(mx.float32))).astype(final.dtype)
++
++    return push(hidden, first_hidden, weight), push(blocks, first_blocks, weight[None])
++
++
++def _check_loop(language_model: Any, lm_base: type, attrs: dict) -> None:
++    """Swap the language model's class for one with ``attrs``; the patched loop must
++    reproduce mlx-lm's hidden states bit for bit, or the swap is undone and this raises."""
++    probe = mx.array([[1, 2, 3]], dtype=mx.int32)
++    stock = language_model(probe)
++    mx.eval(stock)
++    language_model.__class__ = type(lm_base.__name__, (lm_base,), attrs)
++    patched = language_model(probe)
++    mx.eval(patched)
++    if not bool(mx.array_equal(stock, patched).item()):
++        language_model.__class__ = lm_base
++        raise RuntimeError(
++            "LoopCD: the patched loop does not reproduce mlx-lm's hidden states; "
++            "TextModel._run_loop has changed, update inkling2_loopcd.py"
++        )
++
++
++def patch_inkling2_loopcd_hidden(
++    model: Any,
++    *,
++    guide_thinking: bool = False,
++    strength: float = HIDDEN_STRENGTH,
++    first_control: int = FIRST_CONTROL_TOKEN,
++    thinking_token: int = THINKING_TOKEN,
++) -> bool:
++    """Install LoopCD-Hidden on an mlx-lm Inkling 2 model. Returns False for a model
++    with fewer than two passes or no coda. With thinking excluded a request's cache
++    list ends with a :class:`ThinkingEntry` (flags only); otherwise the list is the
++    stock one."""
++    from mlx_lm.models.inkling2.layers import unweighted_rms_norm
++
++    language_model = model.model.language_model
++    args = language_model.args
++    if getattr(type(model), "_sglang_loopcd", False):
++        return True
++    if args.loop_config is None or args.loop_config["num_passes"] < 2:
++        return False
++    core = args.loop_core
++    if len(language_model.layers) - core.stop < 1:
++        return False
++    lm_base, model_base = type(language_model), type(model)
++    # The forward in progress: each row's contrast weight ([B, T]), None for the stock loop.
++    newest: dict[str, Any] = {"weight": None}
++
++    def _run_loop(self, hidden_states, cache, conv_mask):
++        caches = iter(cache)
++
++        def run(layers, hidden_states, block_states, bank=None):
++            for i, layer in enumerate(layers):
++                messages = None if bank is None else self.message_input(bank, i)
++                hidden_states, block_states = layer(
++                    hidden_states,
++                    block_states,
++                    cache=next(caches),
++                    conv_mask=conv_mask,
++                    messages=messages,
++                )
++            return hidden_states, block_states
++
++        prelude = run(self.layers[: core.start], hidden_states, None)
++        hidden_states, block_states = prelude
++        first_pass = None
++        for loop_pass in range(self.args.loop_config["num_passes"]):
++            bank = None
++            if loop_pass > 0:
++                bank = (
++                    block_states[prelude[1].shape[0] + 1 :],
++                    unweighted_rms_norm(hidden_states.astype(mx.float32)),
++                )
++                hidden_states, block_states = prelude
++            hidden_states, block_states = run(
++                self.layers[core.start : core.stop], hidden_states, block_states, bank
++            )
++            if loop_pass == 0:
++                first_pass = (hidden_states, block_states)
++        if newest["weight"] is not None:
++            hidden_states, block_states = contrast_hidden(
++                hidden_states, block_states, *first_pass, newest["weight"]
++            )
++        return run(self.layers[core.stop :], hidden_states, block_states)
++
++    def call(self, inputs, cache=None, **kwargs):
++        """The stock call with the loop's state contrasted ahead of the coda."""
++        if self.sharding_group is not None:
++            raise RuntimeError("LoopCD does not support a sharded LM head")
++        entry = cache[-1] if cache is not None and isinstance(cache[-1], ThinkingEntry) else None
++        if guide_thinking:
++            weight = mx.full(inputs.shape, strength, dtype=mx.float32)
++        else:
++            # Token values decide the weights, so they are read here: a chained
++            # step's input is evaluated before its graph is built.
++            token_rows = inputs.tolist()
++            held = entry.slots[0] if entry is not None else None
++            before = [f[-1] for f in held] if held else [False] * len(token_rows)
++            flags = tuple(
++                scan_thinking(r, b, first_control=first_control, thinking_token=thinking_token)
++                for r, b in zip(token_rows, before)
++            )
++            if entry is not None:
++                entry.slots[0] = flags
++            # Rows that all lie in a thinking block take the stock loop.
++            weight = None
++            if not all(all(f) for f in flags):
++                weight = mx.array([[0.0 if t else strength for t in f] for f in flags], dtype=mx.float32)
++        newest["weight"] = weight if strength else None
++        try:
++            return model_base.__call__(self, inputs, cache=cache[:-1] if entry is not None else cache, **kwargs)
++        finally:
++            newest["weight"] = None
++
++    def make_cache(self):
++        caches = model_base.make_cache(self)
++        if not guide_thinking:
++            caches.append(ThinkingEntry())
++        return caches
++
++    _check_loop(language_model, lm_base, {"_run_loop": _run_loop})
++    model.__class__ = type(
++        model_base.__name__,
++        (model_base,),
++        {"__call__": call, "make_cache": make_cache, "_sglang_loopcd": True},
++    )
++    return True
++
++
+ def patch_inkling2_loopcd(
+     model: Any,
+     *,
+     guide_thinking: bool = False,
+     lazy: bool = True,
+     strength: float = MAX_STRENGTH,
++    adaptive: bool = True,
++    alpha: float = 0.0,
+     first_control: int = FIRST_CONTROL_TOKEN,
+     thinking_token: int = THINKING_TOKEN,
+ ) -> bool:
+@@ -284,7 +462,10 @@ def patch_inkling2_loopcd(
+         thinking = None
+         if flags is not None:
+             thinking = mx.array([f[-1:] if last_only else f for f in flags])
+-        return guide(final, reference_logits, thinking, strength=strength, first_control=first_control)
++        return guide(
++            final, reference_logits, thinking,
++            strength=strength, adaptive=adaptive, alpha=alpha, first_control=first_control,
++        )
+ 
+     def make_cache(self):
+         window = self.args.text.sliding_window_size
+@@ -304,26 +485,14 @@ def patch_inkling2_loopcd(
+             caches.append(ThinkingEntry())
+         return caches
+ 
+-    probe = mx.array([[1, 2, 3]], dtype=mx.int32)
+-    stock = language_model(probe)
+-    mx.eval(stock)
+-    language_model.__class__ = type(
+-        lm_base.__name__,
+-        (lm_base,),
+-        {
+-            "_run_loop": _run_loop,
+-            "loopcd_num_visits": len(language_model.layer_visits) + num_reference,
+-        },
+-    )
+-    patched = language_model(probe)
+-    mx.eval(patched)
+-    newest["reference"] = None
+-    if not bool(mx.array_equal(stock, patched).item()):
+-        language_model.__class__ = lm_base
+-        raise RuntimeError(
+-            "LoopCD: the patched loop does not reproduce mlx-lm's hidden states; "
+-            "TextModel._run_loop has changed, update inkling2_loopcd.py"
++    try:
++        _check_loop(
++            language_model,
++            lm_base,
++            {"_run_loop": _run_loop, "loopcd_num_visits": len(language_model.layer_visits) + num_reference},
+         )
++    finally:
++        newest["reference"] = None
+     model.__class__ = type(
+         model_base.__name__,
+         (model_base,),
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 4ff7275..78057c9 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -640,14 +640,19 @@ class MlxModelRunner:
+         return False
+ 
+     def _maybe_patch_inkling2_loopcd(self) -> None:
+-        """LoopCD-Logits (arXiv:2610.02185) for a looped Inkling 2, off by default.
++        """LoopCD (arXiv:2610.02185) for a looped Inkling 2, off by default.
+ 
+         SGLANG_MLX_INKLING_LOOPCD=1 contrasts the last loop pass with the first when
+         choosing each token (hardware_backend/mlx/inkling2_loopcd.py);
+         SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING=1 guides thinking blocks and control
+         tokens too; SGLANG_MLX_INKLING_LOOPCD_STRENGTH sets the maximum strength;
+         SGLANG_MLX_INKLING_LOOPCD_LAZY=0 runs the reference visits on every token
+-        of a thinking block instead of once when it closes.
++        of a thinking block instead of once when it closes;
++        SGLANG_MLX_INKLING_LOOPCD_ADAPTIVE=0 holds the strength fixed;
++        SGLANG_MLX_INKLING_LOOPCD_ALPHA sets a plausibility cutoff.
++        SGLANG_MLX_INKLING_LOOPCD_MODE=hidden contrasts the loop's state ahead of
++        the coda instead of the logits: no reference visits, fixed strength
++        (default 0.25).
+         """
+         if os.environ.get("SGLANG_MLX_INKLING_LOOPCD", "0") != "1":
+             return
+@@ -657,24 +662,50 @@ class MlxModelRunner:
+             logger.warning("SGLANG_MLX_INKLING_LOOPCD needs a looped Inkling 2 model; ignored")
+             return
+         from sglang.srt.hardware_backend.mlx.inkling2_loopcd import (
++            HIDDEN_STRENGTH,
+             MAX_STRENGTH,
+             patch_inkling2_loopcd,
++            patch_inkling2_loopcd_hidden,
+         )
+ 
++        mode = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_MODE", "logits")
++        if mode not in ("logits", "hidden"):
++            raise ValueError(f"SGLANG_MLX_INKLING_LOOPCD_MODE: unknown mode {mode!r}")
+         guide_thinking = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING", "0") == "1"
++        if mode == "hidden":
++            strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", HIDDEN_STRENGTH))
++            if not patch_inkling2_loopcd_hidden(
++                self.model, guide_thinking=guide_thinking, strength=strength
++            ):
++                logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
++                return
++            self._loopcd_thinking = not guide_thinking
++            logger.info(
++                "MLX Inkling 2 LoopCD enabled: hidden mode, fixed strength %.2f, thinking %s, no reference visits",
++                strength,
++                "guided" if guide_thinking else "excluded",
++            )
++            return
+         strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", MAX_STRENGTH))
+         lazy = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_LAZY", "1") != "0"
++        adaptive = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_ADAPTIVE", "1") != "0"
++        alpha = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_ALPHA", "0"))
++        if not 0.0 <= alpha < 1.0:
++            raise ValueError(f"SGLANG_MLX_INKLING_LOOPCD_ALPHA: {alpha} is outside [0, 1)")
+         if not patch_inkling2_loopcd(
+-            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength
++            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength,
++            adaptive=adaptive, alpha=alpha,
+         ):
+             logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
+             return
+         self._model_last_kw = {"last_only": True}
+         self._loopcd_thinking = not guide_thinking
+         logger.info(
+-            "MLX Inkling 2 LoopCD enabled: %d reference visits, maximum strength %.2f, thinking %s",
++            "MLX Inkling 2 LoopCD enabled: %d reference visits, %s strength %.2f%s, thinking %s",
+             language_model.loopcd_num_visits - len(language_model.layer_visits),
++            "maximum" if adaptive else "fixed",
+             strength,
++            f", plausibility cutoff {alpha}" if alpha > 0 else "",
+             "guided"
+             if guide_thinking
+             else "excluded" + (" (reference visits put off to the block's end)" if lazy else ""),
+@@ -2920,7 +2951,7 @@ class MlxModelRunner:
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_INKLING_BATCH needs native cache mode; ignored")
+             return
+-        if self._model_last_kw:
++        if self._model_last_kw or self._loopcd_thinking:
+             # LoopCD's last cache entry has no batched form.
+             logger.warning("SGLANG_MLX_INKLING_BATCH is off under LoopCD")
+             return

@@ -29,6 +29,13 @@ output is by construction the coda on the first pass's state.
      block and its guided logits equal the eager model's; rejected rows, a
      catch-up that then loses rows, and a prefix entry taken inside a block all
      leave the state of the kept rows.
+  8. Logit-mode options: a fixed strength; the plausibility cutoff masks tokens
+     under alpha times the largest probability and leaves control tokens alone.
+  9. LoopCD-Hidden: the coda's input is h_R + w (h_R - h_1) on guided rows and
+     h_R on thinking rows, with h_R and h_1 read from the stock and the 1-pass
+     model; strength 0 and an all-thinking forward return the stock logits bit
+     for bit; chunked prefill and decode match one forward; trim and the prefix
+     cache as in 6.
 
   python scripts/eval/test_inkling2_loopcd_unit.py
 """
@@ -309,6 +316,143 @@ for t in ([7], [CLOSE], [9]):
     last_r = model(tok(t), cache=restored)
 check("a prefix entry taken inside a block serves its close", err(last_a, last_r) < 1e-4 and pending_rows(restored) == 0,
       err(last_a, last_r))
+
+print("8. logit-mode options")
+mx.random.seed(5)
+zf, zr = mx.random.normal((3, 120)) * 3, mx.random.normal((3, 120)) * 3
+fixed = lc.guide(zf, zr, None, strength=0.4, adaptive=False)
+check("fixed strength: z_R + w (z_R - z_1) with w the strength", err(fixed, zf + 0.4 * (zf - zr)) < 1e-5)
+cut = lc.guide(zf, zr, None, strength=0.4, adaptive=False, alpha=0.1)
+low = zf < mx.max(zf, axis=-1, keepdims=True) + float(np.log(0.1))
+check("the cutoff masks every token under alpha times the best, and only those",
+      bool(mx.all(mx.isinf(cut) == low).item()) and 0 < int(mx.sum(low)) < low.size)
+check("kept tokens carry the guided logits", err(mx.where(low, 0.0, cut), mx.where(low, 0.0, fixed)) < 1e-5)
+think = mx.array([False, True, False])
+cut_t = lc.guide(zf, zr, think, strength=0.4, adaptive=False, alpha=0.1, first_control=FIRST_CONTROL)
+check("with thinking excluded control tokens and thinking rows keep the final pass's logits",
+      err(cut_t[:, FIRST_CONTROL:], zf[:, FIRST_CONTROL:]) == 0.0 and err(cut_t[1], zf[1]) == 0.0)
+mass = lambda z: mx.logsumexp(z[:, :FIRST_CONTROL], axis=-1)
+check("and ordinary tokens keep their total mass under the cutoff", err(mass(cut_t), mass(zf)) < 1e-4)
+only_control = mx.concatenate([mx.full((1, FIRST_CONTROL), -20.0), mx.zeros((1, 20))], axis=-1)
+alone = lc.guide(only_control, zr[:1], mx.array([False]), alpha=0.1, first_control=FIRST_CONTROL)
+check("a row whose plausible tokens are all control tokens is left unguided", err(alone, only_control) == 0.0)
+
+print("9. LoopCD-Hidden")
+W = 0.25
+x, x1 = mx.random.normal((1, 4, 8)).astype(mx.bfloat16), mx.random.normal((1, 4, 8)).astype(mx.bfloat16)
+b = mx.random.normal((5, 1, 4, 8))
+b1 = mx.concatenate([b[:2], mx.random.normal((3, 1, 4, 8))])
+row_w = mx.array([[W, 0.0, W, 0.0]])
+ch, cb = lc.contrast_hidden(x, b, x1, b1, row_w)
+xf, x1f = x.astype(mx.float32), x1.astype(mx.float32)
+check("contrast: x_R + w (x_R - x_1) in float32, in the input's dtype",
+      ch.dtype == mx.bfloat16 and bool(mx.array_equal(ch[:, 0], (xf + W * (xf - x1f)).astype(mx.bfloat16)[:, 0]).item()))
+check("rows of weight 0 and shared block states come out as they went in",
+      bool(mx.array_equal(ch[:, 1], x[:, 1]).item()) and bool(mx.array_equal(cb[:2], b[:2]).item())
+      and bool(mx.array_equal(cb[:, :, 3], b[:, :, 3]).item()) and err(cb[2:, :, 0], b[2:, :, 0]) > 1e-3)
+
+
+def hidden(weights, **kw):
+    model = build(3, weights)
+    assert lc.patch_inkling2_loopcd_hidden(model, first_control=FIRST_CONTROL, thinking_token=THINKING, **kw)
+    return model
+
+
+def coda_input(model):
+    """Record what the first coda layer is called with."""
+    layer, seen = model.model.language_model.layers[6], []
+    base = type(layer)
+
+    def call(self, hidden_states, block_states, **kw):
+        seen.append((hidden_states, block_states))
+        return base.__call__(self, hidden_states, block_states, **kw)
+
+    layer.__class__ = type(base.__name__, (base,), {"__call__": call})
+    return seen
+
+
+hz = hidden(weights, strength=0.0)
+cache_s, cache_h = stock.make_cache(), hz.make_cache()
+check("the cache list is the stock one plus the thinking flags",
+      len(cache_h) == visits + 1 and isinstance(cache_h[-1], lc.ThinkingEntry), len(cache_h))
+check("and the stock one with thinking guided", len(hidden(weights, guide_thinking=True).make_cache()) == visits)
+same = True
+for chunk in (prompt[:5], prompt[5:], [99], [40]):
+    a, b_ = stock(tok(chunk), cache=cache_s), hz(tok(chunk), cache=cache_h)
+    mx.eval(a, b_)
+    same &= bool(mx.array_equal(a, b_).item())
+check("strength 0: stock logits bit for bit over chunked prefill and decode", same)
+
+hm, stock_p, one_p = hidden(weights, strength=W), build(3, weights), build(1, weights)
+seen_h, seen_s, seen_1 = coda_input(hm), coda_input(stock_p), coda_input(one_p)
+# Rows 3..5 lie in a thinking block (opened at 3, closed by the control token at 6).
+mixed = [3, 17, 5, THINKING, 9, 44, CLOSE, 61, 7, 13]
+flags = [False, False, False, True, True, True, False, False, False, False]
+cache_h, cache_s, cache_1 = hm.make_cache(), stock_p.make_cache(), one_p.make_cache()
+worst_g = worst_t = 0.0
+moved = 0.0
+for chunk, fl in ((mixed[:4], flags[:4]), (mixed[4:8], flags[4:8]), (mixed[8:9], flags[8:9]), (mixed[9:], flags[9:])):
+    hm(tok(chunk), cache=cache_h), stock_p(tok(chunk), cache=cache_s), one_p(tok(chunk), cache=cache_1)
+    (gh, gb), (sh, sb), (fh, fb) = seen_h[-1], seen_s[-1], seen_1[-1]
+    want_h, want_b = lc.contrast_hidden(sh, sb, fh, fb, mx.array([[0.0 if t else W for t in fl]]))
+    for i, t in enumerate(fl):
+        if t:
+            worst_t = max(worst_t, err(gh[:, i], sh[:, i]), err(gb[:, :, i], sb[:, :, i]))
+        else:
+            worst_g = max(worst_g, err(gh[:, i], want_h[:, i]), err(gb[:, :, i], want_b[:, :, i]))
+            moved = max(moved, err(gh[:, i], sh[:, i]))
+check("guided rows: the coda reads h_R + w (h_R - h_1), prefill and decode", worst_g == 0.0 and moved > 1e-3,
+      (worst_g, moved))
+check("thinking rows: the coda reads h_R", worst_t == 0.0, worst_t)
+check("the thinking flag is carried in the cache list", cache_h[-1].slots[0] == ((False,),), cache_h[-1].slots[0])
+
+inside = [THINKING] + prompt[:6]
+a, b_ = hm(tok(inside), cache=hm.make_cache()), stock(tok(inside), cache=stock.make_cache())
+check("a forward inside a thinking block returns the stock logits bit for bit", bool(mx.array_equal(a, b_).item()))
+a, b_ = hm(tok(prompt), cache=hm.make_cache()), stock(tok(prompt), cache=stock.make_cache())
+check("outside one the logits move", err(a, b_) > 1e-2, err(a, b_))
+cache = hm.make_cache()
+parts = [hm(tok(c), cache=cache) for c in (prompt[:5], prompt[5:9], prompt[9:10], prompt[10:11], prompt[11:])]
+check("chunked prefill and decode steps match one forward", err(mx.concatenate(parts, axis=1), a) < 1e-3,
+      err(mx.concatenate(parts, axis=1), a))
+every = hidden(weights, strength=W, guide_thinking=True)
+a, b_ = every(tok(inside), cache=every.make_cache()), stock(tok(inside), cache=stock.make_cache())
+check("with thinking guided a thinking block's logits move too", err(a, b_) > 1e-2, err(a, b_))
+
+# One capture records the conv windows per process: hand the hook to this model's.
+from mlx_lm.models.inkling2 import layers as inkling_layers  # noqa: E402
+
+inkling_layers._conv_state = inkling_layers._conv_state.__defaults__[0]
+capture = TapCapture(hm, [2, 5, visits])
+runner = object.__new__(MlxModelRunner)
+runner.model = hm
+runner.disable_radix_cache = True
+runner._native_cache_only = True
+runner._loopcd_thinking = True
+runner._cache_layout = runner._native_cache_layout()
+runner._dspark = None
+runner._dspark_ctx = {}
+check("the native layout counts the flags entry", runner._cache_layout.num_layers == visits + 1)
+head, rows = prompt[:10], [THINKING, 5, CLOSE, 7]
+trimmed = runner._new_native_cache()
+hm(tok(head), cache=trimmed)
+hm(tok(rows), cache=trimmed)
+runner._native_trim(cache=trimmed, windows=capture.windows, rows=4, rejected=2)
+straight = runner._new_native_cache()
+hm(tok(head), cache=straight)
+hm(tok(rows[:2]), cache=straight)
+check("a trimmed verify suffix keeps the kept rows' flags", trimmed[-1].slots[0] == ((True, True),), trimmed[-1].slots[0])
+for t in ([9], [CLOSE], [11]):
+    a, b_ = hm(tok(t), cache=trimmed), hm(tok(t), cache=straight)
+check("and decodes on like a forward of the kept rows", err(a, b_) < 1e-3, err(a, b_))
+cache = runner._new_native_cache()
+hm(tok(long_prompt[:20]), cache=cache)
+runner._native_save_prefix("h", long_prompt[:20], cache)
+hm(tok(long_prompt[20:] + [5, 9]), cache=cache)
+tail = long_prompt[20:] + [44, 45, 46]
+hit = hm(tok(tail), cache=runner._native_restore_prefix())
+cold = hm(tok(long_prompt[:20] + tail), cache=runner._new_native_cache())[:, 20:]
+check("the prefix cache entry serves a prompt that extends it like a cold run", err(hit, cold) < 1e-3, err(hit, cold))
 
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)
