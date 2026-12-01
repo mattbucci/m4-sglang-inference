@@ -488,7 +488,7 @@ apply_preset() {
             # LoopCD: the last loop pass contrasted with the first, outside thinking
             # blocks; thinking tokens cost the same, guided ones about 14 % more.
             # SGLANG_MLX_INKLING_LOOPCD_MODE=hidden (patch 074) contrasts the loop's
-            # state ahead of the coda instead: no reference visits.
+            # state ahead of the coda instead: no reference visits, answers at the stock rate.
             # DSpark draft (patches 046-047): intuit/Inkling-2-Mini-dspark, three drafts
             # per verify forward (each extra verify row reads more experts on this
             # MoE); greedy decode 30.6 -> 42.3 tok/s at 1K, 16.9 -> 20.8 at 131K
