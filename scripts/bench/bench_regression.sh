@@ -197,7 +197,10 @@ if [ "$MODE" = "arm" ]; then
         echo ""
         echo "=== arming $preset ==="
         pkill -f "sglang.launch_server" 2>/dev/null; sleep 5
+        # SGLANG_MLX_NATIVE_PREFIX_CACHE=0: the native-cache presets' own prefix
+        # cache is off like the radix cache, so every first token is a cold prefill.
         CTX=36000 MEM_FRAC=0.45 SGLANG_MLX_CACHE_LIMIT_GB=2 \
+            SGLANG_MLX_NATIVE_PREFIX_CACHE=0 \
             EXTRA_ARGS="--disable-radix-cache" \
             bash "$REPO_DIR/scripts/launch.sh" "$preset" --kv-cache turboquant \
             > "$RUNS_DIR/${preset}-serve.log" 2>&1 &

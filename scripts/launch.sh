@@ -506,7 +506,7 @@ apply_preset() {
             CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
             # Four slots: requests decoding in the same step share one forward
-            # (patches 056-058). One stream 45 tok/s as before, four 69 tok/s
+            # (patches 056-058). One stream 54 tok/s, four 78 tok/s
             # aggregate; a request alone drafts with DSpark, shared steps do not.
             # Prefill is one request at a time. SGLANG_MLX_INKLING_BATCH=0 with
             # MAX_RUNNING=1 is the one-at-a-time server.

@@ -38,8 +38,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 88.3 / 57.5 / 33.5 | 99 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
-| `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 38.6 / 49.3 / 38.0¶ | 86 s | 32K measured, 131K served |
-| `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 64.6 / 60.0 / 49.5§‖ | 67 s | 32K preset |
+| `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.9 / 55.6 / 42.7¶ | 84 s | 32K measured, 131K served |
+| `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 69.3 / 64.7 / 52.5‖ | 65 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
 | `qwen36-27b` | `Qwen3.6-27B-4bit` + draft | DeltaNet hybrid+VL | 14 GB | 15.0 / 14.4 / 13.1‖ | 298 s | 32K measured, 256K label |
@@ -51,11 +51,11 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 † The 0.45 pool caps `qwen3-32b` requests at 25,241 tokens, so its 32K point is served at
 `MEM_FRAC=0.5`. ‡ Cold-sweep receipt on the preset defaults (`benchmarks/perf/2026-11-13/rerun/`).
-§ Display awake. ¶ Display awake, DSpark on (patches 046-047, the preset default); without the draft
+§ Display awake. ¶ DSpark on (patches 046-047, the preset default); without the draft
 29.9 / 28.2 / 25.5. The instrument's random-token prompts draft unusually well; on repo text, 256 greedy
 tokens read 30.6 → 42.3 tok/s at 1K and 16.9 → 20.8 at 131K (`benchmarks/dspark/`).
 ‖ Without the draft; these launches draft by default (patches 065-067). At 1K / deep:
-Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, gemma4 69 / 52 (`benchmarks/perf/`).
+Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, gemma4 80 at 1K (`benchmarks/perf/`).
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while Qwen3's full attention halves or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
