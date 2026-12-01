@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """CPU unit test for decode submission in parts: the boundary layers of N even
-parts hand their output to ``mx.async_eval`` on a one-token step, and nothing
+parts hand their output to ``mx.async_eval`` on a short forward, and nothing
 else about the forward changes.
 
-Covers the boundary indices, the class swap and its idempotence, which steps
-submit (one token per request) and which do not (a prefill chunk), tuple and
+Covers the boundary indices, the class swap and its idempotence, which forwards
+submit (a decode step, a drafter's verify forward) and which do not (a prefill chunk), tuple and
 non-array layer outputs, argument pass-through, bit-equal outputs, and the
 flag's default.
 
@@ -102,6 +102,8 @@ before = [type(layer) for layer in layers]
 check(patch_decode_submit_layers(layers=layers, parts=2) == 3 and [type(layer) for layer in layers] == before,
       "a second install changes nothing and reports the layers already marked")
 
+check(patch_decode_submit_layers(layers=list(range(8)), parts=4) == 0, "entries that are not modules: nothing installs")
+
 # --- which forwards submit ---------------------------------------------------
 calls = []
 real_mx = ds.mx
@@ -114,7 +116,15 @@ check(len(calls) == 3 and all(len(c) == 1 and c[0].shape == (2, 1, DIM) for c in
 check(all(layer.seen == [("m", "c")] for layer in layers), "arguments reach the layer's own call unchanged")
 calls.clear()
 forward(layers, chunk)
-check(calls == [], "a prefill chunk (five tokens) submits nothing early")
+check(len(calls) == 3 and all(c[0].shape == (1, 5, DIM) for c in calls),
+      "a verify forward (anchor plus four drafts) submits once per marked layer")
+calls.clear()
+forward(layers, mx.random.normal((1, ds.MAX_SUBMIT_TOKENS, DIM)))
+check(len(calls) == 3, "a forward of MAX_SUBMIT_TOKENS tokens submits")
+calls.clear()
+forward(layers, mx.random.normal((1, ds.MAX_SUBMIT_TOKENS + 1, DIM)))
+forward(layers, mx.random.normal((1, 1024, DIM)))
+check(calls == [], "a prefill chunk (longer than MAX_SUBMIT_TOKENS) submits nothing early")
 
 tup = [TupleLayer() for _ in range(4)]
 patch_decode_submit_layers(layers=tup, parts=2)

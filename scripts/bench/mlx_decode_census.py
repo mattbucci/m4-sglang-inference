@@ -304,6 +304,22 @@ class SwitchPassThrough(PassThrough):
         return mx.broadcast_to(x[..., None, :], shape)
 
 
+class GemmaAttentionPassThrough(PassThrough):
+    """Gemma 4's attention returns (hidden, shared_kv, offset)."""
+
+    def __call__(self, x, mask=None, cache=None, shared_kv=None, offset=None):
+        return x, shared_kv, offset
+
+
+class GemmaRouterPassThrough(PassThrough):
+    """The first top-k experts at equal weight, with no router launches."""
+
+    def __call__(self, x):
+        k = self._inner.config.top_k_experts
+        inds = mx.broadcast_to(mx.arange(k, dtype=mx.uint32), (*x.shape[:-1], k))
+        return inds, mx.full((*x.shape[:-1], k), 1.0 / k, dtype=x.dtype)
+
+
 def knockout_families(eng: Engine):
     fams = collections.OrderedDict()
 
@@ -313,6 +329,16 @@ def knockout_families(eng: Engine):
             fams.setdefault(name, []).append((owner, attr, kind(inner)))
 
     for layer in eng.layers:
+        if hasattr(layer, "pre_feedforward_layernorm"):  # Gemma 4
+            add("self_attn (attention)", layer, "self_attn", GemmaAttentionPassThrough)
+            add("mlp (dense block)", layer, "mlp")
+            add("router", layer, "router", GemmaRouterPassThrough)
+            add("experts (routed)", layer, "experts")
+            for norm in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
+                         "post_feedforward_layernorm", "post_feedforward_layernorm_1",
+                         "post_feedforward_layernorm_2", "pre_feedforward_layernorm_2"):
+                add("norms (layer RMSNorm x7)", layer, norm)
+            continue
         add("linear_attn (DeltaNet)", layer, "linear_attn")
         add("self_attn (attention)", layer, "self_attn")
         add("mlp (whole block)", layer, "mlp")

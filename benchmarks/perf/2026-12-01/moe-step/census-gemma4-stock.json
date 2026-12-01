@@ -1,0 +1,236 @@
+{
+  "model": "mlx-community/gemma-4-26b-a4b-it-4bit",
+  "vlm": true,
+  "layers": 30,
+  "mlx": "0.32.4",
+  "steps": 96,
+  "warmup": 16,
+  "chunk": 2048,
+  "cache_limit_gb": 4.0,
+  "load_s": 3.1,
+  "depths": [
+    {
+      "depth": 24,
+      "prefill_s": 0.11,
+      "prefill_tok_s": 208.8,
+      "prefill_chunk_tok_s_first_last": [
+        216.6,
+        216.6
+      ],
+      "active_gb_after_prefill": 14.3,
+      "graph_primitives": {
+        "RMSNorm": 331,
+        "QuantizedMatmul": 236,
+        "Reshape": 205,
+        "Broadcast": 166,
+        "Multiply": 126,
+        "Transpose": 125,
+        "Squeeze": 95,
+        "Slice": 90,
+        "Add": 90,
+        "Arange": 90,
+        "GatherQMM": 90,
+        "ExpandDims": 71,
+        "RoPE": 60,
+        "SliceUpdate": 60,
+        "CompiledBroadcastBroadcastPowerBroadcastBroadcastMultiply": 60,
+        "CompiledBroadcastBroadcastMultiplyBroadcastBroadcastAddBroadcastBroadcastMultiplyTanhBroadcastBroadcastAddBroadcastBroadcastMultiplyBroadcastBroadcastMultiply": 60,
+        "Softmax": 35,
+        "Gather": 33,
+        "ArgPartition": 30,
+        "GatherAxis": 30,
+        "Sum": 30,
+        "ScaledDotProductAttention": 25,
+        "Matmul": 10,
+        "Unflatten": 5,
+        "Flatten": 5,
+        "Quantize": 1,
+        "CompiledBroadcastBroadcastDivideTanhBroadcastBroadcastMultiply": 1,
+        "ArgReduce": 1,
+        "AsType": 1
+      },
+      "graph_primitive_total": 2162,
+      "sync": {
+        "median_ms": 15.442,
+        "p10_ms": 14.561,
+        "p90_ms": 15.651,
+        "tok_s": 64.76,
+        "build_median_ms": 0.99,
+        "eval_median_ms": 14.452
+      },
+      "pipelined": {
+        "median_ms": 14.165,
+        "p10_ms": 13.253,
+        "p90_ms": 14.292,
+        "tok_s": 70.59
+      },
+      "gpu_busy_pct_pipelined": 99.0,
+      "pipelined_while_sampled_ms": 14.401,
+      "trunk_only": {
+        "median_ms": 12.88,
+        "p10_ms": 12.082,
+        "p90_ms": 13.13,
+        "tok_s": 77.64
+      },
+      "head_cost_ms": 1.285,
+      "floor_embed_head_loop": {
+        "step_ms": 1.919,
+        "build_ms": 0.129
+      },
+      "pipelined_recheck": {
+        "median_ms": 16.608,
+        "p10_ms": 16.457,
+        "p90_ms": 16.751,
+        "tok_s": 60.21
+      },
+      "knockouts": {
+        "self_attn (attention)": {
+          "modules": 30,
+          "step_ms_without": 9.805,
+          "cost_ms": 4.36,
+          "cost_pct": 30.8,
+          "build_cost_ms": 0.461
+        },
+        "mlp (dense block)": {
+          "modules": 30,
+          "step_ms_without": 13.183,
+          "cost_ms": 0.982,
+          "cost_pct": 6.9,
+          "build_cost_ms": 0.149
+        },
+        "router": {
+          "modules": 30,
+          "step_ms_without": 14.534,
+          "cost_ms": -0.369,
+          "cost_pct": -2.6,
+          "build_cost_ms": 0.135
+        },
+        "experts (routed)": {
+          "modules": 30,
+          "step_ms_without": 9.386,
+          "cost_ms": 4.779,
+          "cost_pct": 33.7,
+          "build_cost_ms": 0.254
+        },
+        "norms (layer RMSNorm x7)": {
+          "modules": 210,
+          "step_ms_without": 16.133,
+          "cost_ms": -1.968,
+          "cost_pct": -13.9,
+          "build_cost_ms": 0.148
+        }
+      },
+      "peak_gb": 14.56
+    },
+    {
+      "depth": 8192,
+      "prefill_s": 11.99,
+      "prefill_tok_s": 683.3,
+      "prefill_chunk_tok_s_first_last": [
+        770.5,
+        629.2
+      ],
+      "active_gb_after_prefill": 16.84,
+      "graph_primitives": {
+        "RMSNorm": 331,
+        "QuantizedMatmul": 236,
+        "Reshape": 205,
+        "Broadcast": 151,
+        "Multiply": 121,
+        "Transpose": 120,
+        "Squeeze": 95,
+        "Add": 90,
+        "Arange": 90,
+        "GatherQMM": 90,
+        "ExpandDims": 61,
+        "RoPE": 60,
+        "SliceUpdate": 60,
+        "CompiledBroadcastBroadcastPowerBroadcastBroadcastMultiply": 60,
+        "CompiledBroadcastBroadcastMultiplyBroadcastBroadcastAddBroadcastBroadcastMultiplyTanhBroadcastBroadcastAddBroadcastBroadcastMultiplyBroadcastBroadcastMultiply": 60,
+        "Slice": 40,
+        "Gather": 33,
+        "ScaledDotProductAttention": 30,
+        "ArgPartition": 30,
+        "GatherAxis": 30,
+        "Softmax": 30,
+        "Sum": 30,
+        "Quantize": 1,
+        "CompiledBroadcastBroadcastDivideTanhBroadcastBroadcastMultiply": 1,
+        "ArgReduce": 1,
+        "AsType": 1
+      },
+      "graph_primitive_total": 2057,
+      "sync": {
+        "median_ms": 24.081,
+        "p10_ms": 23.219,
+        "p90_ms": 24.539,
+        "tok_s": 41.53,
+        "build_median_ms": 0.94,
+        "eval_median_ms": 23.141
+      },
+      "pipelined": {
+        "median_ms": 22.743,
+        "p10_ms": 21.823,
+        "p90_ms": 23.101,
+        "tok_s": 43.97
+      },
+      "gpu_busy_pct_pipelined": 99,
+      "pipelined_while_sampled_ms": 22.824,
+      "trunk_only": {
+        "median_ms": 20.797,
+        "p10_ms": 20.261,
+        "p90_ms": 21.35,
+        "tok_s": 48.08
+      },
+      "head_cost_ms": 1.946,
+      "floor_embed_head_loop": {
+        "step_ms": 1.926,
+        "build_ms": 0.123
+      },
+      "pipelined_recheck": {
+        "median_ms": 23.75,
+        "p10_ms": 22.891,
+        "p90_ms": 24.047,
+        "tok_s": 42.11
+      },
+      "knockouts": {
+        "self_attn (attention)": {
+          "modules": 30,
+          "step_ms_without": 9.821,
+          "cost_ms": 12.922,
+          "cost_pct": 56.8,
+          "build_cost_ms": 0.408
+        },
+        "mlp (dense block)": {
+          "modules": 30,
+          "step_ms_without": 21.325,
+          "cost_ms": 1.418,
+          "cost_pct": 6.2,
+          "build_cost_ms": 0.109
+        },
+        "router": {
+          "modules": 30,
+          "step_ms_without": 22.71,
+          "cost_ms": 0.033,
+          "cost_pct": 0.1,
+          "build_cost_ms": 0.126
+        },
+        "experts (routed)": {
+          "modules": 30,
+          "step_ms_without": 17.817,
+          "cost_ms": 4.926,
+          "cost_pct": 21.7,
+          "build_cost_ms": 0.031
+        },
+        "norms (layer RMSNorm x7)": {
+          "modules": 210,
+          "step_ms_without": 23.221,
+          "cost_ms": -0.478,
+          "cost_pct": -2.1,
+          "build_cost_ms": 0.079
+        }
+      },
+      "peak_gb": 17.71
+    }
+  ]
+}

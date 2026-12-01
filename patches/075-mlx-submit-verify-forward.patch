@@ -1,0 +1,88 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/decode_submit.py b/python/sglang/srt/hardware_backend/mlx/decode_submit.py
+index cbe777f..311aaf3 100644
+--- a/python/sglang/srt/hardware_backend/mlx/decode_submit.py
++++ b/python/sglang/srt/hardware_backend/mlx/decode_submit.py
+@@ -10,8 +10,10 @@ final one. A marked layer submits its output as soon as the graph reaches it,
+ so the GPU runs the front of a step while the host builds the rest. The graph
+ and the order of its operations stay the same: results are bit-identical.
+ 
+-Opt-in (``SGLANG_MLX_DECODE_SUBMIT_PARTS=N``, N > 1). Only a step of one
+-token per request submits early; a prefill chunk keeps its one submission.
++Opt-in (``SGLANG_MLX_DECODE_SUBMIT_PARTS=N``, N > 1). A forward of up to
++``MAX_SUBMIT_TOKENS`` tokens per request submits early: a decode step and the
++verify forward of a drafted step, whose graph the host also builds while the
++GPU would otherwise idle. A prefill chunk keeps its one submission.
+ """
+ 
+ from __future__ import annotations
+@@ -19,14 +21,20 @@ from __future__ import annotations
+ from typing import Any, Sequence
+ 
+ import mlx.core as mx
++import mlx.nn as nn
+ 
+ _submit_classes: dict[type, type] = {}
+ 
++# A forward of at most this many tokens per request submits early: a decode
++# step (one token) and a drafter's verify forward (the anchor plus its drafts).
++# A prefill chunk is longer and keeps its one submission.
++MAX_SUBMIT_TOKENS = 16
++
+ 
+ def _call_and_submit(self, *args, **kwargs):
+     out = self._sglang_stock_call(*args, **kwargs)
+     hidden = out[0] if isinstance(out, tuple) and out else out
+-    if isinstance(hidden, mx.array) and hidden.ndim == 3 and hidden.shape[1] == 1:
++    if isinstance(hidden, mx.array) and hidden.ndim == 3 and 0 < hidden.shape[1] <= MAX_SUBMIT_TOKENS:
+         mx.async_eval(hidden)
+     return out
+ 
+@@ -50,13 +58,16 @@ def submit_layer_indices(*, num_layers: int, parts: int) -> list[int]:
+ def patch_decode_submit_layers(*, layers: Sequence[Any], parts: int) -> int:
+     """Make the boundary layers of ``parts`` even parts submit their output.
+ 
+-    Returns the number of layers that submit early. Idempotent.
++    Returns the number of layers that submit early: none when the entries are
++    not modules. Idempotent.
+     """
+     marked = tuple(_submit_classes.values())
+     done = sum(isinstance(layer, marked) for layer in layers)
+     if done:
+         return done
+     indices = submit_layer_indices(num_layers=len(layers), parts=parts)
++    if not all(isinstance(layers[index], nn.Module) for index in indices):
++        return 0
+     for index in indices:
+         layer = layers[index]
+         layer.__class__ = _submit_class(type(layer))
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 78057c9..8ce249a 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -476,12 +476,24 @@ class MlxModelRunner:
+         # (SGLANG_MLX_DECODE_SUBMIT_PARTS, decode_submit.py).
+         submit_parts = envs.SGLANG_MLX_DECODE_SUBMIT_PARTS.get()
+         if submit_parts > 1:
++            # Native cache mode lays out cache entries, not layers: the
++            # language model's own layer list is the one to mark.
++            submit_layers = (
++                getattr(
++                    getattr(getattr(self.model, "model", None), "language_model", None),
++                    "layers",
++                    None,
++                )
++                or ()
++                if self._native_cache_only
++                else self._cache_layout.layers
++            )
+             n_patched = patch_decode_submit_layers(
+-                layers=self._cache_layout.layers, parts=submit_parts
++                layers=submit_layers, parts=submit_parts
+             )
+             logger.info(
+                 f"MLX decode submission in parts enabled: {n_patched} of "
+-                f"{self._cache_layout.num_layers} layers submit early"
++                f"{len(submit_layers)} layers submit early"
+             )
+         if self._cache_layout.has_auxiliary_state and not self._native_cache_only:
+             self._maybe_adapt_compact_cache_model()

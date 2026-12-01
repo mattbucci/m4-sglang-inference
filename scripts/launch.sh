@@ -174,6 +174,13 @@ apply_preset() {
                 DSPARK_DRAFT="${DSPARK_DRAFT-google/gemma-4-26B-A4B-it-assistant}"
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-1}"
             fi
+            # Patches 038 and 075 (on by default for this preset, =1 restores
+            # the single submission): a decode step and the draft's verify
+            # forward reach the GPU in five parts. Bit-identical; 80.4 against
+            # 75.6 tok/s at 1K and 60.9 against 59.0 at 7.6K with the draft,
+            # 67.5 against 62.1 and 62.8 against 58.4 without, cold prefill
+            # equal (benchmarks/perf/2026-12-01/moe-step/).
+            export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             REASONING="--reasoning-parser gemma4"
             EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser gemma4"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
@@ -504,6 +511,11 @@ apply_preset() {
             # Prefill is one request at a time. SGLANG_MLX_INKLING_BATCH=0 with
             # MAX_RUNNING=1 is the one-at-a-time server.
             export SGLANG_MLX_INKLING_BATCH="${SGLANG_MLX_INKLING_BATCH:-1}"
+            # Patches 038 and 075 (on by default, =1 restores the single
+            # submission): a decode step and the DSpark verify forward reach the
+            # GPU in five parts. Bit-identical; 46.2 against 41.2 tok/s at 1K and
+            # 29.3 against 26.7 at 7.7K (benchmarks/perf/2026-12-01/moe-step/).
+            export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser inkling"
             EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser inkling2 --disable-radix-cache"
