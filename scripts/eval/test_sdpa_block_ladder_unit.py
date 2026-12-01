@@ -43,6 +43,15 @@ check(all(blocks_for(n) % 32 == 0 for n in deep), "every count is a multiple of 
 check(all(n / blocks_for(n) <= 128 for n in deep), "a slice never holds more than 128 keys past the threshold")
 check(all(blocks_for(a) <= blocks_for(b) for a, b in zip(deep, deep[1:])), "the count never falls as the context grows")
 
+# --- narrow heads in large groups (patch 073) ----------------------------------
+check(sdpa_blocks.is_narrow(128, 32, 4) and not sdpa_blocks.is_narrow(256, 16, 2)
+      and not sdpa_blocks.is_narrow(128, 16, 4) and not sdpa_blocks.is_narrow(512, 32, 4),
+      "narrow: 8 or more query heads per KV head of width 128 or less")
+got = {n: blocks_for(n, narrow=True) for n in (1024, 16_384, 32_767, 32_768, 98_304, 196_608, 196_609, 262_144)}
+check(got == {1024: 0, 16_384: 0, 32_767: 0, 32_768: 192, 98_304: 192, 196_608: 192, 196_609: 384, 262_144: 384},
+      f"narrow: MLX's ladder below 32,768 keys, then 192 blocks, 384 past 196,608 ({got})")
+check(SdpaBlockLadder(True, narrow=True).apply(1) == 0, "narrow holder, shallow: MLX's own ladder")
+
 # --- the holder ---------------------------------------------------------------
 writes = []
 
@@ -160,6 +169,45 @@ else:
           "a value set after import changes the reduction order: MLX reads it per call")
     check(bool(mx.array_equal(attend(0), stock).item()), "clearing the variable restores the stock result bit for bit")
     check(bool(mx.array_equal(attend(2048), outs[2048]).item()), "one block count gives one result")
+
+    # A window under TWO_PASS_MIN_KEYS takes the single-pass kernel: no blocks to set.
+    qs = mx.random.normal((1, 32, 1, 128)).astype(mx.bfloat16)
+    ks = mx.random.normal((1, 4, 513, 128)).astype(mx.bfloat16)
+    vs = mx.random.normal((1, 4, 513, 128)).astype(mx.bfloat16)
+
+    def window(blocks):
+        if blocks:
+            os.environ[ENV] = str(blocks)
+        out = mx.fast.scaled_dot_product_attention(qs, ks, vs, scale=128 ** -0.5, mask=None)
+        mx.eval(out)
+        os.environ.pop(ENV, None)
+        return out
+
+    check(all(bool(mx.array_equal(window(b), window(0)).item()) for b in (192, 384, 2048)),
+          "a 513-key window gives the same bits under every block count")
+    kd = mx.random.normal((1, 4, 40_000, 128)).astype(mx.bfloat16)
+    vd = mx.random.normal((1, 4, 40_000, 128)).astype(mx.bfloat16)
+    ref32 = mx.fast.scaled_dot_product_attention(
+        qs.astype(mx.float32), kd.astype(mx.float32), vd.astype(mx.float32), scale=128 ** -0.5, mask=None)
+    os.environ[ENV] = "192"
+    narrow = mx.fast.scaled_dot_product_attention(qs, kd, vd, scale=128 ** -0.5, mask=None).astype(mx.float32)
+    mx.eval(narrow)
+    os.environ.pop(ENV, None)
+    check(rel(narrow, ref32) < 0.01, f"192 blocks at the narrow shape match a float32 reference ({rel(narrow, ref32):.5f})")
+
+# --- the runner picks the rule from the layer shape ------------------------------
+def runner_with(head_dim, q_heads, kv_heads):
+    r = mr.MlxModelRunner.__new__(mr.MlxModelRunner)
+    attn = types.SimpleNamespace(head_dim=head_dim, n_kv_heads=kv_heads, num_key_value_heads=kv_heads,
+                                 q_proj=types.SimpleNamespace(weight=mx.zeros((q_heads * head_dim, 8))))
+    layer = types.SimpleNamespace(self_attn=attn)
+    r._cache_layout = types.SimpleNamespace(
+        layers=(layer, layer), full_attention_layer_indices=(0, 1), attention_attr=lambda idx: "self_attn")
+    return r
+
+
+check(runner_with(128, 32, 4)._full_attention_is_narrow(), "runner: Flint's full layers (32 on 4 of 128) are narrow")
+check(not runner_with(256, 16, 2)._full_attention_is_narrow(), "runner: Qwen3.6-35B-A3B's (16 on 2 of 256) are not")
 
 print(f"\n{'ALL PASS' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

@@ -84,6 +84,9 @@ at temperature 1.0, the display asleep (`benchmarks/perf/2026-11-10/flint/quiet/
 - **Patch 037** (`SGLANG_MLX_FUSE_FLINT_MOE`, on in the preset) runs the router and the
   expert combine of a one-token step as two Metal kernels, bit-identical to the stock
   block and checked per module at install.
+- **Patch 073** (`SGLANG_MLX_SDPA_BLOCK_LADDER`, on in the preset) asks MLX's one-row
+  attention kernel for 192 blocks from 32K keys on the 13 full-attention layers: served
+  decode at 45.6K 47.4 to 48.1 tok/s (`benchmarks/perf/2026-11-30/flint-deep-attention/`).
 - **Patch 038** (`SGLANG_MLX_DECODE_SUBMIT_PARTS`, 5 in the preset) submits a decode step
   in parts so the GPU runs the front of the step while the host builds the rest.
 - Patches 037 and 038 together are worth 19 to 21 % decode through 8K, 16 % at 16K, 13 %

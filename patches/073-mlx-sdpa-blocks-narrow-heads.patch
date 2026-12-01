@@ -1,0 +1,127 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 25685b2..4ff7275 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -79,6 +79,7 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+     resolve_model_directory,
+ )
+ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
++from sglang.srt.hardware_backend.mlx import sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+@@ -460,10 +461,16 @@ class MlxModelRunner:
+         )
+         self._has_snapshot_state = bool(self._snapshot_layer_indices)
+         # One process-wide block count per decode step: only for models whose
+-        # attention layers all read the full context.
++        # attention layers read the full context or a window the one-row
++        # kernel takes in a single pass (no blocks to set).
+         self._sdpa_block_ladder = SdpaBlockLadder(
+             envs.SGLANG_MLX_SDPA_BLOCK_LADDER.get()
+-            and not self._cache_layout.has_sliding_window_layers
++            and all(
++                (self._cache_layout.window_size(idx) or 0)
++                < sdpa_blocks.TWO_PASS_MIN_KEYS
++                for idx in self._cache_layout.swa_attention_layer_indices
++            ),
++            narrow=self._full_attention_is_narrow(),
+         )
+         # Optional: a decode step reaches the GPU in parts
+         # (SGLANG_MLX_DECODE_SUBMIT_PARTS, decode_submit.py).
+@@ -2784,6 +2791,20 @@ class MlxModelRunner:
+             f"Cannot copy {type(new_cache).__name__} state into {type(cache).__name__}"
+         )
+ 
++    def _full_attention_is_narrow(self) -> bool:
++        """Whether every full-attention layer has narrow heads in large groups
++        (sdpa_blocks.is_narrow): the block ladder then asks for fewer blocks."""
++        layout = self._cache_layout
++        shapes = set()
++        for idx in layout.full_attention_layer_indices:
++            attn = getattr(layout.layers[idx], layout.attention_attr(idx), None)
++            kv_heads, head_dim = get_num_kv_heads(attn), get_head_dim(attn)
++            weight = getattr(getattr(attn, "q_proj", None), "weight", None)
++            if not kv_heads or not head_dim or weight is None:
++                return False
++            shapes.add((head_dim, weight.shape[0] // head_dim, kv_heads))
++        return bool(shapes) and all(sdpa_blocks.is_narrow(*s) for s in shapes)
++
+     def _decode_with_native_cache(
+         self,
+         caches: list[list[Any]],
+diff --git a/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py b/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
+index 7ab5589..3fd837c 100644
+--- a/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
++++ b/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
+@@ -18,8 +18,16 @@ crossover too early.
+ The variable is process-wide and applies to every two-pass call encoded while
+ it is set. A block count only changes the order partial sums are reduced in,
+ so any value is correct; it is still installed only for models whose attention
+-layers all read the full context, because a sliding-window layer would be cut
+-into slices of a few keys.
++layers all read the full context or keep a window under ``TWO_PASS_MIN_KEYS``
++(the one-row kernel for that many keys is single-pass and has no blocks); a
++longer window would be cut into slices of a few keys.
++
++Narrow heads in large groups are the other way round. On 8 query heads per KV
++head of width 128 (Flint's 13 full-attention layers) MLX asks for 512 blocks
++from 16,384 keys and 1,024 from 65,536, and the same visit is faster on fewer,
++larger slices: 192 blocks from ``NARROW_MIN_KEYS``, 384 past
++``STOCK_MAX_KEYS``. At 16 heads on 2 of width 256 (Qwen3.6-35B-A3B) that
++choice is two to three times slower, so it is taken by shape.
+ """
+ 
+ from __future__ import annotations
+@@ -37,8 +45,31 @@ BLOCK_STEP = 512
+ KEYS_PER_STEP = 65_536
+ 
+ 
+-def blocks_for(n_keys: int) -> int:
++# Below this many keys MLX's one-row kernel is single-pass on this GPU class.
++TWO_PASS_MIN_KEYS = 1024
++# Narrow heads in large groups: fewer blocks than MLX's ladder from here.
++NARROW_MAX_HEAD_DIM = 128
++NARROW_MIN_GROUP = 8
++NARROW_MIN_KEYS = 32_768
++NARROW_BLOCKS = 192
++NARROW_DEEP_BLOCKS = 384
++
++
++def is_narrow(head_dim: int, query_heads: int, kv_heads: int) -> bool:
++    """Whether a full-attention layer of this shape takes the narrow rule."""
++    return bool(
++        kv_heads
++        and head_dim <= NARROW_MAX_HEAD_DIM
++        and query_heads // kv_heads >= NARROW_MIN_GROUP
++    )
++
++
++def blocks_for(n_keys: int, narrow: bool = False) -> int:
+     """Block count to request for ``n_keys`` cached keys; 0 keeps MLX's ladder."""
++    if narrow:
++        if n_keys < NARROW_MIN_KEYS:
++            return 0
++        return NARROW_BLOCKS if n_keys <= STOCK_MAX_KEYS else NARROW_DEEP_BLOCKS
+     if n_keys <= STOCK_MAX_KEYS:
+         return 0
+     return BLOCK_STEP * math.ceil(n_keys / KEYS_PER_STEP)
+@@ -53,7 +84,8 @@ class SdpaBlockLadder:
+     set before launch is a pin and is left alone.
+     """
+ 
+-    def __init__(self, enabled: bool):
++    def __init__(self, enabled: bool, narrow: bool = False):
++        self._narrow = bool(narrow)
+         self._pinned = os.environ.get(ENV)
+         self._enabled = bool(enabled) and self._pinned is None
+         self._current = 0
+@@ -72,7 +104,7 @@ class SdpaBlockLadder:
+         """Set the variable for ``n_keys``; returns the count in force (0 = stock)."""
+         if not self._enabled:
+             return 0
+-        want = blocks_for(n_keys)
++        want = blocks_for(n_keys, self._narrow)
+         if want != self._current:
+             if want:
+                 os.environ[ENV] = str(want)
