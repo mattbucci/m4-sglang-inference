@@ -171,7 +171,16 @@ if [ "$SERVED" != "$PRESET" ] && [ "$SCAFFOLD" = "opencode" ]; then
     echo "WARN: opencode key '$MODEL_KEY' will not match served name '$SERVED' — set SERVED_NAME=$MODEL_KEY when launching."
 fi
 
-# --- Optionally start the no-thinking proxy + repoint opencode config ---
+# --- Refuse to roll out on a pool that cannot hold an agent turn ---
+# A hybrid preset reserves its snapshot slots before the attention pool is
+# sized; at the long-context memory fraction that can leave a pool of a few
+# hundred tokens, and every instance then ends in seconds with a 400.
+POOL_TOKENS=$(sed -n 's/.*KV pool holds \([0-9]*\) tokens, fewer than.*/\1/p' "$LOG" | tail -1)
+if [ -n "$POOL_TOKENS" ] && [ "$POOL_TOKENS" -lt "${MIN_POOL_TOKENS:-32768}" ]; then
+    echo "ABORT: the KV pool holds $POOL_TOKENS tokens (see $LOG). Set AUX_SLOTS and MAX_RUNNING=1, or --max-total-tokens."
+    exit 1
+fi
+
 PROXY_PID=""
 OPENCODE_CFG="$HOME/.config/opencode/opencode.jsonc"
 OPENCODE_CFG_BACKUP="$HOME/.config/opencode/opencode.jsonc.smoke-backup"
