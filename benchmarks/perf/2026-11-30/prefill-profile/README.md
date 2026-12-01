@@ -32,6 +32,21 @@ back by many small launches. The DeltaNet projections run above the isolated
 quantized-matmul rate, the experts at 84 % of it, attention at 68 % of the
 bf16 rate.
 
-Not measured: the served path (it measured 857 tok/s at 1K in
+One MoE block by part (`expert_parts.py`, `qwen36-expert-parts.json`, ms at
+4,096 rows, random inputs so all 256 experts are in use): the three routed
+matmuls 11.6 / 11.6 / 12.1 (up, gate, down; 32,768 rows each), shared expert
+4.0, weighted sum 2.0, unsort 1.3, sort and gather 1.0, routing 1.0, router
+gate 0.8 to 1.2, SwiGLU 0.5; whole module 44.4. A routed matmul does 68.7 GFLOP
+in 11.6 ms, 5,920 GFLOPS: the isolated quantized-matmul rate. A plain quantized
+linear of one expert's shape on the same 32,768 rows takes 13.3 ms, and its
+time is proportional to output width (13.7 / 25.1 / 48.0 ms at 512 / 1,024 /
+2,048), so joining the up and gate matmuls into one would save nothing. With
+`sorted_indices=False` the same matmul takes 40.5 ms; mlx-vlm sorts.
+
+Conclusion: all three families run at the rate of the MLX kernel they call.
+The gap to the arithmetic ceiling is the gap between those kernels and the
+ceiling, not scheduling, launches or layout in the serving path.
+
+Not measured: real routing (skewed expert loads), the served path (it measured 857 tok/s at 1K in
 `docs/performance-ceiling.md`, the same as raw here), the parts inside the
 expert and attention modules, and other chunk sizes.
