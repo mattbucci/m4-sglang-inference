@@ -42,6 +42,11 @@ First token at 7.7K: 17.2 and 18.7 s with one submission, 17.5 and 18.5 s with f
 31.8 and 31.3 tok/s with one submission, 31.4 and 32.0 with five parts at 948 prompt tokens: no difference, so the
 `qwen36-27b` preset keeps the single submission.
 
+## nemotron-30b (`nemotron_parts_ab.sh`)
+
+95.4 tok/s at 948 prompt tokens and 92.0 at 7,572 with one submission, 95.4 and 91.8 with five parts: no difference,
+so the preset keeps the single submission.
+
 ## Gates at the new defaults (`gates/`)
 
 | Preset | validator | thinking | vision | codegen | defaults |
@@ -49,4 +54,4 @@ First token at 7.7K: 17.2 and 18.7 s with one submission, 17.5 and 18.5 s with f
 | gemma4 | 3/3 | VERIFIED | STRONG | STRONG 8/8 | STRONG |
 | inkling2 | 3/3 | VERIFIED | not run (text only) | STRONG 8/8 | STRONG |
 
-Not covered: depth past 8K, sampled decoding, and `gemma4-31b`.
+Not covered: sampled decoding and `gemma4-31b`; depth past 8K only through the regression baselines (32K).
