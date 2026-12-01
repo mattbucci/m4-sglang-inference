@@ -1,0 +1,21 @@
+diff --git a/src/_pytest/assertion/rewrite.py b/src/_pytest/assertion/rewrite.py
+index 157903faf..696b21a51 100644
+--- a/src/_pytest/assertion/rewrite.py
++++ b/src/_pytest/assertion/rewrite.py
+@@ -666,6 +666,8 @@ class AssertionRewriter(ast.NodeVisitor):
+         # We'll insert some special imports at the top of the module, but after any
+         # docstrings and __future__ imports, so first figure out where that is.
+         doc = getattr(mod, "docstring", None)
++        if not isinstance(doc, str):
++            doc = None
+         expect_docstring = doc is None
+         if doc is not None and self.is_rewrite_disabled(doc):
+             return
+@@ -676,6 +678,7 @@ class AssertionRewriter(ast.NodeVisitor):
+                 expect_docstring
+                 and isinstance(item, ast.Expr)
+                 and isinstance(item.value, ast.Constant)
++                and isinstance(item.value.value, str)
+             ):
+                 doc = item.value.value
+                 if self.is_rewrite_disabled(doc):

@@ -1,0 +1,117 @@
+diff --git a/CHANGES b/CHANGES
+index d0b6bc4f4..d128ee721 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -55,6 +55,9 @@ Deprecated
+ Features added
+ --------------
+ 
++* #10325: autodoc: The ``:inherited-members:`` option now accepts a list of
++  ancestor class names.  Only members inherited from these classes are left
++  out; members inherited from other base classes are still documented.
+ * #9075: autodoc: The default value of :confval:`autodoc_typehints_format` is
+   changed to ``'smart'``.  It will suppress the leading module names of
+   typehints (ex. ``io.StringIO`` -> ``StringIO``).
+diff --git a/doc/usage/extensions/autodoc.rst b/doc/usage/extensions/autodoc.rst
+index e3d551dd4..de56c6d7d 100644
+--- a/doc/usage/extensions/autodoc.rst
++++ b/doc/usage/extensions/autodoc.rst
+@@ -252,15 +252,26 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+      This can be combined with ``undoc-members`` to document *all* available
+      members of the class or module.
+ 
+-     It can take an ancestor class not to document inherited members from it.
+-     By default, members of ``object`` class are not documented.  To show them
+-     all, give ``None`` to the option.
++     It can take a comma-separated list of ancestor classes not to document
++     inherited members from them.  Only members inherited from these classes
++     are left out; members inherited from other base classes (and from their
++     ancestors) are still documented.  By default, members of ``object`` class
++     are not documented.  To show them all, give ``None`` to the option.
+ 
+      For example; If your class ``Foo`` is derived from ``list`` class and
+      you don't want to document ``list.__len__()``, you should specify a
+      option ``:inherited-members: list`` to avoid special members of list
+      class.
+ 
++     You can also give multiple ancestor classes, e.g.::
++
++        .. autoclass:: example.MyClass
++           :members:
++           :inherited-members: list, dict
++
++     In this example, members inherited from ``list`` and ``dict`` will be
++     left out, while members inherited from other base classes are documented.
++
+      Another example; If your class Foo has ``__str__`` special method and
+      autodoc directive has both ``inherited-members`` and ``special-members``,
+      ``__str__`` will be documented as in the past, but other special method
+@@ -275,6 +286,10 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+ 
+         It takes an ancestor class name as an argument.
+ 
++     .. versionchanged:: 5.0
++
++        It takes a comma-separated list of ancestor class names as an argument.
++
+    * It's possible to override the signature for explicitly documented callable
+      objects (functions, methods, classes) with the regular syntax that will
+      override the signature gained from introspection::
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..edefbe189 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -110,11 +110,11 @@ def exclude_members_option(arg: Any) -> Union[object, Set[str]]:
+ 
+ 
+ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+-    """Used to convert the :members: option to auto directives."""
++    """Used to convert the :inherited-members: option to auto directives."""
+     if arg in (None, True):
+-        return 'object'
++        return {'object'}
+     else:
+-        return arg
++        return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -679,17 +679,30 @@ class Documenter:
+         The user can override the skipping decision by connecting to the
+         ``autodoc-skip-member`` event.
+         """
++        named_classes = self.options.inherited_members
++        if named_classes is True:
++            # the flag form: ignore members inherited from object
++            named_classes = {'object'}
++        elif isinstance(named_classes, str):
++            # be compatible with a single class name
++            named_classes = {named_classes}
++        elif not isinstance(named_classes, (set, frozenset, list, tuple)):
++            named_classes = set()
++        named_classes = set(named_classes)
++
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
+                 for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
+-                        # given member is a member of specified *super class*
+-                        return True
+-                    elif name in cls.__dict__:
+-                        return False
+-                    elif name in self.get_attr(cls, '__annotations__', {}):
+-                        return False
+-                    elif isinstance(obj, ObjectMember) and obj.class_ is cls:
++                    member_defined = (name in cls.__dict__ or
++                                      name in self.get_attr(cls, '__annotations__', {}) or
++                                      (isinstance(obj, ObjectMember) and obj.class_ is cls))
++                    if cls.__name__ in named_classes and cls is not self.object:
++                        # the member is inherited from a specified *super class*
++                        if member_defined:
++                            return True
++                        continue
++                    if member_defined:
++                        # the member is defined in (or inherits from) a non-specified class
+                         return False
+ 
+             return False

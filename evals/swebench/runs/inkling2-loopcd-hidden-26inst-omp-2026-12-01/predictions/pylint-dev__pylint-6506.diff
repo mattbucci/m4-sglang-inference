@@ -1,0 +1,95 @@
+diff --git a/pylint/__init__.py b/pylint/__init__.py
+index 3aa4b7f9..f5958570 100644
+--- a/pylint/__init__.py
++++ b/pylint/__init__.py
+@@ -10,6 +10,7 @@ from collections.abc import Sequence
+ from typing import NoReturn
+ 
+ from pylint.__pkginfo__ import __version__
++from pylint.config.exceptions import _UnrecognizedOptionError
+ 
+ # pylint: disable=import-outside-toplevel
+ 
+@@ -25,6 +26,13 @@ def run_pylint(argv: Sequence[str] | None = None) -> None:
+         PylintRun(argv or sys.argv[1:])
+     except KeyboardInterrupt:
+         sys.exit(1)
++    except _UnrecognizedOptionError as exc:
++        print("usage: pylint [options] [files ...]", file=sys.stderr)
++        print(
++            f"pylint: error: unrecognized arguments: {' '.join(exc.raw_options)}",
++            file=sys.stderr,
++        )
++        sys.exit(32)
+ 
+ 
+ def run_epylint(argv: Sequence[str] | None = None) -> NoReturn:
+diff --git a/pylint/config/arguments_manager.py b/pylint/config/arguments_manager.py
+index f5bd88e3..2cb33ea3 100644
+--- a/pylint/config/arguments_manager.py
++++ b/pylint/config/arguments_manager.py
+@@ -243,11 +243,16 @@ class _ArgumentsManager:
+             arguments, self.config
+         )
+         unrecognized_options: list[str] = []
++        raw_unrecognized_options: list[str] = []
+         for opt in parsed_args:
+             if opt.startswith("--"):
+                 unrecognized_options.append(opt[2:])
++                raw_unrecognized_options.append(opt)
+         if unrecognized_options:
+-            raise _UnrecognizedOptionError(options=unrecognized_options)
++            raise _UnrecognizedOptionError(
++                options=unrecognized_options,
++                raw_options=raw_unrecognized_options,
++            )
+ 
+     def _parse_command_line_configuration(
+         self, arguments: Sequence[str] | None = None
+diff --git a/pylint/config/config_initialization.py b/pylint/config/config_initialization.py
+index 24e453a7..b84e25f6 100644
+--- a/pylint/config/config_initialization.py
++++ b/pylint/config/config_initialization.py
+@@ -74,15 +74,21 @@ def _config_initialization(
+ 
+     # Check if there are any options that we do not recognize
+     unrecognized_options: list[str] = []
++    raw_unrecognized_options: list[str] = []
+     for opt in parsed_args_list:
+         if opt.startswith("--"):
+             unrecognized_options.append(opt[2:])
++            raw_unrecognized_options.append(opt)
+         elif opt.startswith("-"):
+             unrecognized_options.append(opt[1:])
++            raw_unrecognized_options.append(opt)
+     if unrecognized_options:
+         msg = ", ".join(unrecognized_options)
+         linter.add_message("unrecognized-option", line=0, args=msg)
+-        raise _UnrecognizedOptionError(options=unrecognized_options)
++        raise _UnrecognizedOptionError(
++            options=unrecognized_options,
++            raw_options=raw_unrecognized_options,
++        )
+ 
+     # Set the current module to configuration as we don't know where
+     # the --load-plugins key is coming from
+diff --git a/pylint/config/exceptions.py b/pylint/config/exceptions.py
+index 74a001c2..0bba7b52 100644
+--- a/pylint/config/exceptions.py
++++ b/pylint/config/exceptions.py
+@@ -14,8 +14,14 @@ class UnrecognizedArgumentAction(Exception):
+ class _UnrecognizedOptionError(Exception):
+     """Raised if an ArgumentManager instance tries to parse an option that is unknown."""
+ 
+-    def __init__(self, options: list[str], *args: object) -> None:
++    def __init__(
++        self,
++        options: list[str],
++        raw_options: list[str] | None = None,
++        *args: object,
++    ) -> None:
+         self.options = options
++        self.raw_options = raw_options if raw_options is not None else options
+         super().__init__(*args)
+ 
+ 

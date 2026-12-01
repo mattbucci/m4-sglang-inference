@@ -1,0 +1,65 @@
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 7649c39262..e426068da0 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -16,6 +16,23 @@ from django.db.utils import DatabaseError, NotSupportedError
+ from django.utils.deprecation import RemovedInDjango31Warning
+ from django.utils.hashable import make_hashable
+ 
++
++def contains_raw_sql(expression):
++    """
++    Return True if the expression tree contains a RawSQL expression.
++
++    RawSQL expressions can't be compared reliably (e.g. they may span
++    multiple lines), so duplicate detection must be skipped for them.
++    """
++    if expression is None:
++        return False
++    if isinstance(expression, RawSQL):
++        return True
++    return any(
++        contains_raw_sql(source) for source in expression.get_source_expressions()
++    )
++
++
+ FORCE = object()
+ 
+ 
+@@ -333,6 +350,7 @@ class SQLCompiler:
+ 
+         for expr, is_ref in order_by:
+             resolved = expr.resolve_expression(self.query, allow_joins=True, reuse=None)
++            skip_dedup = contains_raw_sql(resolved)
+             if self.query.combinator:
+                 src = resolved.get_source_expressions()[0]
+                 # Relabel order by columns to raw numbers if this is a combined
+@@ -352,7 +370,11 @@ class SQLCompiler:
+             # Don't add the same column twice, but the order direction is
+             # not taken into account so we strip it. When this entire method
+             # is refactored into expressions, then we can check each part as we
+-            # generate it.
++            # generate it. RawSQL expressions are never deduplicated since
++            # they can't be compared reliably.
++            if skip_dedup:
++                result.append((resolved, (sql, params, is_ref)))
++                continue
+             without_ordering = self.ordering_parts.search(sql).group(1)
+             params_hash = make_hashable(params)
+             if (without_ordering, params_hash) in seen:
+@@ -366,6 +388,15 @@ class SQLCompiler:
+         if self.query.distinct and not self.query.distinct_fields:
+             select_sql = [t[1] for t in select]
+             for expr, (sql, params, is_ref) in order_by:
++                if contains_raw_sql(expr):
++                    # RawSQL expressions can't be compared reliably, so always
++                    # add them to the extra select.
++                    if is_ref:
++                        continue
++                    expression = getattr(expr, 'expression', expr)
++                    expr_sql, expr_params = self.compile(expression)
++                    extra_select.append((expr, (expr_sql, expr_params), None))
++                    continue
+                 without_ordering = self.ordering_parts.search(sql).group(1)
+                 if not is_ref and (without_ordering, params) not in select_sql:
+                     extra_select.append((expr, (without_ordering, params), None))

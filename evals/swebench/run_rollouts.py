@@ -666,8 +666,10 @@ def main():
                                 print(f"  env: venv ready ({spec.get('python', '3.11')}, {len(spec.get('pip_packages', []))} pkgs)", flush=True)
                             else:
                                 print(f"  env: install FAILED — falling back to no-venv prompt", flush=True)
-                        except subprocess.CalledProcessError as e:
-                            print(f"  env: venv setup crashed: {e} — falling back", flush=True)
+                        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                            # A stalled package index is an environment failure, not a rollout
+                            # failure: the instance still runs, on the no-venv prompt.
+                            print(f"  env: venv setup crashed: {type(e).__name__}: {str(e)[:160]} — falling back", flush=True)
 
                 if venv:
                     template = PROMPT_TEMPLATE
