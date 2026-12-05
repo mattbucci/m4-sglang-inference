@@ -38,23 +38,23 @@ for preset in $PRESETS; do
     case "$preset" in
         coder-30b)
             ctx=131072
-            launch="--kv-cache-dtype turboquant --chunked-prefill-size 2048 --mem-fraction-static 0.5"
+            launch="--chunked-prefill-size 2048 --mem-fraction-static 0.5"
             ;;
         qwen36)
             ctx=32768
-            launch="--disable-radix-cache --kv-cache-dtype turboquant --chunked-prefill-size 2048 --mem-fraction-static 0.5 --enable-multimodal --tool-call-parser qwen3_coder"
+            launch="--disable-radix-cache --chunked-prefill-size 2048 --mem-fraction-static 0.5 --enable-multimodal --tool-call-parser qwen3_coder"
             ;;
         qwen35|qwen35-9b-8bit)
             ctx=32768
-            launch="--disable-radix-cache --kv-cache-dtype turboquant --chunked-prefill-size 2048 --mem-fraction-static 0.5 --enable-multimodal --tool-call-parser qwen3_coder"
+            launch="--disable-radix-cache --chunked-prefill-size 2048 --mem-fraction-static 0.5 --enable-multimodal --tool-call-parser qwen3_coder"
             ;;
         gemma4-31b)
             ctx=16384
-            launch="--disable-radix-cache --kv-cache-dtype turboquant --chunked-prefill-size 2048 --mem-fraction-static 0.5"
+            launch="--disable-radix-cache --chunked-prefill-size 2048 --mem-fraction-static 0.5"
             ;;
         *)
             ctx=32768
-            launch="--disable-radix-cache --kv-cache-dtype turboquant --chunked-prefill-size 2048 --mem-fraction-static 0.5"
+            launch="--disable-radix-cache --chunked-prefill-size 2048 --mem-fraction-static 0.5"
             ;;
     esac
 
