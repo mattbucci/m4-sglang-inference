@@ -546,8 +546,15 @@ apply_preset() {
             # once, 1.7 GB); 0 to 3 drafts per step, chosen per request from its acceptance:
             # 53 -> 61 tok/s on prose, 74 on code (benchmarks/perf/2026-12-05/qwen4-mtp/).
             # Without the head, or with DSPARK_DRAFT= (empty), the preset decodes plain.
+            # Patch 082: QWEN4_LOOP=<loop adapter dir> (sliderforthewin/Looped-Qwen4-35B-A3B's
+            # mlx/default_t2 or default_t3) runs layers 12..27 two or three passes per token;
+            # it turns the MTP head off (the head reads unlooped streams).
+            if [[ -n "${QWEN4_LOOP:-}" ]]; then
+                export SGLANG_MLX_QWEN4_LOOP="$QWEN4_LOOP"
+                DSPARK_DRAFT="${DSPARK_DRAFT-}"
+            fi
             MTP_HEAD="${MTP_DRAFTS:-$HOME/AI/models/mtp-drafts}/Qwen4-35B-A3B-mtp"
-            if [[ "$MODEL" == mlx-community/Qwen4-35B-A3B-4bit && -f "$MTP_HEAD/config.json" ]]; then
+            if [[ -z "${QWEN4_LOOP:-}" && "$MODEL" == mlx-community/Qwen4-35B-A3B-4bit && -f "$MTP_HEAD/config.json" ]]; then
                 DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}"
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
                 export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"

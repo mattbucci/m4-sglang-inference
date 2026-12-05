@@ -1,0 +1,268 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 212081bd19..64b49f48bb 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -82,7 +82,7 @@ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+ from sglang.srt.hardware_backend.mlx import sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+-from sglang.srt.hardware_backend.mlx import qwen4_vision
++from sglang.srt.hardware_backend.mlx import qwen4_loop, qwen4_vision
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import GRID as PREFIX_GRID
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_TAIL
+@@ -680,8 +680,10 @@ class MlxModelRunner:
+         if not hasattr(self.model, "make_cache"):
+             return False
+         cache = self.model.make_cache()
+-        if len(cache) != len(attn_attrs):
++        if len(cache) < len(attn_attrs):
+             return False
++        # A looped Qwen4 (patch 082) appends its extra passes' entries after the layers'.
++        cache = cache[: len(attn_attrs)]
+         return any(
+             attr is not None and type(entry).__name__ == "CacheList"
+             for attr, entry in zip(attn_attrs, cache)
+@@ -1294,6 +1296,13 @@ class MlxModelRunner:
+                     f"{bytes_after / 1024**3:.2f} GB ({pct_reduction:.1f}% reduction)"
+                 )
+ 
++        # Patch 082: a looped Qwen4 (SGLANG_MLX_QWEN4_LOOP = a loop adapter directory).
++        loop_dir = os.environ.get("SGLANG_MLX_QWEN4_LOOP")
++        if loop_dir and qwen4_loop.supports(self.model):
++            qwen4_loop.install(self.model, qwen4_loop.Qwen4LoopAdapter.load(loop_dir))
++        elif loop_dir:
++            logger.warning("SGLANG_MLX_QWEN4_LOOP ignored: %s is not a Qwen4 model", type(self.model).__name__)
++
+         # Force-evaluate weights so mx.get_active_memory() reflects
+         # actual usage before attention KV pool sizing.
+         mx.eval(self.model.parameters())
+@@ -3277,6 +3286,10 @@ class MlxModelRunner:
+         ):
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT (Qwen4 MTP head) needs the qwen4 preset; ignored")
+             return
++        if getattr(self.model, "loop_adapter", None) is not None:
++            # The head reads unlooped streams, and its rollback records each layer once per forward.
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Qwen4 MTP head) ignored: the model is looped (patch 082)")
++            return
+         bits = int(os.environ.get("SGLANG_MLX_MTP_BITS", "8")) or None
+         self._dspark = load_qwen4_mtp(draft_dir, self.model, quantize_bits=bits)
+         self._dspark_context_cls = _context_cls()
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py b/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py
+new file mode 100644
+index 0000000000..f81bc958a4
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py
+@@ -0,0 +1,212 @@
++"""Looped Qwen4 (patch 082): the middle layers run T passes per token.
++
++`sliderforthewin/Looped-Qwen4-35B-A3B` (jasontitus/loopedqwen-next, format
++``mlx_serve_looped_qwen4_exp_v1``) keeps Qwen4-35B-A3B's weights and adds a small
++recurrence adapter. Layers ``core_start .. core_end - 1`` (12..27: four [3 GatedDeltaNet
+++ 1 sparse attention] blocks) run once on the anchor (the four streams entering
++``core_start``), giving s_0; each extra pass p = 1 .. T - 1 starts from
++
++    a + gs * (s_hat - a) + tanh(gm) * rms_match(delta, a)
++
++where a is the anchor, s_hat the previous pass's exit RMS-norm'd per stream and RMS-
++matched to a, and delta a rank-128 projection of the two norm'd inputs; before each
++mixer layer (the sparse-attention layers 15, 19, 23, 27) the pass's stream x becomes
++
++    (1 + tanh(dkappa)) * x + tanh(gamma) * rms_match(delta', x)
++
++with delta' a rank-128 projection of the previous pass's exit (``mixer_source:
++core_exit``). The last pass's exit goes through layers ``core_end ..`` once. The
++formulas are the reference's (``mlx_sidecar.MlxLoopedQwen4Adapter``,
++``delta_rms_match: true``).
++
++Each extra pass has its own caches for the looped layers: pass p at token t attends to
++pass p at earlier tokens. ``install`` swaps the trunk's class for the looped forward
++and appends ``(T - 1) * (core_end - core_start)`` entries to ``make_cache``; the base
++layers keep their own entries first, so code that reads a layer's cache by index is
++unchanged.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++FORMAT = "mlx_serve_looped_qwen4_exp_v1"
++EPS = 1e-6
++
++
++class Qwen4LoopAdapter:
++    def __init__(self, weights: dict[str, mx.array], meta: dict[str, Any]):
++        if meta.get("format") != FORMAT:
++            raise ValueError(f"loop adapter format {meta.get('format')!r}, expected {FORMAT!r}")
++        if meta.get("mixer_source", "core_exit") != "core_exit":
++            raise ValueError("only mixer_source=core_exit adapters are supported")
++        self.w = weights
++        self.num_passes = int(meta["num_passes"])
++        self.core_start = int(meta["core_start"])
++        self.core_end = int(meta["core_end"])
++        self.hc = int(meta["hc_count"])
++        self.d = int(meta["hidden_size"])
++        self.mixer_layers = frozenset(int(x) for x in meta.get("mixer_layers", ()))
++        self.s_hat_mode = str(meta.get("s_hat_mode", "rms_match"))
++        self.delta_rms_match = bool(meta.get("delta_rms_match", False))
++        if self.s_hat_mode not in ("rms_match", "mul_ref_rms"):
++            raise ValueError(f"s_hat_mode {self.s_hat_mode!r}")
++        if any(".a_t" in k and "lora" in k for k in weights) or meta.get("coda_lora_layers", 0):
++            raise ValueError("loop adapters with layer LoRAs are not supported (export with --strip-zero-loras)")
++        # Per-pass gates, tanh applied once here (the bundle keeps raw and tanh'd forms).
++        self.gates: dict[str, mx.array] = {}
++        for p in range(1, self.num_passes):
++            self.gates[f"{p}.gs"] = self._f32(f"pass.{p}.workspace_entry.gs_tanh")
++            self.gates[f"{p}.gm"] = self._tanh_gate(f"pass.{p}.workspace_entry.gm")
++            for lid in self.mixer_layers:
++                pre = f"pass.{p}.mixer.{lid}"
++                self.gates[f"{p}.{lid}.gamma"] = self._tanh_gate(f"{pre}.gamma")
++                if self.delta_rms_match:
++                    k = f"{pre}.one_plus_dkappa_tanh"
++                    self.gates[f"{p}.{lid}.kappa"] = (
++                        self._f32(k) if k in weights else 1.0 + mx.tanh(self._f32(f"{pre}.one_plus_dkappa") - 1.0)
++                    )
++                else:
++                    self.gates[f"{p}.{lid}.kappa"] = self._f32(f"{pre}.one_plus_dkappa")
++
++    @classmethod
++    def load(cls, path: str | Path) -> "Qwen4LoopAdapter":
++        path = Path(path).expanduser()
++        meta = json.loads((path / "loop_adapter_mlx.json").read_text())
++        return cls(mx.load(str(path / "loop_adapter_mlx.safetensors")), meta)
++
++    def _f32(self, key: str) -> mx.array:
++        return self.w[key].astype(mx.float32)
++
++    def _tanh_gate(self, key: str) -> mx.array:
++        if not self.delta_rms_match:
++            return self._f32(key)
++        return self._f32(key + "_tanh") if key + "_tanh" in self.w else mx.tanh(self._f32(key))
++
++    def _norm(self, x4: mx.array, weight_key: str) -> mx.array:
++        """RMSNorm per stream with a zero-centered (1 + w) weight, in float32."""
++        inv = mx.rsqrt(mx.mean(x4 * x4, axis=-1, keepdims=True) + EPS)
++        return x4 * inv * (1.0 + self._f32(weight_key))
++
++    @staticmethod
++    def _rms_match(src: mx.array, ref: mx.array) -> mx.array:
++        s = mx.sqrt(mx.mean(src * src, axis=-1, keepdims=True) + EPS)
++        r = mx.sqrt(mx.mean(ref * ref, axis=-1, keepdims=True) + EPS)
++        return src * (r / s)
++
++    def _streams(self, x: mx.array) -> mx.array:
++        return x.astype(mx.float32).reshape(*x.shape[:-1], self.hc, self.d)
++
++    def entry(self, p: int, anchor: mx.array, s_prev: mx.array) -> mx.array:
++        """The input of extra pass ``p``: anchor and previous exit are [B, S, hc * d]."""
++        a, s = self._streams(anchor), self._streams(s_prev)
++        ns = self._norm(s, "workspace_entry.norm_s.weight")
++        na = self._norm(a, "workspace_entry.norm_a.weight")
++        if self.s_hat_mode == "mul_ref_rms":
++            s_hat = ns * mx.sqrt(mx.mean(a * a, axis=-1, keepdims=True) + EPS)
++        else:
++            s_hat = self._rms_match(ns, a)
++        flat = mx.concatenate([ns.reshape(*ns.shape[:-2], -1), na.reshape(*na.shape[:-2], -1)], axis=-1)
++        a_t = self.w["workspace_entry.entry_a_t"]
++        delta = ((flat.astype(a_t.dtype) @ a_t) @ self.w["workspace_entry.entry_b_t"]).astype(mx.float32)
++        delta = delta.reshape(a.shape)
++        if self.delta_rms_match:
++            delta = self._rms_match(delta, a)
++        out = a + self.gates[f"{p}.gs"] * (s_hat - a) + self.gates[f"{p}.gm"] * delta
++        return out.reshape(anchor.shape).astype(anchor.dtype)
++
++    def mix(self, p: int, lid: int, x: mx.array, s_prev: mx.array) -> mx.array:
++        """Pass ``p``'s stream before mixer layer ``lid``, from the previous pass's exit."""
++        m = self._streams(s_prev)
++        u = self._norm(m, f"mixer.{lid}.norm.weight").reshape(*m.shape[:-2], -1)
++        a_t = self.w[f"mixer.{lid}.mix_a_t"]
++        delta = ((u.astype(a_t.dtype) @ a_t) @ self.w[f"mixer.{lid}.mix_b_t"]).astype(mx.float32)
++        x4 = self._streams(x)
++        delta = delta.reshape(x4.shape)
++        if self.delta_rms_match:
++            delta = self._rms_match(delta, x4)
++        out = self.gates[f"{p}.{lid}.kappa"] * x4 + self.gates[f"{p}.{lid}.gamma"] * delta
++        return out.reshape(x.shape).astype(x.dtype)
++
++
++def supports(model: Any) -> bool:
++    return type(model).__module__.startswith("mlx_lm.models.qwen4_exp") and hasattr(model, "model")
++
++
++def install(model: Any, adapter: Qwen4LoopAdapter) -> None:
++    """Loop ``model`` (mlx-lm qwen4_exp) with ``adapter``: trunk forward and cache list."""
++    from mlx_lm.layers.attention import create_attention_mask
++    from mlx_lm.layers.recurrent import create_ssm_mask
++    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
++    from mlx_lm.models.qwen4_exp.layers import image_positions
++
++    inner = model.model
++    n = len(inner.layers)
++    lo, hi, T = adapter.core_start, adapter.core_end, adapter.num_passes
++    if not (0 < lo < hi <= n) or any(inner.layers[i].ple is not None for i in range(lo, hi)):
++        raise ValueError(f"core {lo}..{hi} does not fit this model's {n} layers")
++    width = hi - lo
++    base_cls = type(inner)
++
++    def looped_call(self, ids, cache=None, input_embeddings=None, deltas=None):
++        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
++        if cache is None:
++            cache = [None] * (n + (T - 1) * width)
++        attn_cache = cache[self.first_attention]
++        mask = create_attention_mask(h, cache=attn_cache[0] if attn_cache is not None else None)
++        conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
++        positions = image_positions(
++            deltas, self.position_state(cache),
++            attn_cache[0].offset if attn_cache is not None else 0,
++            length=h.shape[1], block=self.block,
++        )
++        h = mx.tile(h, (1, 1, self.hc))
++
++        def run(i, x, c):
++            return self.layers[i](x, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions)
++
++        for i in range(lo):
++            h = run(i, h, cache[i])
++        anchor = h
++        for i in range(lo, hi):
++            h = run(i, h, cache[i])
++        s_prev = h
++        for p in range(1, T):
++            x = adapter.entry(p, anchor, s_prev)
++            base = n + (p - 1) * width
++            for j, i in enumerate(range(lo, hi)):
++                if i in adapter.mixer_layers:
++                    x = adapter.mix(p, i, x, s_prev)
++                x = run(i, x, cache[base + j])
++            s_prev = x
++        h = s_prev
++        for i in range(hi, n):
++            h = run(i, h, cache[i])
++        return self.hyper_connection_mixer(h)
++
++    inner.__class__ = type(base_cls.__name__, (base_cls,), {"__call__": looped_call})
++    base_make_cache = model.make_cache
++
++    def make_cache():
++        caches = base_make_cache()
++        for _ in range(1, T):
++            for i in range(lo, hi):
++                if inner.layers[i].layer_type == "full_attention":
++                    caches.append(CacheList(KVCache(), KVCache()))
++                else:
++                    caches.append(ArraysCache(2))
++        return caches
++
++    model.make_cache = make_cache
++    model.loop_adapter = adapter
++    logger.info(
++        "MLX looped Qwen4: layers %d..%d run %d passes per token (%d extra cache entries)",
++        lo, hi - 1, T, (T - 1) * width,
++    )
