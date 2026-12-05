@@ -532,8 +532,10 @@ apply_preset() {
             # tower). mlx-lm PR 2141 runs it, so it uses its own conda env
             # (scripts/setup_qwen4_env.sh). Patch 077: the runner keeps the model's
             # own cache list per request (native cache mode, as inkling2) with the
-            # native prefix cache for follow-up turns; text only. reasoning_effort
-            # ("off", "low", "high", "xhigh") sets thinking; enable_thinking=false is "off".
+            # native prefix cache for follow-up turns. Patch 080: images (the vision
+            # tower runs on SGLang's patch rows; the prefix cache keys each image by its
+            # pixels). reasoning_effort ("off", "low", "high", "xhigh") sets thinking;
+            # enable_thinking=false is "off".
             CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-100-qwen4}"
             MODEL="${MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
             # Patches 038 and 077 (=1 restores the single submission): a decode step
@@ -544,7 +546,7 @@ apply_preset() {
             # <think>, </think>, <tool_call> and </tool_call> are special tokens in
             # this tokenizer; patch 078 keeps them in the decoded text for the parsers.
             REASONING="--reasoning-parser qwen3"
-            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen3_coder --disable-radix-cache"
+            EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser qwen3_coder --disable-radix-cache"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
         flint)
