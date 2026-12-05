@@ -42,7 +42,7 @@ Every preset whose weights are on disk, on its defaults, port 23340.
 | `inkling2` | 3/3 | VERIFIED | | | STRONG | STRONG | |
 | `nemotron-30b` | 3/3 | VERIFIED | | | STRONG | STRONG | |
 | `flint` | 3/3 | VERIFIED | | | STRONG | STRONG | |
-| `gemma4-31b` | 3/3 | VERIFIED | STRONG | STRONG | STRONG | STRONG | WEAK (49.8 s) |
+| `gemma4-31b` | 3/3 | VERIFIED | STRONG | STRONG | STRONG | STRONG | STRONG (3.79 s, after 018 below) |
 | `qwen36-27b` | 3/3 | VERIFIED | STRONG | STRONG | STRONG | STRONG | STRONG (2.95 s) |
 | `qwen36-27b` + Qwen3.8-27B | 3/3 | VERIFIED | STRONG | | STRONG | STRONG | |
 | `qwen36-27b` + Qwopus3.8 (in-house) | 3/3 | VERIFIED | STRONG | | STRONG | STRONG | |
@@ -50,7 +50,24 @@ Every preset whose weights are on disk, on its defaults, port 23340.
 Not run: `coder-30b`, `qwen3-moe`, `qwen3-32b`, `qwen35`, `qwen35-9b-8bit`, `devstral` (weights not
 on disk).
 
-Open: `gemma4-31b` sessions, worst follow-up 49.8 s against 3.61 s on v0.5.23
-(`benchmarks/perf/2026-11-30/pool-sizer/sessions-gate/`): in the third turn one of the four
-conversations re-prefills its whole history while the other three hit. `gemma4` video answers
-"down" for a circle moving right; no earlier video verdict exists for that preset.
+`gemma4` video reads PARTIAL on v0.5.23 too (two runs on the old tree, `components/sglang-v0.5.23`
+via `PYTHONPATH`): the 26B model answers "down" for a circle moving right; the stack is not involved.
+
+## Patch 018 after the first sweep (`slots_check.sh`, `slots.txt`)
+
+The first sweep read `gemma4-31b` sessions WEAK: worst follow-up 49.8 s against 3.61 s on v0.5.23
+(`benchmarks/perf/2026-11-30/pool-sizer/sessions-gate/`). Logged admission showed why: the pre-pass
+reserved the pool sizer's four slots per admitted request, so three follow-ups admitted together
+asked for 12 of the 16 slots with none free and evicted 8 cached states; on 1.0 that took one
+conversation's whole path, and its next turn re-prefilled 4.6K tokens. A request takes at most two
+slots before its first forward (a working slot unless it holds one, a chunk-tracking slot unless it
+holds one), and 018 now reserves those.
+
+| Preset | Sessions (worst follow-up) | Distinct requests, 3x the slots, at full concurrency | Server errors |
+|--------|---------------------------:|------------------------------------------------------:|--------------:|
+| `gemma4-31b` | STRONG (3.79 s) | 48 of 48 finished (16 slots) | 0 |
+| `gemma4` | STRONG (0.85 s) | 96 of 96 (32) | 0 |
+| `qwen36` | STRONG (0.68 s) | 192 of 192 (64) | 0 |
+| `qwen36-27b` | STRONG (2.86 s) | 192 of 192 (64) | 0 |
+| `nemotron-30b` | STRONG (0.95 s) | 192 of 192 (64) | 0 |
+| `flint` | STRONG (0.74 s) | 192 of 192 (64) | 0 |

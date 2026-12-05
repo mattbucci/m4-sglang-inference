@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
-index 723ea8eb0d..f2df7d24e4 100644
+index 723ea8eb0d..8072c80786 100644
 --- a/python/sglang/srt/mem_cache/allocation.py
 +++ b/python/sglang/srt/mem_cache/allocation.py
-@@ -253,6 +253,33 @@ def alloc_paged_token_slots_extend(
+@@ -253,6 +253,37 @@ def alloc_paged_token_slots_extend(
      return out_cache_loc
  
  
@@ -22,11 +22,15 @@ index 723ea8eb0d..f2df7d24e4 100644
 +    allocator = getattr(req_to_token_pool, "mamba_allocator", None)
 +    if allocator is None or tree_cache is None or not tree_cache.supports_mamba():
 +        return True
-+    from sglang.srt.hardware_backend.mlx.model_runner_stub import MLX_AUX_STATE_SIZE_MAX_RUNNING_REQUESTS_RATIO
-+
-+    # Same per-request slot ratio the MLX stub sizes the pool with (live
-+    # snapshot plus ping-pong tracking slots).
-+    needed = len(reqs) * MLX_AUX_STATE_SIZE_MAX_RUNNING_REQUESTS_RATIO
++    # The slots these requests take before their first forward: a working slot
++    # unless a request holds one, and a chunk-tracking slot unless it holds one
++    # (the tracking slot falls back to leaf-only caching when none is free).
++    # Reserving the pool sizer's per-request ratio instead evicts cached
++    # conversations for headroom no request takes.
++    needed = sum(
++        int(not req.kv.holds_mamba) + int(req.kv.mamba_ping_pong_track_buffer is None)
++        for req in reqs
++    )
 +    available = allocator.schedulable_available_size()
 +    if available < needed:
 +        tree_cache.evict_for_alloc(KVDemand(state_slots=needed - available))
@@ -36,7 +40,7 @@ index 723ea8eb0d..f2df7d24e4 100644
  @capacity_decision
  def ensure_mamba_capacity(
      req_to_token_pool: ReqToTokenPool,
-@@ -262,7 +289,7 @@ def ensure_mamba_capacity(
+@@ -262,7 +293,7 @@ def ensure_mamba_capacity(
  ) -> bool:
      """Reclaim the Mamba slots needed before binding any request rows."""
      if not req_to_token_pool.holds_state_slots:
