@@ -116,7 +116,7 @@ MODELS = {
     "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
     "gemma4": _model("Gemma 4 26B-A4B 4-bit (MoE, SWA)", "moe", "4bit", "forest", "d", baseline="gemma4"),
     "qwen4": _model("Qwen4-35B-A3B 4-bit (MoE + DeltaNet + sparse attention)", "moe", "4bit", "crimson", "x",
-                    baseline="qwen4"),
+                    baseline="qwen4", streams=["perf/2026-12-05/qwen4-streams/qwen4.streams-p1.json"]),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",

@@ -34,6 +34,7 @@ HUB = os.path.expanduser("~/.cache/huggingface/hub")
 # generate_charts.MODELS key -> checkpoint (hub repo id or a local directory)
 CHECKPOINTS = {
     "qwen36": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "qwen4": "mlx-community/Qwen4-35B-A3B-4bit",
     "coder-30b": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ",
     "qwen3-moe": "mlx-community/Qwen3-30B-A3B-4bit-DWQ",
     "nemotron-30b": "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit",
@@ -79,7 +80,9 @@ def attention_layers(text):
     layer_types = text.get("layer_types")
     if layer_types:
         window = text.get("sliding_window")
-        return [window if kind == "sliding_attention" else None
+        # Qwen4's sparse attention: a decoded token reads the keys its indexer picks.
+        full = text.get("indexer_budget")
+        return [window if kind == "sliding_attention" else full
                 for kind in layer_types if kind in ("full_attention", "sliding_attention")]
     pattern = text.get("hybrid_override_pattern")
     if pattern:

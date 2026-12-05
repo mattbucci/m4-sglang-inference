@@ -23,7 +23,8 @@ BYTES = {"U8": 1, "I8": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
 def family(name: str) -> str:
     if "vision" in name or "visual" in name:
         return "vision tower"
-    if "embed_tokens" in name:
+    if "embed_tokens" in name or "ngram_embedding" in name:
+        # Qwen4's n-gram tables are looked up a few rows per token, like token embeddings.
         return "embedding"
     if "lm_head" in name:
         return "lm_head"

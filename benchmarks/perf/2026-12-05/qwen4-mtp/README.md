@@ -37,6 +37,12 @@ validate 3/3, thinking VERIFIED, codegen, defaults, sessions (worst follow-up 4.
 video and tool edit (6/6) STRONG, penalties PASS, the image prefix check PASS, three interleaved
 conversations 0.17 s on follow-ups with code words right; no traceback.
 
+## Quality with the head on (`benchmarks/quality/Qwen4-35B-A3B-mtp.json`)
+
+`eval_and_chart.py --no-thinking`, the same settings as the plain run: MMLU 78 % (plain 81 %),
+HumanEval (base completion) 80 % (65 %), LAB-Bench 30.9 % (31.4 %), needle 2 of 3 (the same 1K
+refusal). Every difference is inside the sampling error of 100 / 20 / 175 questions.
+
 ## Greedy text and the target's distribution
 
 Greedy text with the head parts from plain greedy text after 47 to 323 characters of 200-token
