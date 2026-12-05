@@ -10,8 +10,9 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 ## Results
 
-- **`qwen36`** (Qwen3.6-35B-A3B MoE+DeltaNet+VL) is the primary model: 99.6 / 80.5 / 65.1 tok/s
-  at 1K / 8K / 32K, codegen, vision and video STRONG, thinking VERIFIED.
+- **`qwen4`** (Qwen4-35B-A3B) is the production model: text only, one request at a time, 53.1 /
+  46.1 / 43.6 tok/s at 1K / 8K / 32K. **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
+  model: 99.6 / 80.5 / 65.1, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**: qwen36 engages 26/26 sealed instances and resolves 9/26 = 34.6 % on the
@@ -127,20 +128,20 @@ Checkpoint audits and the in-house 4-bit builds:
 
 | Preset | Model | Notes |
 |--------|-------|-------|
-| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | primary agentic model; `MODEL=~/AI/models/Qwen3.6-35B-A3B-4bit-inhouse` for the in-house build |
+| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | agentic + vision; `MODEL=~/AI/models/Qwen3.6-35B-A3B-4bit-inhouse` for the in-house build |
 | `coder-30b` [OK] | Qwen3-Coder-30B-A3B-DWQ MoE | fastest decode, direct chat-completion codegen |
 | `qwen3-moe` [OK] | Qwen3-30B-A3B-DWQ MoE | |
 | `qwen3-32b` [OK] | Qwen3-32B-DWQ dense | 32K ceiling (dense attention) |
 | `qwen35` [OK] | Qwen3.5-27B DeltaNet hybrid+VL | |
 | `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident |
-| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4; `DSPARK_DRAFT=` runs without the draft); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house MLX build, validator 3/3) |
+| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4; `DSPARK_DRAFT=` turns the draft off); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house build, validator 3/3) |
 | `devstral` [OK] | Devstral 24B + image VLM | custom chat template (`scripts/devstral_chat_template.jinja`) |
 | `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser; eight slots, decode steps of several requests run as one forward (patch 060) |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; a 32K cold read in 69 s, its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
-| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own conda env (`scripts/setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (patch 045): four slots sharing one decode forward (056-058), a prefix cache that serves follow-up turns (048, 063), text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
-| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own conda env (`scripts/setup_qwen4_env.sh`, mlx-lm PR 2141); native cache mode with the prefix cache (patch 077), one slot, text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8 |
+| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own env (`setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (045): four slots, one decode forward (056-058), follow-up prefix cache (048, 063), text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
+| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), one slot, text only; validator 3/3, thinking VERIFIED, codegen, defaults, tool edit, sessions STRONG |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
 
@@ -168,7 +169,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 69 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
-./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
+./scripts/launch.sh qwen4                   # PRODUCTION (any preset from the table above)
 
 # Long-context (OOM guard mandatory for ≥32K: macOS has no OOM killer)
 bash scripts/common/oom_guard.sh &

@@ -4,11 +4,11 @@ SGLang with native MLX backend on Apple M4 Pro (64GB unified memory).
 
 **All inference MUST use SGLang with the MLX backend.** Set `SGLANG_USE_MLX=1` for all operations.
 
-**Stack: SGLang v1.0.0 + 69 patches.** Text and VLM/hybrid paths are
-production-validated. **`qwen36` is the primary agentic model** (codegen
-STRONG, vision STRONG, video STRONG, thinking VERIFIED); `coder-30b` /
+**Stack: SGLang v1.0.0 + 69 patches.** **`qwen4` is the production model**
+(gateway `m4`, text only); **`qwen36` is the agentic + vision model** (codegen/vision/video
+STRONG, thinking VERIFIED); `coder-30b` /
 `qwen3-moe` / `qwen3-32b`, `qwen35`, `devstral`, `nemotron-30b`, and `flint`
-(Recursive's coding-agent MoE, oQ8e default) all pass their gates — full probe matrix in [patches/README.md](patches/README.md).
+all pass their gates — full probe matrix in [patches/README.md](patches/README.md).
 Hybrid (DeltaNet/Mamba2) presets and `flint` run with the radix cache
 (`no_buffer` strategy; hits and cold runs are each deterministic, and a hit
 differs from a cold run only as much as two cold runs on different chunk sizes
@@ -28,7 +28,7 @@ do — chunk-grid bf16 noise); patch 028 keeps the overlap decode loop on.
 ```bash
 scripts/setup.sh                  # conda env, SGLang v1.0.0, MLX deps, apply 69 patches
 # Presets — [OK] = gate-validated; [WIP] = gates not run
-scripts/launch.sh qwen36          # [OK]  Qwen3.6-35B-A3B MoE+DeltaNet+VL (primary agentic)
+scripts/launch.sh qwen36          # [OK]  Qwen3.6-35B-A3B MoE+DeltaNet+VL (agentic + vision)
 scripts/launch.sh coder-30b       # [OK]  Qwen3-Coder-30B-A3B-DWQ MoE
 scripts/launch.sh qwen3-32b       # [OK]  Qwen3-32B-DWQ Dense
 scripts/launch.sh qwen3-moe       # [OK]  Qwen3-30B-A3B-DWQ MoE
@@ -41,7 +41,7 @@ scripts/launch.sh qwen36-27b      # [OK]  Qwen3.6-27B Dense+DeltaNet+VL
 MODEL=mlx-community/Qwen3.8-27B-4bit scripts/launch.sh qwen36-27b   # [OK]  Qwen3.8-27B Dense+DeltaNet+VL, DSpark draft on (14.7 to 26 tok/s; DSPARK_DRAFT= off)
 scripts/launch.sh gemma4          # [OK]  Gemma 4 26B-A4B MoE+VL (32K)
 scripts/launch.sh inkling2        # [OK]  Inkling-2-Mini (own env: setup_inkling_env.sh)
-scripts/launch.sh qwen4           # [OK]  Qwen4-35B-A3B MoE+DeltaNet+QSA (own env)
+scripts/launch.sh qwen4           # [OK]  Qwen4-35B-A3B MoE+DeltaNet+QSA (production, own env)
 scripts/launch.sh gemma4-31b      # [OK]  Gemma 4 31B Dense+VL (32K), assistant draft on (12 to 24 tok/s)
 
 # Capability gates (run AFTER server is up on PORT 23334)

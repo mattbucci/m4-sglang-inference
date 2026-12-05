@@ -1,0 +1,29 @@
+# 2026-12-05 09:56 sglang 1.0.0 phases A B C D
+## A production preset 09:56
+  validate               rc=0   16s  --- 3/3 passed in 15.1s ---
+  thinking               rc=0   10s  THINKING VERIFIED
+  vision                 rc=0    3s  VERDICT: STRONG
+  video                  rc=0    1s  VERDICT: STRONG
+  codegen                rc=0    3s  VERDICT: STRONG
+  defaults               rc=0    1s  VERDICT: STRONG
+  sessions               rc=0   39s  VERDICT: STRONG (4 conversations, worst follow-up 0.77 s, opening 18.41 s, code words ok)
+  tool_edit              rc=0   38s  VERDICT: STRONG
+  penalties              rc=0    4s  RESULT PASS
+  concurrent_positions   rc=1   30s  FAIL
+  thinking_under_load    rc=0  137s  PASS
+  interleaved            rc=0   50s   "code_words_ok": true
+  interleaved_conc       rc=0   15s   "code_words_ok": true
+  hit_determinism        rc=0  105s  RESULT: PASS
+  followup               rc=0  259s    tail  3000: cases 6, identical tokens 1, agree steps 24.3, KL first median 1.33e-03 mean 9.84e-04, KL mean 4.29e-03, max 5.89e-02
+  finish_state           rc=2    0s  
+  streams                rc=0   57s  wrote /Users/letsrtfm/AI/m4-sglang-inference/benchmarks/perf/2026-12-05/qwen36-promote/streams.json
+  loops                  rc=0  775s  
+  quality                rc=0  520s  Needle ([1024, 4096, 16384])...
+  tracebacks in the server log: 0
+## B decode at depth 10:31
+  depth                  rc=1  149s    File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/decode_ab.py", line 68, in one_request
+[q36deep-v100] cold   68471 tok: cached None, ttft 144.5385 s, prefill 473.7 tok/s, decode 59.25 tok/s
+    cold = one_request(base, prompt, a.max_tokens, a.timeout, sampling)
+  wired peak 25.80 GB
+  tracebacks in the server log: 0
+## C depth recall at the 215,040 label 10:34
