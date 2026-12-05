@@ -1,6 +1,6 @@
 # Patches — SGLang v1.0.0 on Apple Silicon
 
-Sixty-eight patches on top of the `v1.0.0` pin (commit `168f85b`), applied in
+Sixty-nine patches on top of the `v1.0.0` pin (commit `168f85b`), applied in
 numeric order by `scripts/setup.sh`. Numbering is sparse; retired numbers are
 not reused. 002–007 and 014 form the text/processor stack; 008 adds the VLM /
 hybrid (DeltaNet/Mamba2) path; 015 removes the deep-prefill growth ladder; 018
@@ -72,7 +72,8 @@ drafter's verify forward to the GPU in parts (`gemma4`, `inkling2`); 076 gives t
 adaptive draft count Gemma 4 MoE step costs (opt-in); 077 runs Qwen4 on its own
 caches (native cache mode for grouped attention caches, a prefix-cache snapshot of
 any mlx-lm cache list); 078 reads the Qwen4 release config and keeps special think
-delimiters in the decoded text.
+delimiters in the decoded text; 079 keeps one BOS on a chat prompt the engine encodes
+as text.
 
 Sampling is upstream: `--mlx-enable-sampling` (set by every `launch.sh`
 preset) turns on per-request temperature/top-p/top-k/min-p, logit_bias,
@@ -160,6 +161,7 @@ defaults, temperature 1.0 with no truncation, unless the preset passes
 | 076 | mlx-gemma4-moe-draft-policy | `hardware_backend/mlx/dspark_policy.py`, `hardware_backend/mlx/model_runner.py` | On the Gemma 4 26B MoE a verify row costs two thirds of a plain step (14.9 / 24.8 / 34.6 ms for one / two / three rows at 1K, 18.5 / 32.0 / 44.9 at 28K, proposal included), so the assistant draft pays only above about 65 % acceptance, and a request's acceptance ranges from 61 % to 98 % on the depth bench. `SGLANG_MLX_DSPARK_ADAPTIVE=1` on a Gemma assistant draft whose target has the MoE block installs `gemma4_moe_policy`: the draft-count policy of the DSpark drafts with these step costs, a prior that starts a request drafting (0.80 for the first draft, 0.72 for two), and a probe every 8 undrafted steps. Other Gemma targets log that they have no step costs and keep the fixed count. Off by default; the `gemma4` preset keeps one fixed draft. Served with `SGLANG_MLX_DSPARK_DRAFTS=2`, greedy 256-token replies: 84.9 against 79.4 tok/s at 957 prompt tokens, 76.1 against 62.0 at 7,599 (the 61 % prompt) and 64.0 against 61.7 at 27,840; on six short prose and code prompts 74.2 against 76.5 and 83.0 against 84.4 greedy, 71.1 against 71.7 and 80.0 against 79.8 sampled. Text is the same at any draft count. Receipts: `benchmarks/perf/2026-12-01/moe-step/`. Unit test: `scripts/eval/test_dspark_policy_unit.py` (`GemmaMoe`). |
 | 077 | mlx-qwen4-native-cache | `hardware_backend/mlx/model_runner.py`, `hardware_backend/mlx/native_prefix_cache.py`, `hardware_backend/mlx/inkling2_loopcd.py` | Qwen4 (mlx-lm's `qwen4_exp`, ml-explore/mlx-lm#2141) exposes attention modules the contract recognises, but each Qwen Sparse Attention layer keeps an mlx-lm `CacheList` (the attention KV plus the indexer's block keys) the attention pool cannot hold. A model whose attention layers keep a grouped cache now takes native cache mode, as Inkling 2 does (`--disable-radix-cache` required). The token counter is the first KV cache in the list, not the first entry (Qwen4's first layers are DeltaNet `ArraysCache`s). The native prefix cache snapshots any entry kind (`snapshot_cache` / `restore_cache`: grouped caches, full and rotating KV, recurrent and conv states) instead of Inkling's KV-plus-conv pairs; LoopCD's thinking entry exposes its two members as `caches`, so it snapshots as a group. Early submission (patch 038) finds the decoder layers of a plain mlx-lm model too: with five parts `qwen4` decodes 60.0 against 52.9 tok/s at 1K and 54.4 against 47.8 at 7.6K, bit-identical (`benchmarks/perf/2026-12-04/qwen4/`). | `scripts/eval/test_qwen4_native_cache_unit.py` (18 checks in the qwen4 env: native mode chosen and the radix cache refused, token counter, chunked prefill and decode past the indexer's budget equal the full forward, prefix-cache hit equals a cold run and serves again); `test_inkling2_native_cache_unit.py` 40/40 and `test_inkling2_loopcd_unit.py` 56/56 in the inkling2 env |
 | 078 | qwen4-config-and-special-think-markers | `hf_transformers/common.py`, `entrypoints/openai/serving_chat.py` | The Qwen4 release names the Qwen4-Exp schema `qwen4_moe`, which transformers 5.19 does not know: an alias of SGLang's `Qwen4ExpConfig` registers it (with its own `__init__`, or transformers gives the subclass a generated one that leaves `text_config` a dict). Its tokenizer marks `<think>`, `</think>`, `<tool_call>` and `</tool_call>` special, so `skip_special_tokens` stripped them and the `qwen3` reasoning parser returned the whole reply as reasoning: a request keeps special tokens when the tokenizer counts the reasoning parser's delimiters as special (tool requests already did). Qwen3.6's tokenizer does not, so other presets are unchanged. | `test_qwen4_native_cache_unit.py` sections 1 and 4; `qwen4` validator 3/3 (basic, tool call, thinking) |
+| 079 | chat-prompt-single-bos | `entrypoints/openai/serving_chat.py` | SGLang 1.0 restores `add_bos_token` on Gemma (and Llama-class) tokenizers (`_fix_v5_add_bos_eos_token`). A multimodal server passes the rendered chat prompt to the engine as text whenever it cannot reuse the template's ids (a `--chat-template` file, or a tokenizer that adds specials), and the engine's encode added a BOS in front of the template's own: every `gemma4` and `gemma4-31b` chat request started `[2, 2, …]` (17 prompt tokens against 16 on v0.5.23). `_strip_template_bos` drops the template's leading BOS from that text when the tokenizer adds one itself, so text and image requests start with one BOS. | `scripts/eval/test_chat_single_bos_unit.py` (Gemma and Qwen tokenizers); served `input_ids` on `gemma4` for a text and an image request |
 
 The MLX buffer-cache cap is upstream (`SGLANG_MLX_CACHE_LIMIT_GB`, applied
 before model load) but off unless set; `scripts/common.sh` exports it at 4 GB.
@@ -297,5 +299,5 @@ Tracked as [GitHub issues](https://github.com/mattbucci/m4-sglang-inference/issu
 
 ```bash
 cd components/sglang && git checkout v1.0.0
-for p in ../../patches/0[0-9][0-9]-*.patch; do git apply "$p"; done   # 68 patches, all clean
+for p in ../../patches/0[0-9][0-9]-*.patch; do git apply "$p"; done   # 69 patches, all clean
 ```

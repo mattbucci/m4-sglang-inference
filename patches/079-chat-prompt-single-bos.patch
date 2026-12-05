@@ -1,0 +1,36 @@
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 3bdc16621c..057f87b911 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1234,11 +1234,30 @@ class OpenAIServingChat(OpenAIServingBase):
+             prompt = processed_messages.prompt
+             if prompt is None and isinstance(processed_messages.prompt_ids, list):
+                 prompt = self.tokenizer_manager.tokenizer.decode(processed_messages.prompt_ids)
+-            return "text", prompt
++            return "text", self._strip_template_bos(prompt)
+         if isinstance(processed_messages.prompt_ids, str):
+             return "text", processed_messages.prompt_ids
+         return "input_ids", processed_messages.prompt_ids
+ 
++    def _strip_template_bos(self, prompt: Any) -> Any:
++        """The rendered prompt without the template's leading BOS when the engine
++        encodes the text with a tokenizer that adds BOS itself (Gemma's, whose
++        add_bos_token SGLang restores), so the request starts with one BOS."""
++        tokenizer = self.tokenizer_manager.tokenizer
++        bos = getattr(tokenizer, "bos_token", None)
++        if (
++            not isinstance(prompt, str)
++            or not bos
++            or not self._tokenizer_auto_adds_specials
++            or not prompt.startswith(bos)
++        ):
++            return prompt
++        try:
++            adds_bos = tokenizer.encode("")[:1] == [tokenizer.bos_token_id]
++        except Exception:
++            return prompt
++        return prompt[len(bos):] if adds_bos else prompt
++
+     def _can_reuse_text_only_prompt_ids(
+         self, processed_messages: MessageProcessingResult, is_multimodal: bool
+     ) -> bool:

@@ -92,3 +92,28 @@ The first `qwen36` and `qwen36-27b` runs served a 470-token pool and refused eve
 launcher passed the 64-slot radix checkpoint budget with the radix cache off, and the pool sizer
 (patch 054) reserved 4 GB of snapshots that cannot exist there. `launch.sh` now passes the budget
 only with the radix cache on; the 256K recipe (radix off) gets that memory back too.
+
+## Old against new, mirrored (`stack_ab.sh`, `ab-*.json`)
+
+Greedy `decode_ab.py`, 256 tokens, two runs per arm, order v0.5.23 / v1.0.0 / v1.0.0 / v0.5.23 (the old
+arm is `components/sglang-v0.5.23` on `PYTHONPATH` with the pre-rebase launcher).
+
+| Preset | Prompt | v0.5.23 | v1.0.0 |
+|--------|-------:|--------:|-------:|
+| `inkling2` | 958 / 7,625 / 26,067 | 64.5 / 62.6 / 51.9 tok/s | 65.0 / 62.6 / 51.9 |
+| `gemma4` | 957 / 7,599 / 25,976 | 79.9 / 61.4 / 56.0 | 76.9 / 63.3 / 57.9 (77.8 / 63.6 / 58.3 after 079) |
+
+`inkling2` is unchanged, so its tripwire -9.2 % at 1K was a single short run. `gemma4`'s raw
+completion prompts carry one more token on v1.0.0 (the BOS 1.0's Gemma tokenizer adds, correct for a
+raw prompt), so the two stacks decode different text with the draft on and its acceptance moves with it.
+
+## Patch 079: one BOS on Gemma chat prompts
+
+Comparing those prompts turned up the chat side of the same change: every `gemma4` chat request
+started `[2, 2, ...]` on v1.0.0 (17 prompt tokens against 16 on v0.5.23). 1.0 restores Gemma's
+`add_bos_token`, and a multimodal server hands the engine the rendered prompt as text, which the
+engine's encode prefixed with a BOS ahead of the template's own. Patch 079 drops the template's
+leading BOS from that text when the tokenizer adds one itself; text and image requests on `gemma4`
+then start with one BOS. After it (`gates.txt`): `gemma4` and `gemma4-31b` pass every eval again
+(validate 3/3, thinking VERIFIED, vision STRONG, codegen and defaults STRONG, sessions 0.87 s and
+3.56 s; `gemma4-31b` video STRONG), and `qwen36`, whose tokenizer adds no BOS, is unchanged.
