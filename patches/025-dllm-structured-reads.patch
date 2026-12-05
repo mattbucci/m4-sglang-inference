@@ -24,10 +24,10 @@ index cbafc7239d..042988c387 100644
      def _run_fdfo(
          self,
 diff --git a/python/sglang/srt/dllm/algorithm/gemma4_renoise.py b/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
-index 0ad0179ebe..5f1a7b01c4 100644
+index f15fe92bb1..7bbbf126ac 100644
 --- a/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
 +++ b/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
-@@ -58,6 +58,43 @@ def _denoiser_statistics_cuda(logits, temperatures, *, write_soft=False):
+@@ -59,6 +59,43 @@ def _denoiser_statistics_cuda(logits, temperatures, *, write_soft=False):
      return *result, soft_probabilities
  
  
@@ -71,7 +71,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
  def _sample_denoiser(probabilities: torch.Tensor, generator: torch.Generator):
      # The exponential-race formulation samples the same categorical distribution
      # as multinomial. Probabilities come from softmax, so multinomial's repeated
-@@ -123,6 +160,13 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -124,6 +161,13 @@ class Gemma4Renoise(DllmAlgorithm):
      @classmethod
      def validate_request(cls, req: Req) -> Optional[str]:
          sp = req.sampling_params
@@ -85,7 +85,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
          unsupported = [
              name
              for name, value, default in (
-@@ -145,9 +189,9 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -146,9 +190,9 @@ class Gemma4Renoise(DllmAlgorithm):
          unsupported.extend(
              name
              for name, value in (
@@ -97,7 +97,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
                  (
                      "return_flat_raw_top_logprobs",
                      req.return_flat_raw_top_logprobs,
-@@ -256,6 +300,7 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -257,6 +301,7 @@ class Gemma4Renoise(DllmAlgorithm):
  
      def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
          device = forward_batch.input_ids.device
@@ -105,7 +105,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
          states = []
          for index in range(forward_batch.batch_size):
              generator = torch.Generator(device=device)
-@@ -277,8 +322,54 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -278,8 +323,54 @@ class Gemma4Renoise(DllmAlgorithm):
                      "finished": False,
                  }
              )
@@ -160,7 +160,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
      @torch.no_grad()
      def prepare_inputs(
          self,
-@@ -385,6 +476,12 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -386,6 +477,12 @@ class Gemma4Renoise(DllmAlgorithm):
              self._write_input_ids(forward_batch, states)
              return [True] * len(states)
  
@@ -173,7 +173,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
          temperatures = self._temperatures(logits, states)
          soft_probabilities = None
          if logits.is_cuda:
-@@ -423,8 +520,10 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -424,8 +521,10 @@ class Gemma4Renoise(DllmAlgorithm):
                  device=logits.device,
                  generator=generator,
              )
@@ -186,7 +186,7 @@ index 0ad0179ebe..5f1a7b01c4 100644
              history = state["history"]
              if self.stability_threshold == 0:
                  stable = torch.ones((), dtype=torch.bool, device=logits.device)
-@@ -461,6 +560,8 @@ class Gemma4Renoise(DllmAlgorithm):
+@@ -462,6 +561,8 @@ class Gemma4Renoise(DllmAlgorithm):
              if state["finished"]:
                  state["current"] = state["argmax"]
                  state["self_conditioning"] = None
@@ -196,10 +196,10 @@ index 0ad0179ebe..5f1a7b01c4 100644
                  state["self_conditioning"] = soft_embeds[index]
          self._write_input_ids(forward_batch, states)
 diff --git a/python/sglang/srt/dllm/mixin/scheduler.py b/python/sglang/srt/dllm/mixin/scheduler.py
-index fe2fbb81ca..9730e15055 100644
+index 65bdd319c7..3e0a6a703a 100644
 --- a/python/sglang/srt/dllm/mixin/scheduler.py
 +++ b/python/sglang/srt/dllm/mixin/scheduler.py
-@@ -119,6 +119,7 @@ class SchedulerDllmMixin:
+@@ -135,6 +135,7 @@ class SchedulerDllmMixin:
                      req.output_ids.extend(next_token_ids)
                      req.update_finish_state(new_accepted_len=new_tokens)
                      self._finish_dllm_request_if_needed(req)
@@ -207,7 +207,7 @@ index fe2fbb81ca..9730e15055 100644
                      continue
  
                  next_token_ids = result.next_token_ids[idx]
-@@ -168,6 +169,34 @@ class SchedulerDllmMixin:
+@@ -184,6 +185,34 @@ class SchedulerDllmMixin:
              dp_cooperation_info=batch.dp_cooperation_info,
          )
  
@@ -243,14 +243,13 @@ index fe2fbb81ca..9730e15055 100644
          if (
              not req.finished()
 diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
-index a8280c285e..4d7159e51d 100644
+index e788f1433f..6df3309816 100644
 --- a/python/sglang/srt/model_executor/forward_batch_info.py
 +++ b/python/sglang/srt/model_executor/forward_batch_info.py
-@@ -489,6 +489,22 @@ class NgramEmbeddingInfo:
-         )
+@@ -426,6 +426,22 @@ def spec_mrope_token_deltas(
+     return torch.cat((deltas, deltas.new_zeros(1)))[req]
  
  
-+
 +def _dllm_request_options(reqs) -> Optional[List[Optional[dict]]]:
 +    """Structured-read options per request, or None when no request sets them."""
 +    options: List[Optional[dict]] = []
@@ -266,10 +265,11 @@ index a8280c285e..4d7159e51d 100644
 +            options.append(None)
 +    return options if any(o is not None for o in options) else None
 +
++
  @dataclass
  class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
      """Store all inputs of a forward pass."""
-@@ -660,6 +676,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -610,6 +626,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
      # dLLM committed positions are immutable, including literal mask-token IDs.
      # None when no request in the batch has a literal mask ID.
      dllm_prompt_mask: Optional[torch.Tensor] = None
@@ -281,7 +281,7 @@ index a8280c285e..4d7159e51d 100644
  
      # For extend
      extend_num_tokens: Optional[int] = None
-@@ -1186,6 +1207,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -1174,6 +1195,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
          # encoding uses the ordinary EXTEND position path below.
          if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
              block_size = batch.dllm_config.block_size

@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
-index 112a0d3480..a787a8bf5a 100644
+index 0b529d6482..498bbba402 100644
 --- a/python/sglang/srt/arg_groups/overrides.py
 +++ b/python/sglang/srt/arg_groups/overrides.py
-@@ -464,6 +464,15 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
+@@ -479,6 +479,15 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
              layer_type == "mamba"
              for layer_type in getattr(hf_config, "layer_types", [])
          )
@@ -74,10 +74,10 @@ index d8f49904a7..0fb131c376 100644
          """Reset for reuse, keeping allocated buffers."""
          self.offset = 0
 diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-index 848ed36ac8..8924804fdc 100644
+index 3e7c9eeab1..7b782e7497 100644
 --- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
 +++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-@@ -68,7 +68,13 @@ class _CacheSnapshot:
+@@ -66,7 +66,13 @@ class _CacheSnapshot:
  
  
  def _snapshot_cache(cache: Any) -> _CacheSnapshot:
@@ -344,7 +344,7 @@ index 275defda86..7c5f5a4be4 100644
  
      @staticmethod
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
-index 386412e83b..25d0bd1698 100644
+index c4df4cfbc0..fb763ab4de 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
 @@ -142,11 +142,25 @@ class MlxModelRunnerStub(ModelRunner):
@@ -452,10 +452,10 @@ index 0000000000..7ba7745ec7
 +        return False
 +    return config_declares_sliding_window_layers(hf_config)
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-index 8e94a3b545..77eb7b1179 100644
+index e57dc9dc13..6318f41f5c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-@@ -115,6 +115,7 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -112,6 +112,7 @@ class MlxTpModelWorker(TpModelWorker):
              token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
              memory_pool_config=self.memory_pool_config,
              mlx_pool_size=self._mlx_runner.pool_size,
@@ -463,7 +463,7 @@ index 8e94a3b545..77eb7b1179 100644
          )
  
          self._mlx_active_rids: set[str] = set()
-@@ -634,6 +635,9 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -631,6 +632,9 @@ class MlxTpModelWorker(TpModelWorker):
          for pending in (*pending_prefills, *pending_extends):
              async_args.extend(self._mlx_runner.cache_state_arrays([pending.cache]))
              async_args.extend(lazy_logprob_arrays(pending.lazy_logprobs))
@@ -474,10 +474,10 @@ index 8e94a3b545..77eb7b1179 100644
              async_args.append(pending_mixed_decode.lazy_tokens)
              async_args.extend(lazy_logprob_arrays(pending_mixed_decode.lazy_logprobs))
 diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
-index 3df242ca90..f41c589c76 100644
+index b27d551e90..0b8e59e7f5 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_builder.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
-@@ -170,6 +170,20 @@ def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
+@@ -219,6 +219,20 @@ def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
      )
  
  
@@ -498,7 +498,7 @@ index 3df242ca90..f41c589c76 100644
  def uses_ssm_state(model_config) -> bool:
      """Whether the model keeps recurrent/conv state alongside its attention KV."""
      spec = linear_attn_model_spec(model_config)
-@@ -180,6 +194,7 @@ def uses_ssm_state(model_config) -> bool:
+@@ -229,6 +243,7 @@ def uses_ssm_state(model_config) -> bool:
          or kimi_linear_config(model_config) is not None
          or glm5_next_config(model_config) is not None
          or hybrid_lightning_config(model_config) is not None

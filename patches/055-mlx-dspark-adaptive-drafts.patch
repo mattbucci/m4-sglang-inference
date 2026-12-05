@@ -1,64 +1,3 @@
-diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 1bcea37e8f..752171b4ef 100644
---- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
-+++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-@@ -262,6 +262,8 @@ class MlxModelRunner:
-     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
-     _dspark = None
-     _dspark_capture = None
-+    # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
-+    _dspark_policy = None
-     # Native cache mode's prefix cache (see _native_prefill_start).
-     _native_prefix_on = False
-     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
-@@ -2772,6 +2774,15 @@ class MlxModelRunner:
-             self._dspark.config.block_size,
-             self._dspark.config.target_layer_ids,
-         )
-+        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
-+            from sglang.srt.hardware_backend.mlx.dspark_policy import inkling2_policy
-+
-+            self._dspark_policy = inkling2_policy(self._dspark_drafts)
-+            logger.info(
-+                "MLX DSpark adaptive draft count: 0 to %d per step, chosen for "
-+                "expected tokens per ms from each request's acceptance by position",
-+                self._dspark_drafts,
-+            )
- 
-     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
-         """DSpark proposals after the stream's newest token, or none when its
-@@ -2779,6 +2790,11 @@ class MlxModelRunner:
-         ctx = self._dspark_ctx.get(req_id)
-         if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
-             return []
-+        if self._dspark_policy is not None:
-+            count = self._dspark_policy.choose(
-+                req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
-+            )
-+            return ctx.propose(stream[-1], count) if count else []
-         return ctx.propose(stream[-1], min(self._dspark_drafts, room))
- 
-     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
-@@ -2972,6 +2988,8 @@ class MlxModelRunner:
-         self._lookup_off.discard(req_id)
-         if self._dspark is not None:
-             self._dspark_ctx.pop(req_id, None)
-+            if self._dspark_policy is not None:
-+                self._dspark_policy.forget(req_id)
- 
-     def _lookup_close(self, req_id: str) -> LookupStream | None:
-         state = self._lookup_state.pop(req_id, None)
-@@ -3177,6 +3195,10 @@ class MlxModelRunner:
-         first = len(state.stream)
-         num_correct_drafts = state.accept(drafts=drafts, picks=picks)
-         num_wrong_drafts = len(drafts) - num_correct_drafts
-+        if self._dspark_policy is not None:
-+            self._dspark_policy.observe(
-+                req_id, drafted=len(drafts), accepted=num_correct_drafts
-+            )
-         if step.taps is not None:
-             # The inputs and the kept drafts are final positions of the stream.
-             self._dspark_commit(
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 new file mode 100644
 index 0000000000..3cd5d1da97
@@ -257,3 +196,64 @@ index 0000000000..3cd5d1da97
 +        max_drafts=max_drafts,
 +        cost=CostTable(INKLING2_FORWARD_MS, INKLING2_DRAFT_MS_PER_TOKEN),
 +    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 1bcea37e8f..752171b4ef 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -262,6 +262,8 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
++    _dspark_policy = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+@@ -2772,6 +2774,15 @@ class MlxModelRunner:
+             self._dspark.config.block_size,
+             self._dspark.config.target_layer_ids,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import inkling2_policy
++
++            self._dspark_policy = inkling2_policy(self._dspark_drafts)
++            logger.info(
++                "MLX DSpark adaptive draft count: 0 to %d per step, chosen for "
++                "expected tokens per ms from each request's acceptance by position",
++                self._dspark_drafts,
++            )
+ 
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+@@ -2779,6 +2790,11 @@ class MlxModelRunner:
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
+             return []
++        if self._dspark_policy is not None:
++            count = self._dspark_policy.choose(
++                req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
++            )
++            return ctx.propose(stream[-1], count) if count else []
+         return ctx.propose(stream[-1], min(self._dspark_drafts, room))
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+@@ -2972,6 +2988,8 @@ class MlxModelRunner:
+         self._lookup_off.discard(req_id)
+         if self._dspark is not None:
+             self._dspark_ctx.pop(req_id, None)
++            if self._dspark_policy is not None:
++                self._dspark_policy.forget(req_id)
+ 
+     def _lookup_close(self, req_id: str) -> LookupStream | None:
+         state = self._lookup_state.pop(req_id, None)
+@@ -3177,6 +3195,10 @@ class MlxModelRunner:
+         first = len(state.stream)
+         num_correct_drafts = state.accept(drafts=drafts, picks=picks)
+         num_wrong_drafts = len(drafts) - num_correct_drafts
++        if self._dspark_policy is not None:
++            self._dspark_policy.observe(
++                req_id, drafted=len(drafts), accepted=num_correct_drafts
++            )
+         if step.taps is not None:
+             # The inputs and the kept drafts are final positions of the stream.
+             self._dspark_commit(

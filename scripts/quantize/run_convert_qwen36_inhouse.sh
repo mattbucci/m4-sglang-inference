@@ -5,7 +5,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$REPO"
 LOG="${LOG:-$REPO/benchmarks/quality/convert_qwen36_inhouse.log}"
 GUARD_GB="${GUARD_GB:-6}"; TOTAL_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-source ~/miniforge3/etc/profile.d/conda.sh && conda activate sglang-0523
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate sglang-100
 nohup python scripts/quantize/convert_qwen36_inhouse.py "$@" > "$LOG" 2>&1 < /dev/null & PID=$!
 echo "converter pid $PID log $LOG"
 while kill -0 $PID 2>/dev/null; do

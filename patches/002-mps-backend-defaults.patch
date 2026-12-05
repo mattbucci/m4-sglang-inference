@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/arg_groups/fields/mm.py b/python/sglang/srt/arg_groups/fields/mm.py
-index 12991acc43..97d408d488 100644
+index fe8eaf2238..e5b36f88c0 100644
 --- a/python/sglang/srt/arg_groups/fields/mm.py
 +++ b/python/sglang/srt/arg_groups/fields/mm.py
 @@ -27,7 +27,12 @@ class Mm(msgspec.Struct):
@@ -16,44 +16,11 @@ index 12991acc43..97d408d488 100644
      ] = None
      mm_attention_backend: A[
          Optional[str],
-diff --git a/python/sglang/srt/arg_groups/fields/model.py b/python/sglang/srt/arg_groups/fields/model.py
-index 65ede5cd25..662e71ed6e 100644
---- a/python/sglang/srt/arg_groups/fields/model.py
-+++ b/python/sglang/srt/arg_groups/fields/model.py
-@@ -204,7 +204,8 @@ class Model(msgspec.Struct):
-                 'by the FA4 backend. "nvfp4" selects '
-                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
-                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
--                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+"
-+                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
-+                'MLX/Apple-Silicon aliases: "fp8"/"mxfp8"/"turboquant"/"tq"/"4bit".'
-             ),
-             choices=[
-                 "auto",
-@@ -215,6 +216,18 @@ class Model(msgspec.Struct):
-                 "bfloat16",
-                 "nvfp4",
-                 "fp4_mx_block16",
-+                # MLX backend aliases — friendlier names accepted by the Apple
-+                # Silicon path so the launch presets (default KV_CACHE=fp8) and
-+                # the long-context turboquant recipe pass CLI validation. The
-+                # MLX runner currently stores fp16 KV regardless (kv_quant is a
-+                # dormant follow-up); these just keep argparse from rejecting the
-+                # preset before the server can boot.
-+                "fp16",
-+                "fp8",
-+                "turboquant",
-+                "turbo",
-+                "tq",
-+                "4bit",
-             ],
-             resolvable=True,
-         ),
 diff --git a/python/sglang/srt/arg_groups/kv_cache_hook.py b/python/sglang/srt/arg_groups/kv_cache_hook.py
-index 2fe7977c2c..7755d44d6a 100644
+index 5e5e4f799a..fe8715fb48 100644
 --- a/python/sglang/srt/arg_groups/kv_cache_hook.py
 +++ b/python/sglang/srt/arg_groups/kv_cache_hook.py
-@@ -102,6 +102,13 @@ def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
+@@ -105,6 +105,13 @@ def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
      cfg = resolving_view(server_args)
      if cfg.kv_cache_dtype != "mxfp8":
          return
@@ -68,10 +35,10 @@ index 2fe7977c2c..7755d44d6a 100644
          raise ValueError(
              "--kv-cache-dtype mxfp8 requires an SM100+ (Blackwell) GPU for the "
 diff --git a/python/sglang/srt/arg_groups/platform_hook.py b/python/sglang/srt/arg_groups/platform_hook.py
-index 99078d0e1c..751d71e159 100644
+index 0a8a94391b..0c97d38107 100644
 --- a/python/sglang/srt/arg_groups/platform_hook.py
 +++ b/python/sglang/srt/arg_groups/platform_hook.py
-@@ -47,6 +47,16 @@ def handle_mps_backends(server_args: Any):
+@@ -57,6 +57,16 @@ def handle_mps_backends(server_args: Any):
                  "_handle_mps_backends",
                  disable_overlap_schedule=True,
              )

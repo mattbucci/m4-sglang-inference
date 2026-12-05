@@ -1,6 +1,6 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
 new file mode 100644
-index 0000000..e980be3
+index 0000000000..e980be33c0
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
 @@ -0,0 +1,135 @@
@@ -140,7 +140,7 @@ index 0000000..e980be3
 +            tokens = [int(t) for t in block[0].tolist()]
 +        return (tokens, None) if confidence else tokens
 diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
-index f2c3d01..2f755f0 100644
+index f2c3d01159..2f755f07e2 100644
 --- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
 +++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
 @@ -315,6 +315,19 @@ class WindowedAttentionKVCache:
@@ -164,7 +164,7 @@ index f2c3d01..2f755f0 100644
          self, keys: mx.array, values: mx.array
      ) -> tuple[mx.array, mx.array]:
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 1e9c130..7f13b20 100644
+index 1e9c130c37..7f13b2093c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -272,6 +272,11 @@ class MlxModelRunner:
@@ -338,7 +338,7 @@ index 1e9c130..7f13b20 100644
                  self._lookup_set_offset(cache=cache, offset=offset)
              else:
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
-index cb96627..6e3fa73 100644
+index cb9662716b..6e3fa732c2 100644
 --- a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
 +++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
 @@ -235,6 +235,10 @@ class QwenDSparkContext:

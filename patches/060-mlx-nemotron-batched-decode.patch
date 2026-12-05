@@ -1,5 +1,20 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 537407977e..d1da15cba5 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -344,8 +344,8 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         if self._mrope is not None:
+             return self._mrope_decode(queries, keys, values, gate, ctx)
+-        if inner.rope is None:
+-            # NoPE layer (flint's full-attention layers): no rotation at all.
++        if getattr(inner, "rope", None) is None:
++            # NoPE layer (flint's full-attention layers, NemotronH): no rotation.
+             pass
+         elif ctx.aot.rope is not None and window is None:
+             # AOT path: real .metallib RoPE + fused scatter into this layer's
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index cdf9fc1..4082a4e 100644
+index cdf9fc1973..4082a4e30a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -271,6 +271,7 @@ class MlxModelRunner:
@@ -92,18 +107,3 @@ index cdf9fc1..4082a4e 100644
      @staticmethod
      def _decode_auxiliary_layer_batched(
          layer: Any,
-diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
-index 5374079..d1da15c 100644
---- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
-+++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
-@@ -344,8 +344,8 @@ class MLXAttentionWrapper(nn.Module):
- 
-         if self._mrope is not None:
-             return self._mrope_decode(queries, keys, values, gate, ctx)
--        if inner.rope is None:
--            # NoPE layer (flint's full-attention layers): no rotation at all.
-+        if getattr(inner, "rope", None) is None:
-+            # NoPE layer (flint's full-attention layers, NemotronH): no rotation.
-             pass
-         elif ctx.aot.rope is not None and window is None:
-             # AOT path: real .metallib RoPE + fused scatter into this layer's

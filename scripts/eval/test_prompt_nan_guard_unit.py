@@ -10,7 +10,7 @@ prefix caches (after the R9700's patch 151).
   4. Native cache mode drops the prefix entries the broken prompt would start
      from again and keeps the others.
 
-  python scripts/eval/test_prompt_nan_guard_unit.py   (sglang-0523 env)
+  python scripts/eval/test_prompt_nan_guard_unit.py   (sglang-100 env)
 """
 import sys
 

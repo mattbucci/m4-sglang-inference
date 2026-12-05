@@ -1,5 +1,32 @@
+diff --git a/python/sglang/srt/configs/all_configs.py b/python/sglang/srt/configs/all_configs.py
+index 8255718c3c..b8bd0b1908 100644
+--- a/python/sglang/srt/configs/all_configs.py
++++ b/python/sglang/srt/configs/all_configs.py
+@@ -24,6 +24,11 @@ from sglang.srt.configs.gigachat35 import GigaChat35Config
+ from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+ from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
+ from sglang.srt.configs.hy_v4 import HYV4Config
++from sglang.srt.configs.inkling2 import (
++    Inkling2LoopMMConfig,
++    Inkling2MMConfig,
++    Inkling2ModelConfig,
++)
+ from sglang.srt.configs.inkling import (
+     InklingAudioConfig,
+     InklingMMConfig,
+@@ -183,6 +188,9 @@ __all__ = [
+     "Qwen3ASRConfig",
+     "InklingAudioConfig",
+     "InklingMMConfig",
++    "Inkling2MMConfig",
++    "Inkling2LoopMMConfig",
++    "Inkling2ModelConfig",
+     "InklingModelConfig",
+     "InklingVisionConfig",
+     "UnlimitedVLConfig",
 diff --git a/python/sglang/srt/configs/inkling2.py b/python/sglang/srt/configs/inkling2.py
 new file mode 100644
+index 0000000000..6a12584f42
 --- /dev/null
 +++ b/python/sglang/srt/configs/inkling2.py
 @@ -0,0 +1,379 @@
@@ -382,56 +409,29 @@ new file mode 100644
 +
 +
 +_register_processor()
-diff --git a/python/sglang/srt/configs/__init__.py b/python/sglang/srt/configs/__init__.py
---- a/python/sglang/srt/configs/__init__.py
-+++ b/python/sglang/srt/configs/__init__.py
-@@ -22,6 +22,11 @@ from sglang.srt.configs.gigachat35 import GigaChat35Config
- from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
- from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
- from sglang.srt.configs.hy_v4 import HYV4Config
-+from sglang.srt.configs.inkling2 import (
-+    Inkling2LoopMMConfig,
-+    Inkling2MMConfig,
-+    Inkling2ModelConfig,
-+)
- from sglang.srt.configs.inkling import (
-     InklingAudioConfig,
-     InklingMMConfig,
-@@ -178,6 +183,9 @@ __all__ = [
-     "Qwen3ASRConfig",
-     "InklingAudioConfig",
-     "InklingMMConfig",
-+    "Inkling2MMConfig",
-+    "Inkling2LoopMMConfig",
-+    "Inkling2ModelConfig",
-     "InklingModelConfig",
-     "InklingVisionConfig",
-     "UnlimitedVLConfig",
-diff --git a/python/sglang/srt/utils/hf_transformers/common.py b/python/sglang/srt/utils/hf_transformers/common.py
---- a/python/sglang/srt/utils/hf_transformers/common.py
-+++ b/python/sglang/srt/utils/hf_transformers/common.py
-@@ -48,6 +48,9 @@ from sglang.srt.configs import (
-     HYV4Config,
-     InklingAudioConfig,
-     InklingMMConfig,
-+    Inkling2MMConfig,
-+    Inkling2LoopMMConfig,
-+    Inkling2ModelConfig,
-     InklingModelConfig,
-     InklingVisionConfig,
-     InternS2MobiusConfig,
-@@ -186,6 +189,9 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
-         InklingAudioConfig,
-         InklingVisionConfig,
-         InklingMMConfig,
-+    Inkling2MMConfig,
-+    Inkling2LoopMMConfig,
-+    Inkling2ModelConfig,
-         MiniMaxM3VLConfig,
-         XllmConfig,
-     ]
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index 4008f544db..253798059f 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -37,6 +37,7 @@ from sglang.srt.function_call.gpt_oss_detector import GptOssDetector
+ from sglang.srt.function_call.granite_toolcall_detector import GraniteToolCallDetector
+ from sglang.srt.function_call.hermes_detector import HermesDetector
+ from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
++from sglang.srt.function_call.inkling2_detector import Inkling2Detector
+ from sglang.srt.function_call.inkling_detector import InklingDetector
+ from sglang.srt.function_call.internlm_detector import InternlmDetector
+ from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
+@@ -123,6 +124,7 @@ class FunctionCallParser:
+         "gigachat35": GigaChat35Detector,
+         "gemma4": Gemma4Detector,
+         "inkling": InklingDetector,
++        "inkling2": Inkling2Detector,
+         "iquest_q1": IQuestQ1Detector,
+         "response_template": ResponseTemplateToolDetector,
+     }
 diff --git a/python/sglang/srt/function_call/inkling2_detector.py b/python/sglang/srt/function_call/inkling2_detector.py
 new file mode 100644
+index 0000000000..b58b08481a
 --- /dev/null
 +++ b/python/sglang/srt/function_call/inkling2_detector.py
 @@ -0,0 +1,11 @@
@@ -446,26 +446,8 @@ new file mode 100644
 +    get_auto_tool_call_structural_tag = (
 +        BaseFormatDetector.get_auto_tool_call_structural_tag
 +    )
-diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
---- a/python/sglang/srt/function_call/function_call_parser.py
-+++ b/python/sglang/srt/function_call/function_call_parser.py
-@@ -35,6 +35,7 @@ from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
- from sglang.srt.function_call.gpt_oss_detector import GptOssDetector
- from sglang.srt.function_call.hermes_detector import HermesDetector
- from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
-+from sglang.srt.function_call.inkling2_detector import Inkling2Detector
- from sglang.srt.function_call.inkling_detector import InklingDetector
- from sglang.srt.function_call.internlm_detector import InternlmDetector
- from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
-@@ -119,6 +120,7 @@ class FunctionCallParser:
-         "gigachat35": GigaChat35Detector,
-         "gemma4": Gemma4Detector,
-         "inkling": InklingDetector,
-+        "inkling2": Inkling2Detector,
-         "iquest_q1": IQuestQ1Detector,
-         "response_template": ResponseTemplateToolDetector,
-     }
 diff --git a/python/sglang/srt/function_call/parser_names.py b/python/sglang/srt/function_call/parser_names.py
+index 6233439a90..14b56d9ae4 100644
 --- a/python/sglang/srt/function_call/parser_names.py
 +++ b/python/sglang/srt/function_call/parser_names.py
 @@ -51,6 +51,7 @@ TOOL_CALL_PARSER_NAMES = [
@@ -475,8 +457,9 @@ diff --git a/python/sglang/srt/function_call/parser_names.py b/python/sglang/srt
 +    "inkling2",
      "iquest_q1",
      "response_template",
- ]
+     "xing4_0",
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 3694e6cd9d..d76761ec82 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -223,6 +223,8 @@ class MlxModelRunner:
@@ -679,3 +662,27 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
          n_kv_heads, head_dim, dtype = self._get_attn_config()
          # Only full-attention layers occupy pool slots. All-SWA models have no
          # pool at all and fall back to the all-layer formula purely to keep the
+diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
+index 9e79915a1c..153d569852 100644
+--- a/python/sglang/srt/hf_transformers/common.py
++++ b/python/sglang/srt/hf_transformers/common.py
+@@ -49,6 +49,9 @@ from sglang.srt.configs.all_configs import (
+     HYV4Config,
+     InklingAudioConfig,
+     InklingMMConfig,
++    Inkling2MMConfig,
++    Inkling2LoopMMConfig,
++    Inkling2ModelConfig,
+     InklingModelConfig,
+     InklingVisionConfig,
+     InternS2MobiusConfig,
+@@ -189,6 +192,9 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
+         InklingAudioConfig,
+         InklingVisionConfig,
+         InklingMMConfig,
++    Inkling2MMConfig,
++    Inkling2LoopMMConfig,
++    Inkling2ModelConfig,
+         MiniMaxM3VLConfig,
+         Xing4_0Config,
+         XllmConfig,

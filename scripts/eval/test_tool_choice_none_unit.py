@@ -77,8 +77,8 @@ if qwen is None:
 print("1. opener")
 check("qwen3_coder on Qwen3.6: <tool_call>", opener_ids("qwen3_coder", qwen) == [qwen.convert_tokens_to_ids("<tool_call>")],
       opener_ids("qwen3_coder", qwen))
-check("qwen25 on Qwen3.6: <tool_call>", opener_ids("qwen25", qwen) == [qwen.convert_tokens_to_ids("<tool_call>")],
-      opener_ids("qwen25", qwen))
+check("qwen on Qwen3.6: <tool_call>", opener_ids("qwen", qwen) == [qwen.convert_tokens_to_ids("<tool_call>")],
+      opener_ids("qwen", qwen))
 if gemma is not None:
     check("gemma4 on Gemma 4: <|tool_call>", opener_ids("gemma4", gemma) == [gemma.convert_tokens_to_ids("<|tool_call>")],
           opener_ids("gemma4", gemma))

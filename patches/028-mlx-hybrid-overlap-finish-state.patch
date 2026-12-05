@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/arg_groups/mamba_hook.py b/python/sglang/srt/arg_groups/mamba_hook.py
-index 3376683273..b36ac06fc8 100644
+index 0aa4d0440a..cae3171702 100644
 --- a/python/sglang/srt/arg_groups/mamba_hook.py
 +++ b/python/sglang/srt/arg_groups/mamba_hook.py
-@@ -155,7 +155,12 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
+@@ -160,7 +160,12 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
  
  def validate_mamba_no_buffer(view, model_arch: str):
      assert view.page_size in (1, None), "no_buffer only supports page_size=1."
@@ -17,10 +17,10 @@ index 3376683273..b36ac06fc8 100644
      )
      assert view.attention_backend != "trtllm_mha", (
 diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
-index a787a8bf5a..37a5ac55e2 100644
+index 498bbba402..5b9a9fe603 100644
 --- a/python/sglang/srt/arg_groups/overrides.py
 +++ b/python/sglang/srt/arg_groups/overrides.py
-@@ -500,7 +500,11 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
+@@ -515,7 +515,11 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
              declared["mamba_radix_cache_strategy"] = "extra_buffer"
          else:
              declared["mamba_radix_cache_strategy"] = "no_buffer"
@@ -34,10 +34,10 @@ index a787a8bf5a..37a5ac55e2 100644
  
  
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 3ba24f05c1..b98108237b 100644
+index 46128f7572..668c8003b9 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1116,6 +1116,17 @@ class Envs:
+@@ -1289,6 +1289,17 @@ class Envs:
      # MLX wired-memory limit in GB. Unset: the max recommended working set.
      # 0: no wired limit (no residency-set traffic).
      SGLANG_MLX_WIRED_LIMIT_GB = EnvFloat(None)
@@ -56,10 +56,10 @@ index 3ba24f05c1..b98108237b 100644
      # ===================================================================
      # Ascend NPU
 diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-index 8924804fdc..085beb2f30 100644
+index 7b782e7497..d7e7a0687a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
 +++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-@@ -89,6 +89,28 @@ def _snapshot_cache(cache: Any) -> _CacheSnapshot:
+@@ -87,6 +87,28 @@ def _snapshot_cache(cache: Any) -> _CacheSnapshot:
      return _CacheSnapshot(state=state, meta_state=meta_state, attrs=attrs)
  
  
@@ -220,7 +220,7 @@ index ed91905a22..43c471bd54 100644
          if self._attention_kv_pool is not None:
              self._attention_kv_pool.clear()
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-index a723326512..3eb506172c 100644
+index d4a200f94c..5118041cc8 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 @@ -19,6 +19,7 @@ from typing import Optional
@@ -231,7 +231,7 @@ index a723326512..3eb506172c 100644
  from sglang.srt.hardware_backend.mlx.model_runner import (
      MlxPendingDecode,
      MlxPendingExtend,
-@@ -43,6 +44,7 @@ from sglang.srt.runtime_context import (
+@@ -40,6 +41,7 @@ from sglang.srt.runtime_context import (
      get_memory,
      get_model,
      get_schedule,
@@ -239,7 +239,7 @@ index a723326512..3eb506172c 100644
  )
  
  logger = logging.getLogger(__name__)
-@@ -174,7 +176,37 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -171,7 +173,37 @@ class MlxTpModelWorker(TpModelWorker):
          else:
              self._mlx_active_rids |= current_rids
  
@@ -278,7 +278,7 @@ index a723326512..3eb506172c 100644
          """Write the request's MLX state to the pool at the scheduler's radix
          insert point, while the request still owns its req_to_token row, then
          drop the runner's per-request state."""
-@@ -182,7 +214,18 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -179,7 +211,18 @@ class MlxTpModelWorker(TpModelWorker):
              # Only decode steps leave KV and auxiliary state the prefill
              # finalize did not sync; output_ids holds the prefill token first.
              if len(req.output_ids) > 1:
@@ -299,10 +299,10 @@ index a723326512..3eb506172c 100644
                  # insert. Any older tracked slot is released during component cleanup.
                  req.kv.mamba_last_track_seqlen = None
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index b9b3155a46..46769558b5 100644
+index c8e7b6d819..8eb3ed42ad 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-@@ -1360,7 +1360,7 @@ class SchedulerBatchResultProcessor:
+@@ -1544,7 +1544,7 @@ class SchedulerBatchResultProcessor:
              self.model_worker, "prepare_for_kv_cache_release", None
          )
          if callable(prepare_release):

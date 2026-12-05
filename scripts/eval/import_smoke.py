@@ -128,19 +128,19 @@ ATTR_CHECKS = {
     ],
     "sglang.srt.managers.scheduler_components.batch_result_processor": [
         ("KV-release hook for every finished request",                # 023
-         lambda m: _src_has(m, "self._prepare_kv_cache_release(req)\n"
-                               "                        release_kv_cache(")),
+         lambda m: _src_has(m, "# is where the MLX worker drops that request's state.\n"
+                               "                        kv_ops.append(partial(self._prepare_kv_cache_release, req))")),
     ],
-    "sglang.srt.utils.hf_transformers.tokenizer": [
+    "sglang.srt.hf_transformers.tokenizer": [
         ("_declared_tokenizer_class",                                  # 008
          lambda m: m._declared_tokenizer_class),
     ],
-    "sglang.srt.utils.hf_transformers.processor": [
+    "sglang.srt.hf_transformers.processor": [
         ("_build_gemma4_image_only_processor",                         # 014
          lambda m: m._build_gemma4_image_only_processor),
     ],
-    "sglang.srt.arg_groups.fields.model": [
-        ("kv_cache_dtype MLX aliases", lambda m: _src_has(m, '"turboquant"')),  # 002
+    "sglang.srt.arg_groups.kv_cache_hook": [
+        ("mxfp8 accepted on MLX", lambda m: _src_has(m, "if use_mlx():")),  # 002
     ],
     "sglang.srt.mem_cache.allocation": [
         ("MLX aux-slot admission eviction",                            # 018
@@ -155,12 +155,9 @@ ATTR_CHECKS = {
     "sglang.srt.configs.flint": [
         ("FlintConfig", lambda m: m.FlintConfig),                      # 019
     ],
-    "sglang.srt.utils.hf_transformers.common": [
+    "sglang.srt.hf_transformers.common": [
         ("_CONFIG_REGISTRY flint",                                     # 019
          lambda m: m._CONFIG_REGISTRY["flint"]),
-    ],
-    "sglang.srt.function_call.flint_detector": [
-        ("FlintDetector", lambda m: m.FlintDetector),                  # 019
     ],
     "sglang.srt.function_call.function_call_parser": [
         ("ToolCallParserEnum flint",                                   # 019

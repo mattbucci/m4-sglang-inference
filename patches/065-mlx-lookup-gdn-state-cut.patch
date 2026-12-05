@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
-index 3cd5d1d..4f4f070 100644
+index 3cd5d1da97..4f4f070e41 100644
 --- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 +++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 @@ -42,6 +42,21 @@ INKLING2_FORWARD_MS = {
@@ -38,7 +38,7 @@ index 3cd5d1d..4f4f070 100644
 +    )
 diff --git a/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
 new file mode 100644
-index 0000000..371f57e
+index 0000000000..371f57eee4
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
 @@ -0,0 +1,149 @@
@@ -192,7 +192,7 @@ index 0000000..371f57e
 +                entry.offset = offset - (rows - kept)
 +        return True
 diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
-index f34c1d5..4b1cd61 100644
+index f34c1d532c..4b1cd61e12 100644
 --- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 +++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 @@ -247,3 +247,5 @@ class LookupStep(msgspec.Struct):
@@ -202,7 +202,7 @@ index f34c1d5..4b1cd61 100644
 +    # Hybrids: GatedDeltaNet states per row of the forward (gdn_rollback.py).
 +    gdn: Any = None
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 75b6489..1e9c130 100644
+index 75b6489a5e..1e9c130c37 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -269,6 +269,9 @@ class MlxModelRunner:

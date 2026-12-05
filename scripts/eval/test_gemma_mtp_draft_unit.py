@@ -21,7 +21,7 @@ random assistant saved to disk; no server, no download.
   6. Steps shared with another request pause lookup decode and keep the
      tokens; a context restarts after positions it was not given.
 
-  python scripts/eval/test_gemma_mtp_draft_unit.py   (sglang-0523 env)
+  python scripts/eval/test_gemma_mtp_draft_unit.py   (sglang-100 env)
 """
 import json
 import os

@@ -11,7 +11,7 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # Primary environment is the conda env (miniforge). A VENV_DIR virtualenv
 # takes precedence when it exists so bisect arms / scratch stacks can still
 # point VENV_DIR at a throwaway env.
-CONDA_ENV="${CONDA_ENV:-sglang-0523}"
+CONDA_ENV="${CONDA_ENV:-sglang-100}"
 VENV_DIR="${VENV_DIR:-$REPO_DIR/.venv}"
 SGLANG_DIR="${SGLANG_DIR:-$REPO_DIR/components/sglang}"
 MODELS_DIR="${MODELS_DIR:-$HOME/AI/models}"

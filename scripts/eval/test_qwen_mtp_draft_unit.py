@@ -17,7 +17,7 @@ no server, no download.
   5. Steps shared with another request, then drafting again.
   6. Requests keep their own head state.
 
-  python scripts/eval/test_qwen_mtp_draft_unit.py   (sglang-0523 env)
+  python scripts/eval/test_qwen_mtp_draft_unit.py   (sglang-100 env)
 """
 import json
 import os

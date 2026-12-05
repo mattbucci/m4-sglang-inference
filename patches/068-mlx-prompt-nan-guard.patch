@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 8013855..dd8e6ea 100644
+index 80138558d4..dd8e6ea364 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -272,6 +272,10 @@ class MlxModelRunner:
@@ -112,7 +112,7 @@ index 8013855..dd8e6ea 100644
              self._req_penalties.pop(req_id)
          if self._native_prefix_on:
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-index cedc1c6..437d9f5 100644
+index bef4b10367..9b21d47649 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 @@ -14,6 +14,7 @@ normal ``GenerationBatchResult``.
@@ -131,8 +131,8 @@ index cedc1c6..437d9f5 100644
 +from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
  from sglang.srt.managers.tp_worker import TpModelWorker
  from sglang.srt.managers.utils import GenerationBatchResult
- from sglang.srt.model_executor.forward_batch_info import (
-@@ -873,6 +874,23 @@ class MlxTpModelWorker(TpModelWorker):
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+@@ -870,6 +871,23 @@ class MlxTpModelWorker(TpModelWorker):
                  else:
                      next_tokens_list.append(prefill_map[req.rid])
  

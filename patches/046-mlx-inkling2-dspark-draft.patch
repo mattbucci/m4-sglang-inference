@@ -1,5 +1,6 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
 new file mode 100644
+index 0000000000..d6294da4f9
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/dspark_draft.py
 @@ -0,0 +1,440 @@
@@ -444,6 +445,7 @@ new file mode 100644
 +        tokens = mx.concatenate(proposals)
 +        return [int(t) for t in tokens.tolist()]
 diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+index d25833458c..f34c1d532c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 +++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 @@ -239,3 +239,11 @@ class LookupStep(msgspec.Struct):
@@ -459,6 +461,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sg
 +    windows: Any = None
 +    rows: int = 0
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index d76761ec82..bbc2dd8e8a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -225,6 +225,9 @@ class MlxModelRunner:

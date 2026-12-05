@@ -71,7 +71,7 @@ check("Inkling 2 goes to mlx_lm where mlx_lm builds it, else stays on mlx_vlm",
 check("unknown image model stays on mlx_vlm", not MlxModelRunner._mlx_lm_only_model_type({"model_type": "no_such_model"}))
 
 print("3. registry")
-from sglang.srt.configs import Inkling2LoopMMConfig  # noqa: E402
+from sglang.srt.configs.all_configs import Inkling2LoopMMConfig  # noqa: E402
 from sglang.srt.function_call.function_call_parser import FunctionCallParser  # noqa: E402
 
 check("inkling2_loop config class registered", Inkling2LoopMMConfig.model_type == "inkling2_loop", Inkling2LoopMMConfig.model_type)

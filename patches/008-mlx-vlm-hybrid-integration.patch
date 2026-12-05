@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
-index d29583d124..112a0d3480 100644
+index 4916828c8d..0b529d6482 100644
 --- a/python/sglang/srt/arg_groups/overrides.py
 +++ b/python/sglang/srt/arg_groups/overrides.py
-@@ -473,12 +473,20 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
+@@ -488,12 +488,20 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
      if view.disable_radix_cache:
          return {}
  
@@ -49,33 +49,51 @@ index 19414dc0bd..f4b824f52f 100644
  SCALE_ATTRS = ("scale", "sm_scale")
  NUM_HEAD_ATTRS = ("n_heads", "num_heads", "num_attention_heads")
 diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-index 0f4d27d94d..848ed36ac8 100644
+index 40d5b6d3c4..3e7c9eeab1 100644
 --- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
 +++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-@@ -21,6 +21,11 @@ from sglang.srt.mem_cache.unified_cache.components.base import TreeComponent
+@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import TreeComponent
  from sglang.srt.mem_cache.unified_cache.components.mamba import (
      MambaComponent,
  )
-+from sglang.srt.runtime_context import (
-+    get_exec,
-+    mamba_cache_chunk_size,
-+    mamba_checkpoint_grid,
-+)
++from sglang.srt.runtime_context import get_exec
  
  _CACHE_ATTRS = ("offset", "lengths", "left_padding")
  _MISSING = object()
-@@ -317,10 +322,32 @@ class MlxAuxiliaryStateComponent(MambaComponent):
+@@ -334,6 +335,16 @@ class MlxAuxiliaryStateReqToTokenPool(ReqToTokenPool):
+         self.req_index_to_auxiliary_state_index_mapping.zero_()
+ 
+ 
++def _path_cap_and_level() -> tuple[int, int]:
++    """The per-path state cap and checkpoint level of the published server config;
++    upstream's defaults (one state per path, level 2) where none is published."""
++    try:
++        mamba = get_exec().mamba
++    except ValueError:
++        return 1, 2
++    return mamba.mamba_path_state_cap, mamba.hybrid_cache_checkpoints_level
++
++
+ class MlxAuxiliaryStateComponent(MambaComponent):
+     """Unified radix component for MLX native auxiliary-state snapshots."""
+ 
+@@ -349,10 +360,37 @@ class MlxAuxiliaryStateComponent(MambaComponent):
                  "MlxAuxiliaryStateComponent requires MlxAuxiliaryStatePool, "
                  f"got {type(pool)}"
              )
-+        # MambaComponent.__init__ asserts a HybridReqToTokenPool, so it is
-+        # skipped; mirror every attribute it sets, since the base component's
++        # MambaComponent.__init__ asserts a request table with state slots, so it
++        # is skipped; mirror every attribute it sets, since the base component's
 +        # insert/evict paths read them.
-         TreeComponent.__init__(self, cache, params)
+         TreeComponent.__init__(self, cache, params, slot)
          self.enable_mamba_extra_buffer = False
-+        self.mamba_cache_chunk_size = mamba_cache_chunk_size()
-+        self.mamba_checkpoint_grid = mamba_checkpoint_grid(params.page_size)
-+        self.mamba_max_states_per_path = get_exec().mamba.mamba_max_states_per_path
++        self.mamba_cache_chunk_size = slot.checkpoint_interval
++        # No extra buffer, so the tree page is 1 (MambaComponent asserts it).
++        self.mamba_checkpoint_grid = slot.checkpoint_interval
++        self.mamba_max_states_per_path, self.checkpoints_level = _path_cap_and_level()
++        self.state_cost = None
++        self._cost_watermark = 0.0
++        self._cost_heap = []
++        self.host_only_checkpoint = False
          self._mamba_pool_host = None
  
 +    def finalize_match_result_in_cache(self, params, result):
@@ -577,10 +595,10 @@ index 90d74690fb..8e7ea0fc0b 100644
                  caches, batched_input, prev.req_ids
              )
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-index fad0aaac56..8e94a3b545 100644
+index 1fa87132ba..e57dc9dc13 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-@@ -191,6 +191,78 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -188,6 +188,78 @@ class MlxTpModelWorker(TpModelWorker):
              self._mlx_runner.remove_request(req.rid)
              self._mlx_active_rids.discard(req.rid)
  
@@ -659,7 +677,7 @@ index fad0aaac56..8e94a3b545 100644
      def _route_extend_request(self, rid: str, decoding_rids: set[str]) -> str:
          """Classify a request within an extend / mixed batch.
  
-@@ -518,6 +590,7 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -515,6 +587,7 @@ class MlxTpModelWorker(TpModelWorker):
                      else []
                  )
                  full_token_ids = list(req.get_fill_ids())
@@ -667,7 +685,7 @@ index fad0aaac56..8e94a3b545 100644
                  pending_prefills.append(
                      self._mlx_runner.prefill_start(
                          req_id=req.rid,
-@@ -530,6 +603,8 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -527,6 +600,8 @@ class MlxTpModelWorker(TpModelWorker):
                          needs_logits=self._chunk_needs_logits(req),
                          logit_edit_row=edit_rows[req.rid] if edit_rows else None,
                          logprob_spec=self._logprob_spec_for(logprob_rows, [req.rid]),
@@ -676,39 +694,11 @@ index fad0aaac56..8e94a3b545 100644
                      )
                  )
  
-diff --git a/python/sglang/srt/managers/overlap_utils.py b/python/sglang/srt/managers/overlap_utils.py
-index afbb183e7b..c44eb28cc2 100644
---- a/python/sglang/srt/managers/overlap_utils.py
-+++ b/python/sglang/srt/managers/overlap_utils.py
-@@ -660,7 +660,8 @@ class FutureMap:
-             relay.published_seq_lens = None
-         else:
-             self.new_seq_lens_buf[indices] = new_seq_lens.to(
--                self.new_seq_lens_buf.dtype
-+                dtype=self.new_seq_lens_buf.dtype,
-+                device=self.new_seq_lens_buf.device,
-             )
-         publish_confidence = self.needs_confidence_relay and confidence is not None
-         if publish_confidence:
-@@ -693,8 +694,12 @@ class FutureMap:
-         if relay is not None and payload.bonus_tokens is relay.published_bonus:
-             relay.published_bonus = None
-         else:
-+            # device= is a no-op on the CUDA overlap path (payload already lives
-+            # on the buffer's device). The MLX worker emits host tensors, and its
-+            # normal-loop stash writes into device-allocated buffers.
-             self.output_tokens_buf[indices] = payload.bonus_tokens.to(
--                self.output_tokens_buf.dtype
-+                dtype=self.output_tokens_buf.dtype,
-+                device=self.output_tokens_buf.device,
-             )
- 
-         # Staging transitions refresh only the bonus token. Preserve top-k and
-diff --git a/python/sglang/srt/utils/hf_transformers/tokenizer.py b/python/sglang/srt/utils/hf_transformers/tokenizer.py
-index 9a76031b0b..d0bc32a167 100644
---- a/python/sglang/srt/utils/hf_transformers/tokenizer.py
-+++ b/python/sglang/srt/utils/hf_transformers/tokenizer.py
-@@ -52,6 +52,18 @@ _FAST_LLAMA_TOKENIZER = "hf-internal-testing/llama-tokenizer"
+diff --git a/python/sglang/srt/hf_transformers/tokenizer.py b/python/sglang/srt/hf_transformers/tokenizer.py
+index 352289db29..8f33abbddb 100644
+--- a/python/sglang/srt/hf_transformers/tokenizer.py
++++ b/python/sglang/srt/hf_transformers/tokenizer.py
+@@ -53,6 +53,18 @@ _FAST_LLAMA_TOKENIZER = "hf-internal-testing/llama-tokenizer"
  _TOKENIZERS_BACKEND = "TokenizersBackend"
  
  
@@ -727,7 +717,7 @@ index 9a76031b0b..d0bc32a167 100644
  def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
      """Load tokenizer by the class declared in tokenizer_config.json.
  
-@@ -542,14 +554,39 @@ def get_tokenizer(
+@@ -595,14 +607,39 @@ def get_tokenizer(
              # With fastokens, the patched TokenizersBackend.from_pretrained already
              # returned a tokenizer whose backend is a fastokens shim. Re-resolving via
              # the declared class (e.g. Qwen2Tokenizer) would discard that work.
@@ -767,3 +757,31 @@ index 9a76031b0b..d0bc32a167 100644
          return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
      except Exception as e:
          if tokenizer_backend == "fastokens":
+diff --git a/python/sglang/srt/managers/overlap_utils.py b/python/sglang/srt/managers/overlap_utils.py
+index 4f8909c4da..05113d2a83 100644
+--- a/python/sglang/srt/managers/overlap_utils.py
++++ b/python/sglang/srt/managers/overlap_utils.py
+@@ -760,7 +760,8 @@ class FutureMap:
+             relay.published_seq_lens = None
+         else:
+             self.new_seq_lens_buf[indices] = new_seq_lens.to(
+-                self.new_seq_lens_buf.dtype
++                dtype=self.new_seq_lens_buf.dtype,
++                device=self.new_seq_lens_buf.device,
+             )
+         publish_confidence = self.needs_confidence_relay and confidence is not None
+         if publish_confidence:
+@@ -797,8 +798,12 @@ class FutureMap:
+         if relay is not None and payload.bonus_tokens is relay.published_bonus:
+             relay.published_bonus = None
+         else:
++            # device= is a no-op on the CUDA overlap path (payload already lives
++            # on the buffer's device). The MLX worker emits host tensors, and its
++            # normal-loop stash writes into device-allocated buffers.
+             self.output_tokens_buf[indices] = payload.bonus_tokens.to(
+-                self.output_tokens_buf.dtype
++                dtype=self.output_tokens_buf.dtype,
++                device=self.output_tokens_buf.device,
+             )
+ 
+         # Staging transitions refresh only the bonus token. Preserve top-k and

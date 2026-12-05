@@ -1,271 +1,6 @@
-diff --git a/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py b/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py
-new file mode 100644
---- /dev/null
-+++ b/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py
-@@ -0,0 +1,261 @@
-+"""NVFP4 routed-expert projection for Inkling 2 blocks of a few rows, pairs grouped by expert.
-+
-+Ported from oMLX (jundot/omlx, Apache-2.0), ``omlx/patches/inkling2/verify_experts.py``.
-+
-+For a block below ``gather_qmm``'s batched sorted kernel (a decode row, a verify
-+block of a few rows), ``gather_qmm`` streams each (row, expert) pair's expert
-+weights on its own, so pairs that share an expert read it again. This kernel
-+runs the same pairs in expert order, one threadgroup per pair and output tile,
-+so pairs sharing an expert run back to back and read the tile from cache. Per
-+pair it repeats MLX 0.32.4's ``fp_qmv_impl`` arithmetic, including the
-+``global_scale`` epilogue mlx-lm passes for NVFP4 experts, so each output equals
-+``gather_qmm``'s bit for bit; rerun scripts/eval/test_inkling2_verify_experts_unit.py
-+after an MLX pin change.
-+"""
-+
-+from __future__ import annotations
-+
-+import logging
-+from functools import cache
-+
-+import mlx.core as mx
-+
-+logger = logging.getLogger(__name__)
-+
-+# Rows of a block the kernel takes (a DSpark verify block is at most 8). One row
-+# stays on gather_qmm: the kernel is 4 % slower there on an M4 Pro (35.8 against
-+# 34.3 ms per forward), and 6-14 % faster from two rows on.
-+MIN_ROWS, MAX_ROWS = 2, 16
-+
-+_HEADER = r"""
-+using namespace metal;
-+
-+constant constexpr int SIMD_SIZE = 32;
-+constant constexpr int GS = 16;
-+constant constexpr int VALUES_PER_THREAD = 8;
-+constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
-+constant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
-+constant constexpr int RESULTS_PER_SIMDGROUP = 4;
-+constant constexpr int BN = 8;
-+// 1 when the NVFP4 tensor scale is applied in the kernel (float16).
-+constant constexpr int GLOBAL = __GLOBAL__;
-+// 1 for a decode row: its experts are distinct, so pairs run in order.
-+constant constexpr int DIRECT = __DIRECT__;
-+// 1 to decode the codes through a threadgroup byte table (M1 and M2).
-+constant constexpr int TG_TABLE = __TG_TABLE__;
-+
-+// fp4_e2m1 -> float, as fp4.h converts it (through half).
-+inline float fp4_value(uint8_t bits) {
-+  half converted = as_type<half>(ushort((bits & 7) << 9));
-+  converted *= 16384.0;
-+  return static_cast<float>(bits & 8 ? -converted : converted);
-+}
-+
-+// fp8_e4m3 -> float, as fp8.h converts it (through half).
-+inline float fp8_value(uint8_t bits) {
-+  uint16_t v = bits & 127;
-+  uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
-+  uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
-+  half converted = as_type<half>(u);
-+  return static_cast<float>(converted * 256.0);
-+}
-+
-+// qdot / qdot_safe of fp_quantized.h at bits == 4 over the first n values.
-+// With TG_TABLE, lut[b] holds byte b's two fp4 values (low nibble first) as
-+// fp4_value decodes them; fp4 values are exact in float, so the bits match.
-+inline float qdot_n(
-+    const device uint8_t* w,
-+    const thread float* x_thread,
-+    float scale,
-+    int n,
-+    threadgroup const float2* lut) {
-+  float accum = 0;
-+  if (TG_TABLE) {
-+    for (int i = 0; i < (n / 4); i++) {
-+      float2 lo = lut[w[2 * i]];
-+      float2 hi = lut[w[2 * i + 1]];
-+      accum +=
-+          (x_thread[4 * i] * lo.x + x_thread[4 * i + 1] * lo.y +
-+           x_thread[4 * i + 2] * hi.x + x_thread[4 * i + 3] * hi.y);
-+    }
-+    return scale * accum;
-+  }
-+  const device uint16_t* ws = (const device uint16_t*)w;
-+  for (int i = 0; i < (n / 4); i++) {
-+    accum +=
-+        (x_thread[4 * i] * fp4_value(ws[i]) +
-+         x_thread[4 * i + 1] * fp4_value(ws[i] >> 4) +
-+         x_thread[4 * i + 2] * fp4_value(ws[i] >> 8) +
-+         x_thread[4 * i + 3] * fp4_value(ws[i] >> 12));
-+  }
-+  return scale * accum;
-+}
-+"""
-+
-+
-+_SOURCE = r"""
-+    const uint simd_gid = simdgroup_index_in_threadgroup;
-+    const uint simd_lid = thread_index_in_simdgroup;
-+
-+    threadgroup float2 lut[TG_TABLE ? 256 : 1];
-+    if (TG_TABLE) {
-+      for (uint b = simd_gid * SIMD_SIZE + simd_lid; b < 256;
-+           b += 2 * SIMD_SIZE) {
-+        lut[b] = float2(fp4_value(uint8_t(b & 15)), fp4_value(uint8_t(b >> 4)));
-+      }
-+      threadgroup_barrier(mem_flags::mem_threadgroup);
-+    }
-+
-+    const int pair = DIRECT ? int(threadgroup_position_in_grid.y)
-+                            : int(order[threadgroup_position_in_grid.y]);
-+    // An expert stack can pass 2 GiB, so its offsets need 64 bits.
-+    const size_t expert = size_t(rhs[pair]);
-+
-+    const int in_vec_size_w = K_SIZE / 2;
-+    const int in_vec_size_g = K_SIZE / GS;
-+    const int out_row = int(threadgroup_position_in_grid.z) * BN +
-+        int(simd_gid) * RESULTS_PER_SIMDGROUP;
-+
-+    const device uint8_t* ws = (const device uint8_t*)w +
-+        expert * (size_t(N_SIZE) * in_vec_size_w) + out_row * in_vec_size_w +
-+        int(simd_lid) * 4;
-+    const device uint8_t* sc = scales +
-+        expert * (size_t(N_SIZE) * in_vec_size_g) + out_row * in_vec_size_g +
-+        int(simd_lid) / SCALE_STEP_PER_THREAD;
-+    const device T* xp = x + (pair / LHS_DIV) * K_SIZE +
-+        int(simd_lid) * VALUES_PER_THREAD;
-+
-+    float x_thread[VALUES_PER_THREAD];
-+    float result[RESULTS_PER_SIMDGROUP] = {0};
-+
-+    int k = 0;
-+    for (; k < K_SIZE - BLOCK_SIZE; k += BLOCK_SIZE) {
-+      for (int i = 0; i < VALUES_PER_THREAD; i++) {
-+        x_thread[i] = xp[i];
-+      }
-+      for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
-+        const device uint8_t* wl = ws + row * in_vec_size_w;
-+        float s = fp8_value(sc[row * in_vec_size_g]);
-+        result[row] += qdot_n(wl, x_thread, s, VALUES_PER_THREAD, lut);
-+      }
-+      ws += BLOCK_SIZE / 2;
-+      sc += BLOCK_SIZE / GS;
-+      xp += BLOCK_SIZE;
-+    }
-+    const int remaining = clamp(
-+        int(K_SIZE - k - int(simd_lid) * VALUES_PER_THREAD),
-+        0,
-+        VALUES_PER_THREAD);
-+    if (remaining > 0) {
-+      for (int i = 0; i < remaining; i++) {
-+        x_thread[i] = xp[i];
-+      }
-+      for (int i = remaining; i < VALUES_PER_THREAD; i++) {
-+        x_thread[i] = 0;
-+      }
-+      for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
-+        const device uint8_t* wl = ws + row * in_vec_size_w;
-+        float s = fp8_value(sc[row * in_vec_size_g]);
-+        result[row] += qdot_n(wl, x_thread, s, remaining, lut);
-+      }
-+    }
-+
-+    const float tensor_scale = GLOBAL ? gscale[expert] / (448.0f * 6.0f) : 1.0f;
-+    for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
-+      float v = simd_sum(result[row]);
-+      if (simd_lid == 0) {
-+        y[pair * N_SIZE + out_row + row] = static_cast<T>(v * tensor_scale);
-+      }
-+    }
-+"""
-+
-+
-+
-+
-+def _threadgroup_table() -> bool:
-+    """M1 and M2 GPUs (applegpu_g13*, g14*) decode the fp4 codes faster
-+    through a threadgroup table; on M3 and later the table is slower."""
-+    arch = mx.device_info().get("architecture", "")
-+    digits = "".join(c for c in arch.rsplit("_g", 1)[-1] if c.isdigit())
-+    return bool(digits) and int(digits) <= 14
-+
-+
-+@cache
-+def _kernel(direct: bool):
-+    tg = _threadgroup_table()
-+    header = (
-+        _HEADER.replace("__GLOBAL__", "1")
-+        .replace("__DIRECT__", str(int(direct)))
-+        .replace("__TG_TABLE__", str(int(tg)))
-+    )
-+    return mx.fast.metal_kernel(
-+        name=f"sglang_inkling2_verify_experts_{int(direct)}{int(tg)}",
-+        input_names=["x", "w", "scales", "gscale", "rhs", "order"],
-+        output_names=["y"],
-+        header=header,
-+        source=_SOURCE,
-+    )
-+
-+
-+def supported(proj, dtype) -> bool:
-+    """An mlx-lm NVFP4 expert stack with a tensor scale this kernel matches.
-+
-+    Whole 8-column output tiles, and a K that MLX sends to ``fp_qmv`` rather
-+    than ``fp_qmv_fast`` (not a multiple of 512).
-+    """
-+    if mx.default_device() != mx.gpu or getattr(proj, "mode", None) != "nvfp4":
-+        return False
-+    if getattr(proj, "global_scale", None) is None:
-+        return False
-+    n, k = proj.weight.shape[-2], proj.weight.shape[-1] * 8
-+    return dtype in (mx.bfloat16, mx.float16) and n % 8 == 0 and k % 512 != 0
-+
-+
-+def gather(proj, x: mx.array, rhs: mx.array, pairs_per_row: int, order: mx.array | None):
-+    """``gather_qmm`` over P (row, expert) pairs; pair ``p`` reads row ``p // pairs_per_row``
-+    of ``x`` (``[R, K]``) and expert ``rhs[p]``. Returns ``[P, N]``."""
-+    k = int(x.shape[-1])
-+    n = int(proj.weight.shape[-2])
-+    pairs = int(rhs.shape[0])
-+    return _kernel(order is None)(
-+        inputs=[x, proj.weight, proj.scales, proj.global_scale, rhs, rhs if order is None else order],
-+        template=[("T", x.dtype), ("K_SIZE", k), ("N_SIZE", n), ("LHS_DIV", int(pairs_per_row))],
-+        grid=(32, 2 * pairs, n // 8),
-+        threadgroup=(32, 2, 1),
-+        output_shapes=[(pairs, n)],
-+        output_dtypes=[x.dtype],
-+    )[0]
-+
-+
-+def patch_inkling2_experts(model) -> int:
-+    """Route small blocks of every NVFP4 Inkling 2 expert stack through ``gather``.
-+
-+    Installs by class swap on mlx-lm's ``Experts``; larger blocks and MXFP8
-+    stacks keep the stock call. Returns the number of stacks patched.
-+    """
-+    patched = 0
-+    for _, module in model.named_modules():
-+        base = type(module)
-+        if base.__name__ != "Experts" or getattr(base, "_sglang_verify_experts", False):
-+            continue
-+        if not hasattr(module, "gate_up_proj") or not hasattr(module, "act_fn"):
-+            continue
-+        if not (supported(module.gate_up_proj, mx.bfloat16) and supported(module.down_proj, mx.bfloat16)):
-+            continue
-+
-+        def call(self, x, indices, _base=base):
-+            rows = x.size // x.shape[-1]
-+            if not MIN_ROWS <= rows <= MAX_ROWS or x.dtype not in (mx.bfloat16, mx.float16):
-+                return _base.__call__(self, x, indices)
-+            k = indices.shape[-1]
-+            flat = x.reshape(rows, x.shape[-1])
-+            pairs = mx.stop_gradient(indices).reshape(-1).astype(mx.uint32)
-+            order = mx.argsort(pairs).astype(mx.uint32)
-+            y = gather(self.gate_up_proj, flat, pairs, k, order)
-+            act = self.act_fn(y[:, 0::2], y[:, 1::2])
-+            z = gather(self.down_proj, act, pairs, 1, order)
-+            return z.reshape(*indices.shape, z.shape[-1])
-+
-+        module.__class__ = type(base.__name__, (base,), {"__call__": call, "_sglang_verify_experts": True})
-+        patched += 1
-+    return patched
 diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
 new file mode 100644
+index 0000000000..6f66b0ccfb
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
 @@ -0,0 +1,506 @@
@@ -776,6 +511,7 @@ new file mode 100644
 +        patched += 1
 +    return patched
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index bbc2dd8e8a..4e45865bb9 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -320,6 +320,7 @@ class MlxModelRunner:
@@ -825,3 +561,270 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
      def _native_cache_layout(self) -> MlxModelCacheLayout:
          """Every entry of the model's cache list as native auxiliary state."""
          num_entries = len(self.model.make_cache())
+diff --git a/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py b/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py
+new file mode 100644
+index 0000000000..3e69c911da
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/moe/inkling2_verify_experts.py
+@@ -0,0 +1,261 @@
++"""NVFP4 routed-expert projection for Inkling 2 blocks of a few rows, pairs grouped by expert.
++
++Ported from oMLX (jundot/omlx, Apache-2.0), ``omlx/patches/inkling2/verify_experts.py``.
++
++For a block below ``gather_qmm``'s batched sorted kernel (a decode row, a verify
++block of a few rows), ``gather_qmm`` streams each (row, expert) pair's expert
++weights on its own, so pairs that share an expert read it again. This kernel
++runs the same pairs in expert order, one threadgroup per pair and output tile,
++so pairs sharing an expert run back to back and read the tile from cache. Per
++pair it repeats MLX 0.32.4's ``fp_qmv_impl`` arithmetic, including the
++``global_scale`` epilogue mlx-lm passes for NVFP4 experts, so each output equals
++``gather_qmm``'s bit for bit; rerun scripts/eval/test_inkling2_verify_experts_unit.py
++after an MLX pin change.
++"""
++
++from __future__ import annotations
++
++import logging
++from functools import cache
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++# Rows of a block the kernel takes (a DSpark verify block is at most 8). One row
++# stays on gather_qmm: the kernel is 4 % slower there on an M4 Pro (35.8 against
++# 34.3 ms per forward), and 6-14 % faster from two rows on.
++MIN_ROWS, MAX_ROWS = 2, 16
++
++_HEADER = r"""
++using namespace metal;
++
++constant constexpr int SIMD_SIZE = 32;
++constant constexpr int GS = 16;
++constant constexpr int VALUES_PER_THREAD = 8;
++constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
++constant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
++constant constexpr int RESULTS_PER_SIMDGROUP = 4;
++constant constexpr int BN = 8;
++// 1 when the NVFP4 tensor scale is applied in the kernel (float16).
++constant constexpr int GLOBAL = __GLOBAL__;
++// 1 for a decode row: its experts are distinct, so pairs run in order.
++constant constexpr int DIRECT = __DIRECT__;
++// 1 to decode the codes through a threadgroup byte table (M1 and M2).
++constant constexpr int TG_TABLE = __TG_TABLE__;
++
++// fp4_e2m1 -> float, as fp4.h converts it (through half).
++inline float fp4_value(uint8_t bits) {
++  half converted = as_type<half>(ushort((bits & 7) << 9));
++  converted *= 16384.0;
++  return static_cast<float>(bits & 8 ? -converted : converted);
++}
++
++// fp8_e4m3 -> float, as fp8.h converts it (through half).
++inline float fp8_value(uint8_t bits) {
++  uint16_t v = bits & 127;
++  uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
++  uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
++  half converted = as_type<half>(u);
++  return static_cast<float>(converted * 256.0);
++}
++
++// qdot / qdot_safe of fp_quantized.h at bits == 4 over the first n values.
++// With TG_TABLE, lut[b] holds byte b's two fp4 values (low nibble first) as
++// fp4_value decodes them; fp4 values are exact in float, so the bits match.
++inline float qdot_n(
++    const device uint8_t* w,
++    const thread float* x_thread,
++    float scale,
++    int n,
++    threadgroup const float2* lut) {
++  float accum = 0;
++  if (TG_TABLE) {
++    for (int i = 0; i < (n / 4); i++) {
++      float2 lo = lut[w[2 * i]];
++      float2 hi = lut[w[2 * i + 1]];
++      accum +=
++          (x_thread[4 * i] * lo.x + x_thread[4 * i + 1] * lo.y +
++           x_thread[4 * i + 2] * hi.x + x_thread[4 * i + 3] * hi.y);
++    }
++    return scale * accum;
++  }
++  const device uint16_t* ws = (const device uint16_t*)w;
++  for (int i = 0; i < (n / 4); i++) {
++    accum +=
++        (x_thread[4 * i] * fp4_value(ws[i]) +
++         x_thread[4 * i + 1] * fp4_value(ws[i] >> 4) +
++         x_thread[4 * i + 2] * fp4_value(ws[i] >> 8) +
++         x_thread[4 * i + 3] * fp4_value(ws[i] >> 12));
++  }
++  return scale * accum;
++}
++"""
++
++
++_SOURCE = r"""
++    const uint simd_gid = simdgroup_index_in_threadgroup;
++    const uint simd_lid = thread_index_in_simdgroup;
++
++    threadgroup float2 lut[TG_TABLE ? 256 : 1];
++    if (TG_TABLE) {
++      for (uint b = simd_gid * SIMD_SIZE + simd_lid; b < 256;
++           b += 2 * SIMD_SIZE) {
++        lut[b] = float2(fp4_value(uint8_t(b & 15)), fp4_value(uint8_t(b >> 4)));
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const int pair = DIRECT ? int(threadgroup_position_in_grid.y)
++                            : int(order[threadgroup_position_in_grid.y]);
++    // An expert stack can pass 2 GiB, so its offsets need 64 bits.
++    const size_t expert = size_t(rhs[pair]);
++
++    const int in_vec_size_w = K_SIZE / 2;
++    const int in_vec_size_g = K_SIZE / GS;
++    const int out_row = int(threadgroup_position_in_grid.z) * BN +
++        int(simd_gid) * RESULTS_PER_SIMDGROUP;
++
++    const device uint8_t* ws = (const device uint8_t*)w +
++        expert * (size_t(N_SIZE) * in_vec_size_w) + out_row * in_vec_size_w +
++        int(simd_lid) * 4;
++    const device uint8_t* sc = scales +
++        expert * (size_t(N_SIZE) * in_vec_size_g) + out_row * in_vec_size_g +
++        int(simd_lid) / SCALE_STEP_PER_THREAD;
++    const device T* xp = x + (pair / LHS_DIV) * K_SIZE +
++        int(simd_lid) * VALUES_PER_THREAD;
++
++    float x_thread[VALUES_PER_THREAD];
++    float result[RESULTS_PER_SIMDGROUP] = {0};
++
++    int k = 0;
++    for (; k < K_SIZE - BLOCK_SIZE; k += BLOCK_SIZE) {
++      for (int i = 0; i < VALUES_PER_THREAD; i++) {
++        x_thread[i] = xp[i];
++      }
++      for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
++        const device uint8_t* wl = ws + row * in_vec_size_w;
++        float s = fp8_value(sc[row * in_vec_size_g]);
++        result[row] += qdot_n(wl, x_thread, s, VALUES_PER_THREAD, lut);
++      }
++      ws += BLOCK_SIZE / 2;
++      sc += BLOCK_SIZE / GS;
++      xp += BLOCK_SIZE;
++    }
++    const int remaining = clamp(
++        int(K_SIZE - k - int(simd_lid) * VALUES_PER_THREAD),
++        0,
++        VALUES_PER_THREAD);
++    if (remaining > 0) {
++      for (int i = 0; i < remaining; i++) {
++        x_thread[i] = xp[i];
++      }
++      for (int i = remaining; i < VALUES_PER_THREAD; i++) {
++        x_thread[i] = 0;
++      }
++      for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
++        const device uint8_t* wl = ws + row * in_vec_size_w;
++        float s = fp8_value(sc[row * in_vec_size_g]);
++        result[row] += qdot_n(wl, x_thread, s, remaining, lut);
++      }
++    }
++
++    const float tensor_scale = GLOBAL ? gscale[expert] / (448.0f * 6.0f) : 1.0f;
++    for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
++      float v = simd_sum(result[row]);
++      if (simd_lid == 0) {
++        y[pair * N_SIZE + out_row + row] = static_cast<T>(v * tensor_scale);
++      }
++    }
++"""
++
++
++
++
++def _threadgroup_table() -> bool:
++    """M1 and M2 GPUs (applegpu_g13*, g14*) decode the fp4 codes faster
++    through a threadgroup table; on M3 and later the table is slower."""
++    arch = mx.device_info().get("architecture", "")
++    digits = "".join(c for c in arch.rsplit("_g", 1)[-1] if c.isdigit())
++    return bool(digits) and int(digits) <= 14
++
++
++@cache
++def _kernel(direct: bool):
++    tg = _threadgroup_table()
++    header = (
++        _HEADER.replace("__GLOBAL__", "1")
++        .replace("__DIRECT__", str(int(direct)))
++        .replace("__TG_TABLE__", str(int(tg)))
++    )
++    return mx.fast.metal_kernel(
++        name=f"sglang_inkling2_verify_experts_{int(direct)}{int(tg)}",
++        input_names=["x", "w", "scales", "gscale", "rhs", "order"],
++        output_names=["y"],
++        header=header,
++        source=_SOURCE,
++    )
++
++
++def supported(proj, dtype) -> bool:
++    """An mlx-lm NVFP4 expert stack with a tensor scale this kernel matches.
++
++    Whole 8-column output tiles, and a K that MLX sends to ``fp_qmv`` rather
++    than ``fp_qmv_fast`` (not a multiple of 512).
++    """
++    if mx.default_device() != mx.gpu or getattr(proj, "mode", None) != "nvfp4":
++        return False
++    if getattr(proj, "global_scale", None) is None:
++        return False
++    n, k = proj.weight.shape[-2], proj.weight.shape[-1] * 8
++    return dtype in (mx.bfloat16, mx.float16) and n % 8 == 0 and k % 512 != 0
++
++
++def gather(proj, x: mx.array, rhs: mx.array, pairs_per_row: int, order: mx.array | None):
++    """``gather_qmm`` over P (row, expert) pairs; pair ``p`` reads row ``p // pairs_per_row``
++    of ``x`` (``[R, K]``) and expert ``rhs[p]``. Returns ``[P, N]``."""
++    k = int(x.shape[-1])
++    n = int(proj.weight.shape[-2])
++    pairs = int(rhs.shape[0])
++    return _kernel(order is None)(
++        inputs=[x, proj.weight, proj.scales, proj.global_scale, rhs, rhs if order is None else order],
++        template=[("T", x.dtype), ("K_SIZE", k), ("N_SIZE", n), ("LHS_DIV", int(pairs_per_row))],
++        grid=(32, 2 * pairs, n // 8),
++        threadgroup=(32, 2, 1),
++        output_shapes=[(pairs, n)],
++        output_dtypes=[x.dtype],
++    )[0]
++
++
++def patch_inkling2_experts(model) -> int:
++    """Route small blocks of every NVFP4 Inkling 2 expert stack through ``gather``.
++
++    Installs by class swap on mlx-lm's ``Experts``; larger blocks and MXFP8
++    stacks keep the stock call. Returns the number of stacks patched.
++    """
++    patched = 0
++    for _, module in model.named_modules():
++        base = type(module)
++        if base.__name__ != "Experts" or getattr(base, "_sglang_verify_experts", False):
++            continue
++        if not hasattr(module, "gate_up_proj") or not hasattr(module, "act_fn"):
++            continue
++        if not (supported(module.gate_up_proj, mx.bfloat16) and supported(module.down_proj, mx.bfloat16)):
++            continue
++
++        def call(self, x, indices, _base=base):
++            rows = x.size // x.shape[-1]
++            if not MIN_ROWS <= rows <= MAX_ROWS or x.dtype not in (mx.bfloat16, mx.float16):
++                return _base.__call__(self, x, indices)
++            k = indices.shape[-1]
++            flat = x.reshape(rows, x.shape[-1])
++            pairs = mx.stop_gradient(indices).reshape(-1).astype(mx.uint32)
++            order = mx.argsort(pairs).astype(mx.uint32)
++            y = gather(self.gate_up_proj, flat, pairs, k, order)
++            act = self.act_fn(y[:, 0::2], y[:, 1::2])
++            z = gather(self.down_proj, act, pairs, 1, order)
++            return z.reshape(*indices.shape, z.shape[-1])
++
++        module.__class__ = type(base.__name__, (base,), {"__call__": call, "_sglang_verify_experts": True})
++        patched += 1
++    return patched

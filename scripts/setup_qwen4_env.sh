@@ -10,8 +10,8 @@
 #
 # QWEN4_CONDA_ENV / CONDA_ENV override the env names.
 set -euo pipefail
-SRC_ENV="${CONDA_ENV:-sglang-0523}"
-DST_ENV="${QWEN4_CONDA_ENV:-sglang-0523-qwen4}"
+SRC_ENV="${CONDA_ENV:-sglang-100}"
+DST_ENV="${QWEN4_CONDA_ENV:-sglang-100-qwen4}"
 # Head of ml-explore/mlx-lm#2141 (qwen4_exp: QSA sparse attention, hyper-connections,
 # n-gram embedding, vision tower).
 MLX_LM_QWEN4="9e1accb772d078c8702a5173b0ba4dfc3d50d030"

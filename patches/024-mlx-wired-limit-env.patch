@@ -1,15 +1,8 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 10eee80..3ba24f0 100644
+index 11f058b617..46128f7572 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1106,20 +1106,23 @@ class Envs:
-     # Apple Silicon and MLX
-     # ===================================================================
-     SGLANG_USE_MLX = EnvBool(False)
-     SGLANG_MLX_USE_CUSTOM_ROPE = EnvBool(False)
-     SGLANG_MLX_FUSE_SWIGLU = EnvBool(False)
-     # Number of decode steps between periodic mx.clear_cache() calls.
-     # Set to 0 to disable cache clearing entirely.
+@@ -1286,6 +1286,9 @@ class Envs:
      SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
      # MLX buffer-cache cap in GB.
      SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
@@ -19,25 +12,11 @@ index 10eee80..3ba24f0 100644
  
      # ===================================================================
      # Ascend NPU
-     # ===================================================================
-     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
-     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
-     # time so arch35 (Atlas A5) dense linears run on the native quantized
-     # GEMM instead of the Triton emulation path. Lossy (128x128 fp32 block
-     # scales -> 1x32 UE8M0): off by default; enable explicitly for
-     # performance after validating accuracy for the workload.
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 8e9f1b6..4ad6f1f 100644
+index 8e9f1b6078..4ad6f1fa2d 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-@@ -258,26 +258,42 @@ class MlxModelRunner:
-         if cache_limit_gb is not None:
-             if cache_limit_gb < 0:
-                 raise ValueError(
-                     f"SGLANG_MLX_CACHE_LIMIT_GB must be >= 0, got {cache_limit_gb}"
-                 )
-             mx.set_cache_limit(int(cache_limit_gb * (1024**3)))
-             logger.info(f"MLX buffer cache limit set to {cache_limit_gb:.1f} GB")
+@@ -265,12 +265,28 @@ class MlxModelRunner:
  
          self._load_model()
  
@@ -67,10 +46,3 @@ index 8e9f1b6..4ad6f1f 100644
  
          patch_model_attention(self.model)
  
-         layer_list, attn_attrs = find_attention_layers(self.model)
-         self._cache_layout = MlxModelCacheLayout.from_attention_discovery(
-             layer_list,
-             attn_attrs,
-             # Per-layer sliding windows (container convention, e.g. gpt-oss).
-             layer_window_sizes=get_layer_window_sizes(self.model),
-         )

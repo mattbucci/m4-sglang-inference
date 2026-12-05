@@ -22,9 +22,9 @@
 #   qwen36-27b     Qwen3.6-27B-4bit Dense DeltaNet+VL (new — no MoE variant)
 #   flint          Recursive Flint 40B-A2.5B MoE coding agent (oMLX oQ8e, 32K)
 #
-# KV cache modes (--kv-cache): fp8 (default), turboquant, fp16 — accepted for
-# CLI compatibility, inert on the MLX backend (KV is stored in the attention
-# compute dtype; the aliases come from patch 002 so presets pass argparse).
+# --kv-cache <mode> is accepted for CLI compatibility and not passed on: the
+# MLX backend stores KV in the attention compute dtype, and SGLang 1.0 rejects
+# kv-cache dtypes it cannot honor.
 #
 # SAMPLING_FALLBACK: JSON sampling defaults for a checkpoint that ships no
 # generation_config.json (patch 041). The server fills them into the chat
@@ -279,9 +279,9 @@ apply_preset() {
             # 4bit-DWQ variant: scanner-clean (449/449 layers healthy),
             # MMLU 89.5% / HumanEval 95% vs 86.7% / 87.5% on standard 4bit.
             # Wins on both axes — clean swap.
-            # --tool-call-parser qwen25 per 3090 mapping: Qwen3 base/generalist
+            # --tool-call-parser qwen per 3090 mapping: Qwen3 base/generalist
             # (non-Coder, non-3.5/3.6) emits JSON-in-tag `<tool_call>{json}</tool_call>`
-            # which the qwen25 parser handles.
+            # which the qwen parser handles.
             MODEL="${MODEL:-mlx-community/Qwen3-32B-4bit-DWQ}"
             CHAT_TEMPLATE="--chat-template \$SCRIPT_DIR/qwen3_chat_template.jinja"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
@@ -295,12 +295,12 @@ apply_preset() {
             SAMPLING_FALLBACK="${SAMPLING_FALLBACK-$QWEN3_SAMPLING}"
             CTX=32768; MAX_RUNNING=4; CHUNKED=8192
             REASONING="--reasoning-parser qwen3"
-            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen25"
+            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen"
             ;;
         qwen3-moe)
             # 4bit-DWQ variant: scanner-clean, MMLU 91.2% vs 83.3% on standard 4bit
             # (+7.9 pp), HumanEval -5 pp. Net win for general-knowledge agentic work.
-            # --tool-call-parser qwen25 — see qwen3-32b for rationale.
+            # --tool-call-parser qwen — see qwen3-32b for rationale.
             #
             # Concurrent batched decode verified 2026-05-17: MAX_RUNNING=4 +
             # default chunk=4096 + mem-fraction-static=0.7 handles 16 in-flight
@@ -324,7 +324,7 @@ apply_preset() {
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             CTX=32768; MAX_RUNNING=16; CHUNKED=4096
             REASONING="--reasoning-parser qwen3"
-            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen25"
+            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen"
             ;;
         smol-docling)
             # VLM smoke test: smallest available MLX VLM (256M params).
@@ -506,7 +506,7 @@ apply_preset() {
             # directory with mtp.safetensors + config.json also works.
             DSPARK_DRAFT="${DSPARK_DRAFT-intuit/Inkling-2-Mini-dspark}"
             export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
-            CONDA_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
+            CONDA_ENV="${INKLING_CONDA_ENV:-sglang-100-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
             # Four slots: requests decoding in the same step share one forward
             # (patches 056-058). One stream 54 tok/s, four 78 tok/s
@@ -534,7 +534,7 @@ apply_preset() {
             # own cache list per request (native cache mode, as inkling2) with the
             # native prefix cache for follow-up turns; text only. reasoning_effort
             # ("off", "low", "high", "xhigh") sets thinking; enable_thinking=false is "off".
-            CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-0523-qwen4}"
+            CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-100-qwen4}"
             MODEL="${MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
             # Patches 038 and 077 (=1 restores the single submission): a decode step
             # reaches the GPU in five parts. Bit-identical; 60.0 against 52.9 tok/s
@@ -702,7 +702,7 @@ echo "Python  $(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.ve
 echo "MLX     $(python3 -c 'import mlx.core as mx; print(mx.__version__)')"
 echo "SGLang  $(python3 -c 'import sglang; print(sglang.__version__)')"
 echo "Model:  $MODEL"
-echo "Context: $CTX  Port: $PORT  Memory: ${MEM_GB}GB  KV: $KV_CACHE"
+echo "Context: $CTX  Port: $PORT  Memory: ${MEM_GB}GB"
 echo "=============================================="
 
 # --- Memory fraction ---
@@ -737,7 +737,11 @@ CMD=(python3 -m sglang.launch_server
     --port "$PORT"
     --host 0.0.0.0
     --enable-metrics
-    --kv-cache-dtype "$KV_CACHE"
+    # SGLang 1.0 checkpoints hybrid state only at fork points and request ends
+    # by default (level 2, one state per path); the MLX auxiliary-state radix
+    # path is validated on a checkpoint per prefill chunk (level 3). Unused by
+    # models without recurrent or windowed state.
+    --hybrid-cache-checkpoints-level 3
     # Real per-request sampling (temperature/top-p/top-k/min-p). The MLX
     # backend serves greedy argmax for every request unless this is set;
     # greedy requests keep exact argmax either way.

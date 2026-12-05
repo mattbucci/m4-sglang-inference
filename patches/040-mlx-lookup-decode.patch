@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 11fb186b09..0f1684b53a 100644
+index d06061148d..bf0eae450f 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1153,6 +1153,11 @@ class Envs:
+@@ -1326,6 +1326,11 @@ class Envs:
      # those models decode one request at a time and concurrent streams share
      # one stream's throughput. A single request keeps the model's own forward.
      SGLANG_MLX_BATCH_MROPE_DECODE = EnvBool(False)
@@ -15,10 +15,10 @@ index 11fb186b09..0f1684b53a 100644
      # ===================================================================
      # Ascend NPU
 diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-index 78e9bac6ae..bfd657e4d9 100644
+index c1d466caa5..bf147a2c5c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
 +++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-@@ -148,6 +148,13 @@ def lookahead_view(cache: Any) -> FrozenCacheView | WindowedLookaheadView:
+@@ -146,6 +146,13 @@ def lookahead_view(cache: Any) -> FrozenCacheView | WindowedLookaheadView:
      return FrozenCacheView(cache)
  
  
@@ -719,10 +719,10 @@ index 1a5346fc88..b7b769e310 100644
              self._req_rope_delta.clear()
              self._req_position_delta.clear()
 diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
-index 187f140a3f..47d2cc1744 100644
+index f4d7e87e90..73c25f3fab 100644
 --- a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
 +++ b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
-@@ -183,7 +183,9 @@ class SchedulerMlxOverlapMixin:
+@@ -176,7 +176,9 @@ class SchedulerMlxOverlapMixin:
                  batch_copy=batch.copy(),
                  schedule_batch=batch,
                  reqs=list(batch.reqs),

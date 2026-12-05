@@ -34,7 +34,7 @@ case "$PATCH_DIR" in /*) ;; *) PATCH_DIR="$REPO/$PATCH_DIR" ;; esac
 SGLANG_DIR="${SGLANG_DIR:-$REPO/components/sglang}"
 [ -d "$SGLANG_DIR/.git" ] || [ -f "$SGLANG_DIR/.git" ] \
   || { echo "FATAL: SGLANG_DIR $SGLANG_DIR is not a git tree"; exit 2; }
-SGLANG_TAG="${SGLANG_TAG:-v0.5.23}"
+SGLANG_TAG="${SGLANG_TAG:-v1.0.0}"
 
 # setup.sh's exact apply glob — the gate must test the chain setup.sh applies.
 PATCHES=("$PATCH_DIR"/0[0-9][0-9]-*.patch)
@@ -83,7 +83,7 @@ if [ "${GATE_UPSTREAM_TESTS:-1}" = 1 ] && python -c "import mlx.core" 2>/dev/nul
   D_LOG=$(mktemp)
   for t in "$SGLANG_DIR"/test/registered/unit/hardware_backend/mlx/test_*.py; do
     case " $D_SKIP " in *" $(basename "$t") "*) continue ;; esac
-    grep -q 'suite="stage-a-unit-test-mlx"' "$t" || continue
+    grep -q 'suite="extra-unit-test-mlx"' "$t" || continue
     D_N=$((D_N+1))
     if (cd "$(dirname "$t")" && HF_HUB_OFFLINE=1 python "$(basename "$t")" >"$D_LOG" 2>&1); then
       D_OK=$((D_OK+1))

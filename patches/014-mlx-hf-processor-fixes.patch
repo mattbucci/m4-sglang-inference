@@ -1,7 +1,7 @@
-diff --git a/python/sglang/srt/utils/hf_transformers/mistral_utils.py b/python/sglang/srt/utils/hf_transformers/mistral_utils.py
+diff --git a/python/sglang/srt/hf_transformers/mistral_utils.py b/python/sglang/srt/hf_transformers/mistral_utils.py
 index 48e8be00bc..34709cb4e2 100644
---- a/python/sglang/srt/utils/hf_transformers/mistral_utils.py
-+++ b/python/sglang/srt/utils/hf_transformers/mistral_utils.py
+--- a/python/sglang/srt/hf_transformers/mistral_utils.py
++++ b/python/sglang/srt/hf_transformers/mistral_utils.py
 @@ -401,7 +401,15 @@ def wrap_as_pixtral(processor, config):
      vision_config = config.vision_config
      patch_size = vision_config.patch_size
@@ -19,19 +19,19 @@ index 48e8be00bc..34709cb4e2 100644
  
      effective_patch = patch_size * spatial_merge_size
      image_processor = PixtralImageProcessor(
-diff --git a/python/sglang/srt/utils/hf_transformers/processor.py b/python/sglang/srt/utils/hf_transformers/processor.py
-index f4f1225db4..0096a1f4d0 100644
---- a/python/sglang/srt/utils/hf_transformers/processor.py
-+++ b/python/sglang/srt/utils/hf_transformers/processor.py
-@@ -47,6 +47,7 @@ from .mistral_utils import (
- )
+diff --git a/python/sglang/srt/hf_transformers/processor.py b/python/sglang/srt/hf_transformers/processor.py
+index bb95716db9..cc53dee775 100644
+--- a/python/sglang/srt/hf_transformers/processor.py
++++ b/python/sglang/srt/hf_transformers/processor.py
+@@ -48,6 +48,7 @@ from .mistral_utils import (
  from .tokenizer import (
      _TOKENIZERS_BACKEND,
+     _fastokens_patch_lifted,
 +    _declared_tokenizer_class,
      _fix_added_tokens_encoding,
      _fix_special_tokens_pattern,
-     _install_tokenizer_warnings_filter,
-@@ -125,6 +126,80 @@ def _apply_image_processor_backend(
+     _fix_v5_add_bos_eos_token,
+@@ -116,6 +117,80 @@ def _apply_image_processor_backend(
      return processor
  
  
@@ -112,7 +112,7 @@ index f4f1225db4..0096a1f4d0 100644
  def _build_processor_manually(
      model_path, config, trust_remote_code, revision, **kwargs
  ):
-@@ -337,13 +412,39 @@ def get_processor(
+@@ -364,13 +439,39 @@ def _get_processor(
                      **kwargs,
                  )
              else:
@@ -159,7 +159,7 @@ index f4f1225db4..0096a1f4d0 100644
  
      except ValueError as e:
          error_message = str(e)
-@@ -387,21 +488,35 @@ def get_processor(
+@@ -414,21 +515,35 @@ def _get_processor(
          image_processor_backend,
          kwargs,
      )

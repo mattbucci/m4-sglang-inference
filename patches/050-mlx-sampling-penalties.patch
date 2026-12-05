@@ -1,4 +1,5 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index ad635efb88..4bca7b7b8c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -30,7 +30,8 @@ import logging
@@ -157,6 +158,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
              self._lookup_limits.clear()
              self._lookup_state.clear()
 diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+index 83a4bd02b6..2dbe13bcdc 100644
 --- a/python/sglang/srt/hardware_backend/mlx/sampling.py
 +++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
 @@ -9,10 +9,14 @@ sampled tokens as step N+1's input ids, with no host sync.
@@ -188,20 +190,19 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/
  
  logger = logging.getLogger(__name__)
  
-@@ -44,8 +49,6 @@ DEFAULT_SAMPLING_SEED = 42
+@@ -44,7 +49,6 @@ DEFAULT_SAMPLING_SEED = 42
  # meaningfully cheaper than the [B, vocab] one it replaces.
  MAX_BOUNDED_TOP_K = 1024
  
 -_warned_ignored_penalties = False
--
+ _warned_ignored_seed = False
  
- @dataclass(frozen=True)
- class MlxSamplingParams:
-@@ -62,17 +65,6 @@ class MlxSamplingParams:
+ 
+@@ -63,20 +67,11 @@ class MlxSamplingParams:
          cls, req: Any, deterministic_seeding: bool = False
      ) -> MlxSamplingParams:
          sp = req.sampling_params
--        global _warned_ignored_penalties
+-        global _warned_ignored_penalties, _warned_ignored_seed
 -        if not _warned_ignored_penalties and (
 -            sp.frequency_penalty != 0.0
 -            or sp.presence_penalty != 0.0
@@ -212,10 +213,18 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/
 -                "MLX sampling ignores frequency/presence/repetition penalties; "
 -                "a request specified them. (Warning logged once.)"
 -            )
-         # Seed contract, identical to every other backend: SamplingBatchInfo
-         # populates sampling_seed only under --enable-deterministic-inference,
-         # and then seeds every row (default DEFAULT_SAMPLING_SEED).  Outside
-@@ -148,6 +140,73 @@ def lazy_logprob_arrays(lazy_logprobs: MlxLazyLogprobs | None) -> list[mx.array]
+-        # Under --enable-deterministic-inference every row is seeded (default
+-        # DEFAULT_SAMPLING_SEED), as in SamplingBatchInfo. Unlike the other backends,
+-        # MLX ignores per-request seeds outside that flag.
++        global _warned_ignored_seed
++        # Penalties are applied by the runner (apply_penalties). Under
++        # --enable-deterministic-inference every row is seeded (default
++        # DEFAULT_SAMPLING_SEED), as in SamplingBatchInfo. Unlike the other
++        # backends, MLX ignores per-request seeds outside that flag.
+         seed = None
+         if deterministic_seeding:
+             seed = (
+@@ -154,6 +149,73 @@ def lazy_logprob_arrays(lazy_logprobs: MlxLazyLogprobs | None) -> list[mx.array]
      return arrays
  
  
@@ -290,17 +299,19 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/
      return all(p.is_greedy for p in params)
  
 diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
+index 73c25f3fab..878bcc7174 100644
 --- a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
 +++ b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
-@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, List, Optional
+@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, List, Optional
+ 
  import mlx.core as mx
  
- from sglang.srt.environ import envs
++from sglang.srt.environ import envs
 +from sglang.srt.hardware_backend.mlx.sampling import request_penalized
  from sglang.srt.managers.overlap_utils import resolve_forward_inputs
+ from sglang.srt.managers.scheduler_components.state_check import CheckPhase
  from sglang.srt.runtime_context import get_device
- from sglang.srt.utils import DynamicGradMode
-@@ -76,8 +77,8 @@ class SchedulerMlxOverlapMixin:
+@@ -75,8 +77,8 @@ class SchedulerMlxOverlapMixin:
      def _mlx_batch_chain_safe(self: Scheduler, batch: ScheduleBatch) -> bool:
          """False when per-step CPU logit state forbids chained decode.
  
@@ -311,7 +322,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/
          that, so those batches launch fresh every step.
          """
          if not get_device().mlx_enable_sampling:
-@@ -87,7 +88,11 @@ class SchedulerMlxOverlapMixin:
+@@ -86,7 +88,11 @@ class SchedulerMlxOverlapMixin:
              return True
          # batch.has_grammar, not sampling_info.grammars: the latter is only
          # populated at forward launch (see _build_logit_edit_rows).
@@ -325,6 +336,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/
      def _prepare_mlx_launch(self: Scheduler, batch: ScheduleBatch):
          """Stamp scheduler bookkeeping before an MLX forward is launched."""
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index 5118041cc8..b72f3c229a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 @@ -29,6 +29,9 @@ from sglang.srt.hardware_backend.mlx.sampling import (
@@ -337,7 +349,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang
  )
  from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
  from sglang.srt.managers.tp_worker import TpModelWorker
-@@ -433,6 +436,37 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -430,6 +433,37 @@ class MlxTpModelWorker(TpModelWorker):
          rows = mx.array(combined.numpy())
          return {req.rid: rows[i] for i, req in enumerate(batch.reqs)}
  
@@ -375,7 +387,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang
      def _logprob_rows(
          self, batch: ScheduleBatch
      ) -> dict[str, tuple[int, tuple[int, ...] | None]] | None:
-@@ -586,6 +620,7 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -583,6 +617,7 @@ class MlxTpModelWorker(TpModelWorker):
              )
  
          self._cleanup_stale_rids(forward_mode, {req.rid for req in reqs})

@@ -75,7 +75,7 @@ TEXT = {
 }
 
 print("1. registry")
-from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY  # noqa: E402
+from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY  # noqa: E402
 
 cfg = _CONFIG_REGISTRY["qwen4_moe"](text_config=dict(TEXT), architectures=["Qwen4MoeForConditionalGeneration"])
 check("qwen4_moe is registered", cfg.model_type == "qwen4_moe")

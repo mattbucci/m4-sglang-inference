@@ -1,32 +1,8 @@
-diff --git a/python/sglang/srt/utils/hf_transformers/common.py b/python/sglang/srt/utils/hf_transformers/common.py
-index 9975f2b..004f845 100644
---- a/python/sglang/srt/utils/hf_transformers/common.py
-+++ b/python/sglang/srt/utils/hf_transformers/common.py
-@@ -282,6 +282,19 @@ try:
- except ImportError:
-     pass
- 
-+
-+# The Qwen4 release (Qwen4-35B-A3B) names the Qwen4-Exp schema qwen4_moe.
-+class _Qwen4MoeConfigAlias(Qwen4ExpConfig):
-+    model_type = "qwen4_moe"
-+
-+    # An explicit __init__: transformers would otherwise give the subclass a
-+    # generated one that skips Qwen4ExpConfig's sub-config construction.
-+    def __init__(self, **kwargs):
-+        super().__init__(**kwargs)
-+
-+
-+_CONFIG_REGISTRY["qwen4_moe"] = _Qwen4MoeConfigAlias
-+
- # Bare register: `get_config` re-parses every registry entry through its own
- # class, so AutoConfig need not resolve to it.
- #
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index e5b0c0e..2ddb0ab 100644
+index c3ef4a37d5..3bdc16621c 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
-@@ -411,6 +411,19 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+@@ -416,6 +416,19 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
      return config or None
  
  
@@ -46,7 +22,7 @@ index e5b0c0e..2ddb0ab 100644
  class OpenAIServingChat(OpenAIServingBase):
      """Handler for /v1/chat/completions requests"""
  
-@@ -446,6 +459,11 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -455,6 +468,11 @@ class OpenAIServingChat(OpenAIServingBase):
                      self.reasoning_parser,
                      e,
                  )
@@ -58,7 +34,7 @@ index e5b0c0e..2ddb0ab 100644
  
          # Get default sampling parameters from model's generation config
          self.default_sampling_params = (
-@@ -3449,6 +3467,8 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -3524,6 +3542,8 @@ class OpenAIServingChat(OpenAIServingBase):
          Some reasoning parsers rely on special-token delimiters that would be
          removed during detokenization when ``skip_special_tokens=True``.
          """
@@ -67,3 +43,27 @@ index e5b0c0e..2ddb0ab 100644
          if self.reasoning_parser == "apertus2509":
              request.skip_special_tokens = False
          if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
+diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
+index 153d569852..c934d6632e 100644
+--- a/python/sglang/srt/hf_transformers/common.py
++++ b/python/sglang/srt/hf_transformers/common.py
+@@ -286,6 +286,19 @@ try:
+ except ImportError:
+     pass
+ 
++
++# The Qwen4 release (Qwen4-35B-A3B) names the Qwen4-Exp schema qwen4_moe.
++class _Qwen4MoeConfigAlias(Qwen4ExpConfig):
++    model_type = "qwen4_moe"
++
++    # An explicit __init__: transformers would otherwise give the subclass a
++    # generated one that skips Qwen4ExpConfig's sub-config construction.
++    def __init__(self, **kwargs):
++        super().__init__(**kwargs)
++
++
++_CONFIG_REGISTRY["qwen4_moe"] = _Qwen4MoeConfigAlias
++
+ # Bare register: `get_config` re-parses every registry entry through its own
+ # class, so AutoConfig need not resolve to it.
+ #

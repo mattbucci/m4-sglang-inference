@@ -1,5 +1,22 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+index f7f39504da..f44a9c4a81 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+@@ -101,6 +101,12 @@ class ThinkingEntry:
+     def __getitem__(self, idx):
+         return (self._kv, self._state)[idx]
+ 
++    @property
++    def caches(self) -> tuple:
++        """Both members, as an mlx-lm CacheList exposes its caches (the prefix
++        cache's snapshot walks them)."""
++        return (self._kv, self._state)
++
+     @property
+     def slots(self) -> list:
+         return self._state.cache
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 7091887..ccf70cd 100644
+index 7091887c76..ccf70cd2e2 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -31,7 +31,7 @@ import os
@@ -153,7 +170,7 @@ index 7091887..ccf70cd 100644
  
      def _native_prefill_start(
 diff --git a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
-index f24d8bd..655ace8 100644
+index f24d8bd87f..655ace85a3 100644
 --- a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
 +++ b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
 @@ -28,7 +28,6 @@ counted once per distinct array.

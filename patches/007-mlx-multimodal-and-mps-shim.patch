@@ -40,10 +40,10 @@ index 90d8c1d3e4..15f687215e 100644
  
      torch.Tensor.to = _patched_to
 diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
-index bac20d0750..5f6e3db6fc 100644
+index 8aa8c980d6..66efedee3c 100644
 --- a/python/sglang/srt/managers/mm_utils.py
 +++ b/python/sglang/srt/managers/mm_utils.py
-@@ -1384,7 +1384,11 @@ class ShmPointerMMData:
+@@ -1432,7 +1432,11 @@ class ShmPointerMMData:
                  # the process is killed with SIGBUS. Reserving the pages up
                  # front turns exhaustion into a catchable OSError (ENOSPC).
                  os.posix_fallocate(shm._fd, 0, nbytes)
@@ -56,7 +56,7 @@ index bac20d0750..5f6e3db6fc 100644
              dst.copy_(tensor.view(torch.uint8).reshape(-1))
          except BaseException:
              shm.close()
-@@ -1416,7 +1420,13 @@ class ShmPointerMMData:
+@@ -1464,7 +1468,13 @@ class ShmPointerMMData:
          try:
              handle = shared_memory.SharedMemory(name=self.shm_name)
              tensor = torch.frombuffer(handle.buf, dtype=self.dtype)

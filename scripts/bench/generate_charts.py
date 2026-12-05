@@ -64,6 +64,8 @@ FLEET_PALETTE = {
     "purple": "#a034e8",
     # Searched against the seven MoE colours above: >= 1.68x every floor, 3.4:1 on the panel.
     "forest": "#008000",
+    # Searched against the eight MoE colours above: >= 1.2x every floor, 4.0:1 on the panel.
+    "crimson": "#e23255",
 }
 
 MODEL_CLASSES = {"moe": "MoE", "dense": "Dense"}
@@ -113,7 +115,7 @@ MODELS = {
                          cold=[f"{_FLINT}/quiet/ladder.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),
     "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
     "gemma4": _model("Gemma 4 26B-A4B 4-bit (MoE, SWA)", "moe", "4bit", "forest", "d", baseline="gemma4"),
-    "qwen4": _model("Qwen4-35B-A3B 4-bit (MoE + DeltaNet + sparse attention)", "moe", "4bit", "orange", "x",
+    "qwen4": _model("Qwen4-35B-A3B 4-bit (MoE + DeltaNet + sparse attention)", "moe", "4bit", "crimson", "x",
                     baseline="qwen4"),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),

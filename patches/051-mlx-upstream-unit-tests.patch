@@ -1,4 +1,5 @@
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 4bca7b7b8c..e74a227af5 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -240,8 +240,12 @@ class MlxModelRunner:
@@ -34,6 +35,7 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sgl
          if self._attention_kv_pool is not None:
              self._attention_kv_pool.clear()
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+index fb763ab4de..58d9af3935 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
 @@ -118,6 +118,9 @@ class MlxModelRunnerStub(ModelRunner):
@@ -47,9 +49,10 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/pytho
      def logical_max_total_num_tokens(self) -> int:
          """MLX pool slots already count logical tokens; no DCP expansion applies."""
 diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+index 2dbe13bcdc..08746b79c7 100644
 --- a/python/sglang/srt/hardware_backend/mlx/sampling.py
 +++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
-@@ -158,7 +158,7 @@ def request_penalized(req: Any) -> bool:
+@@ -167,7 +167,7 @@ def request_penalized(req: Any) -> bool:
          sp.frequency_penalty != 0.0
          or sp.presence_penalty != 0.0
          or sp.repetition_penalty != 1.0
@@ -59,10 +62,11 @@ diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/
  
  
 diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
+index 70772e0837..8ca1e5a748 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
-@@ -58,6 +58,22 @@ if _HAS_MLX:
-     from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+@@ -65,6 +65,22 @@ if _HAS_MLX:
+     from sglang.test.tree_slots import tree_slots_of
  
  
 +def _aux_component(component_cls, pool):
@@ -84,7 +88,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
  def _set_runner_cache_layout(
      runner,
      *,
-@@ -81,6 +97,13 @@ def _set_runner_cache_layout(
+@@ -88,6 +104,13 @@ def _set_runner_cache_layout(
      runner._cache_layout = MlxModelCacheLayout.from_attention_discovery(layers, attrs)
  
  
@@ -98,7 +102,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
  def _set_runner_decode_context_defaults(runner) -> None:
      runner._aot_kernels = MlxAOTKernelSet()
      runner._attention_kv_pool = None
-@@ -472,17 +495,23 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+@@ -479,17 +502,23 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
      def test_store_auxiliary_state_for_request_snapshots_on_demand(self):
          runner = object.__new__(MlxModelRunner)
          cache = [object()]
@@ -125,7 +129,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
  
      def test_dense_batched_attention_helper_supports_single_request(self):
          runner = object.__new__(MlxModelRunner)
-@@ -684,6 +713,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+@@ -691,6 +720,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
              num_layers=2,
              attention_layer_indices=[1],
          )
@@ -133,7 +137,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
          runner._max_seq_len = 8
          runner._cache_pool = []
          runner.disable_radix_cache = False
-@@ -744,6 +774,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+@@ -751,6 +781,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
              num_layers=2,
              attention_layer_indices=[1],
          )
@@ -141,7 +145,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
          runner._max_seq_len = 128
          runner._cache_pool = []
          runner.disable_radix_cache = False
-@@ -801,6 +832,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+@@ -808,6 +839,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
              num_layers=2,
              attention_layer_indices=[1],
          )
@@ -149,55 +153,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
          runner._max_seq_len = 512
          runner._cache_pool = []
          runner.disable_radix_cache = False
-@@ -966,10 +998,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
-         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
-         req.kv.mamba_next_track_idx = 0
-         req.kv.mamba_last_track_seqlen = 64
--        component = MlxAuxiliaryStateComponent(
--            SimpleNamespace(req_to_token_pool=pool),
--            SimpleNamespace(enable_mamba_extra_buffer=False),
--        )
-+        component = _aux_component(MlxAuxiliaryStateComponent, pool)
-         insert_params = InsertParams()
- 
-         cache_len = component.prepare_for_caching_req(
-@@ -1006,10 +1035,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
-         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
-         req.kv.mamba_next_track_idx = 0
-         req.kv.mamba_last_track_seqlen = 64
--        component = MlxAuxiliaryStateComponent(
--            SimpleNamespace(req_to_token_pool=pool),
--            SimpleNamespace(enable_mamba_extra_buffer=False),
--        )
-+        component = _aux_component(MlxAuxiliaryStateComponent, pool)
-         insert_params = InsertParams()
- 
-         cache_len = component.prepare_for_caching_req(
-@@ -1046,10 +1072,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
-         pool.alloc([req])
-         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
-         req.kv.mamba_next_track_idx = 0
--        component = MlxAuxiliaryStateComponent(
--            SimpleNamespace(req_to_token_pool=pool),
--            SimpleNamespace(enable_mamba_extra_buffer=False),
--        )
-+        component = _aux_component(MlxAuxiliaryStateComponent, pool)
-         insert_params = InsertParams()
- 
-         cache_len = component.prepare_for_caching_req(
-@@ -1083,10 +1106,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
-         )
-         req = FakeRequest()
-         pool.alloc([req])
--        component = MlxAuxiliaryStateComponent(
--            SimpleNamespace(req_to_token_pool=pool),
--            SimpleNamespace(enable_mamba_extra_buffer=False),
--        )
-+        component = _aux_component(MlxAuxiliaryStateComponent, pool)
-         insert_params = InsertParams()
- 
-         component.prepare_for_caching_req(
-@@ -1208,7 +1228,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
+@@ -1221,7 +1253,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
              metrics_reporter=None,
              draft_worker=None,
              model_worker=SimpleNamespace(
@@ -206,9 +162,9 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
                      ("prepare", req.rid)
                  )
              ),
-@@ -1520,6 +1540,9 @@ if _HAS_MLX:
+@@ -1544,6 +1576,9 @@ if _HAS_MLX:
+             self.kv = ReqKvInfo()
              self.mamba_branching_seqlen = None
-             self.inflight_middle_chunks = 0
              self.mamba_branching_seqlen = None
 +            # Read by prefill_start to pre-size the request's cache.
 +            self.sampling_params = SimpleNamespace(max_new_tokens=None)
@@ -217,6 +173,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.p
      class FakeTpWorker:
          def __init__(self, next_token_ids):
 diff --git a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
+index e33b53c953..6f38f729ea 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
 @@ -112,10 +112,16 @@ class TestDecodeKvRelease(CustomTestCase):
@@ -236,49 +193,8 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
          )
          worker.prepare_for_kv_cache_release(req)
          # The row goes back to the scheduler; the request's MLX state is
-diff --git a/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py b/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
---- a/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
-+++ b/test/registered/unit/hardware_backend/mlx/test_max_running_requests.py
-@@ -277,19 +277,25 @@ class TestMlxHybridInitializeAllocation(CustomTestCase):
-         )
-         with _arch(hybrid=True), _published(stub):
-             stub.initialize()
--        pool = stub.req_to_token_pool
--        component = MlxAuxiliaryStateComponent(
--            SimpleNamespace(req_to_token_pool=pool),
--            SimpleNamespace(enable_mamba_extra_buffer=False),
--        )
--        aux_capacity = pool.auxiliary_state_pool.available_size()
--        for _ in range(3 * aux_capacity):
--            req = _fake_req()
--            self.assertIsNotNone(pool.alloc([req]))
--            component.cleanup_after_caching_req(req=req, is_finished=True)
--            pool.free(req)
--            self.assertIsNone(req.kv.mamba_pool_idx)
--            self.assertEqual(pool.auxiliary_state_pool.available_size(), aux_capacity)
-+            pool = stub.req_to_token_pool
-+            # The component reads the mamba checkpoint grid, which resolves the
-+            # model config; the stub's model path is a placeholder.
-+            aux_mod = "sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state"
-+            with mock.patch(f"{aux_mod}.mamba_cache_chunk_size", return_value=64), mock.patch(
-+                f"{aux_mod}.mamba_checkpoint_grid", return_value=64
-+            ):
-+                component = MlxAuxiliaryStateComponent(
-+                    SimpleNamespace(req_to_token_pool=pool),
-+                    SimpleNamespace(enable_mamba_extra_buffer=False, page_size=1),
-+                )
-+            aux_capacity = pool.auxiliary_state_pool.available_size()
-+            for _ in range(3 * aux_capacity):
-+                req = _fake_req()
-+                self.assertIsNotNone(pool.alloc([req]))
-+                component.cleanup_after_caching_req(req=req, is_finished=True)
-+                pool.free(req)
-+                self.assertIsNone(req.kv.mamba_pool_idx)
-+                self.assertEqual(pool.auxiliary_state_pool.available_size(), aux_capacity)
- 
-     def test_radix_enabled_free_does_not_touch_aux_slot(self):
-         # Retention contract: with the radix cache enabled the tree component
 diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
+index d757994af6..d5cf12db8d 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
 @@ -11,7 +11,8 @@ dtype.  These tests pin the inference rules:
@@ -330,6 +246,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py b/
  
  
 diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
+index cfa3054396..d05c1b2221 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
 @@ -154,7 +154,7 @@ class TestModelRunnerGateWiring(CustomTestCase):
@@ -351,9 +268,10 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate
          ) as loader:
              with self.assertRaises(self._StopInit):
 diff --git a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
+index ac662468e4..102a13c284 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
-@@ -203,6 +203,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
+@@ -212,6 +212,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
          scheduler.get_next_batch_to_run.return_value = plan
  
          pending_decode = MagicMock()
@@ -362,6 +280,7 @@ diff --git a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py b
              lazy_tokens=MagicMock(),
              prefills=[],
 diff --git a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
+index d87143ddc1..e574a4b889 100644
 --- a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
 +++ b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
 @@ -72,6 +72,12 @@ class _FakeRunner:

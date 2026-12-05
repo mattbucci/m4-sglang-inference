@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
-index d76308f6b4..b9df131985 100644
+index 8327540a4b..f76178ea81 100644
 --- a/python/sglang/srt/configs/model_config.py
 +++ b/python/sglang/srt/configs/model_config.py
-@@ -887,8 +887,11 @@ class ModelConfig:
+@@ -1018,8 +1018,11 @@ class ModelConfig:
          # Update hybrid model
          self._derive_hybrid_model()
  
@@ -14,5 +14,5 @@ index d76308f6b4..b9df131985 100644
 +        if not use_mlx():
 +            self._verify_quantization()
  
-         # Verify dual-chunk attention config
-         self._verify_dual_chunk_attention_config()
+         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
+             logger.warning(

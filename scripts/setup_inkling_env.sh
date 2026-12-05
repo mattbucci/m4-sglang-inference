@@ -10,8 +10,8 @@
 #
 # INKLING_CONDA_ENV / CONDA_ENV override the env names.
 set -euo pipefail
-SRC_ENV="${CONDA_ENV:-sglang-0523}"
-DST_ENV="${INKLING_CONDA_ENV:-sglang-0523-inkling}"
+SRC_ENV="${CONDA_ENV:-sglang-100}"
+DST_ENV="${INKLING_CONDA_ENV:-sglang-100-inkling}"
 # Head of ml-explore/mlx-lm#2086; contains the main env's pin (736ab0d).
 MLX_LM_INKLING="e2b5bbd3bd9d186dea895e60802aa765e70b9d93"
 

@@ -10,7 +10,7 @@ key once for two query heads (gqa_shared_attention.py). Needs the Metal GPU.
   3. ``install`` routes a module's attention call through the kernel only
      while ``verify_rows()`` is open and the cache is of the given type.
 
-  python scripts/eval/test_gqa_shared_attention_unit.py   (sglang-0523 env)
+  python scripts/eval/test_gqa_shared_attention_unit.py   (sglang-100 env)
 """
 import sys
 import types

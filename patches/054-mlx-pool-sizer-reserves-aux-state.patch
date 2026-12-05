@@ -1,3 +1,95 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index bf147a2c5c..6a857c315b 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -9,6 +9,7 @@ storing model-agnostic native cache snapshots.
+ 
+ from __future__ import annotations
+ 
++import logging
+ from dataclasses import dataclass
+ from typing import Any, Iterable, Iterator, Optional
+ 
+@@ -28,6 +29,8 @@ from sglang.srt.mem_cache.unified_cache.components.mamba import (
+ )
+ from sglang.srt.runtime_context import get_exec
+ 
++logger = logging.getLogger(__name__)
++
+ _CACHE_ATTRS = ("offset", "lengths", "left_padding")
+ _MISSING = object()
+ 
+@@ -161,9 +164,47 @@ def _restore_cache(cache: Any, snapshot: _CacheSnapshot) -> None:
+         setattr(cache, name, _clone_tree(value))
+ 
+ 
++def snapshot_bytes(snapshot: dict[int, _CacheSnapshot]) -> int:
++    """Bytes a stored snapshot holds (array sizes, no evaluation)."""
++    return sum(
++        array.nbytes
++        for entry in snapshot.values()
++        for array in _arrays_in_tree((entry.state, entry.meta_state, entry.attrs))
++    )
++
++
++def check_snapshot_bytes(
++    snapshot: dict[int, _CacheSnapshot], expected: int
++) -> int:
++    """Log a snapshot's size against the per-slot bytes the pool sizer
++    reserved; warn when it holds more than a tenth over (the sizer's estimate
++    is then short by that much per filled slot). A snapshot taken before the
++    windows fill holds less, so only an excess is reported."""
++    held = snapshot_bytes(snapshot)
++    gib = 1024**3
++    if held > expected * 1.1:
++        logger.warning(
++            "Auxiliary-state snapshot holds %.3f GB, over the %.3f GB per slot "
++            "the pool sizer reserved",
++            held / gib,
++            expected / gib,
++        )
++    else:
++        logger.info(
++            "Auxiliary-state snapshot holds %.3f GB (%.3f GB per slot reserved)",
++            held / gib,
++            expected / gib,
++        )
++    return held
++
++
+ class MlxAuxiliaryStatePool:
+     """Index-addressable snapshots of native MLX auxiliary cache state."""
+ 
++    # Bytes per slot the runner's pool sizer reserved (set by the runner);
++    # the first stored snapshot is checked against it once.
++    expected_slot_bytes: int | None = None
++
+     def __init__(self, size: int, device: str):
+         self.size = size
+         self.device = device
+@@ -174,6 +215,7 @@ class MlxAuxiliaryStatePool:
+         self.replayssm_spec_write_pos = None
+         self.replayssm_cache_base = None
+         self.replayssm_is_flush = None
++        self._checked_slot_bytes = False
+         self._snapshots: dict[int, dict[int, _CacheSnapshot]] = {}
+         self._alloc_iter: Optional[Iterator[torch.Tensor]] = None
+         self.clear()
+@@ -275,9 +317,13 @@ class MlxAuxiliaryStatePool:
+         cache: list[Any],
+         layer_indices: Iterable[int],
+     ) -> None:
+-        self._snapshots[self._index(index)] = {
++        snapshot = {
+             layer_idx: _snapshot_cache(cache[layer_idx]) for layer_idx in layer_indices
+         }
++        self._snapshots[self._index(index)] = snapshot
++        if not self._checked_slot_bytes and self.expected_slot_bytes is not None:
++            self._checked_slot_bytes = True
++            check_snapshot_bytes(snapshot, self.expected_slot_bytes)
+ 
+     def restore_cache(
+         self,
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 index 913abdbbb9..1bcea37e8f 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
@@ -249,10 +341,10 @@ index 913abdbbb9..1bcea37e8f 100644
              return
          num_pool_layers = self._cache_layout.num_full_attention_layers
 diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-index 4287c068e4..cedc1c6a6c 100644
+index b72f3c229a..bef4b10367 100644
 --- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
 +++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
-@@ -104,6 +104,8 @@ class MlxTpModelWorker(TpModelWorker):
+@@ -101,6 +101,8 @@ class MlxTpModelWorker(TpModelWorker):
              deterministic_seeding=(
                  get_exec().deterministic.enable_deterministic_inference
              ),
@@ -261,94 +353,3 @@ index 4287c068e4..cedc1c6a6c 100644
          )
          if get_schedule().max_total_tokens is not None:
              init_kwargs["pool_size"] = get_schedule().max_total_tokens
-diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-index bfd657e4d9..5f7dfbfe14 100644
---- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-+++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
-@@ -9,6 +9,8 @@ storing model-agnostic native cache snapshots.
- 
- from __future__ import annotations
- 
-+import logging
-+
- from dataclasses import dataclass
- from typing import Any, Iterable, Iterator, Optional
- 
-@@ -30,6 +32,8 @@ from sglang.srt.runtime_context import (
-     mamba_checkpoint_grid,
- )
- 
-+logger = logging.getLogger(__name__)
-+
- _CACHE_ATTRS = ("offset", "lengths", "left_padding")
- _MISSING = object()
- 
-@@ -163,14 +167,53 @@ def _restore_cache(cache: Any, snapshot: _CacheSnapshot) -> None:
-         setattr(cache, name, _clone_tree(value))
- 
- 
-+def snapshot_bytes(snapshot: dict[int, _CacheSnapshot]) -> int:
-+    """Bytes a stored snapshot holds (array sizes, no evaluation)."""
-+    return sum(
-+        array.nbytes
-+        for entry in snapshot.values()
-+        for array in _arrays_in_tree((entry.state, entry.meta_state, entry.attrs))
-+    )
-+
-+
-+def check_snapshot_bytes(
-+    snapshot: dict[int, _CacheSnapshot], expected: int
-+) -> int:
-+    """Log a snapshot's size against the per-slot bytes the pool sizer
-+    reserved; warn when it holds more than a tenth over (the sizer's estimate
-+    is then short by that much per filled slot). A snapshot taken before the
-+    windows fill holds less, so only an excess is reported."""
-+    held = snapshot_bytes(snapshot)
-+    gib = 1024**3
-+    if held > expected * 1.1:
-+        logger.warning(
-+            "Auxiliary-state snapshot holds %.3f GB, over the %.3f GB per slot "
-+            "the pool sizer reserved",
-+            held / gib,
-+            expected / gib,
-+        )
-+    else:
-+        logger.info(
-+            "Auxiliary-state snapshot holds %.3f GB (%.3f GB per slot reserved)",
-+            held / gib,
-+            expected / gib,
-+        )
-+    return held
-+
-+
- class MlxAuxiliaryStatePool:
-     """Index-addressable snapshots of native MLX auxiliary cache state."""
- 
-+    # Bytes per slot the runner's pool sizer reserved (set by the runner);
-+    # the first stored snapshot is checked against it once.
-+    expected_slot_bytes: int | None = None
-+
-     def __init__(self, size: int, device: str):
-         self.size = size
-         self.device = device
-         self.mamba_cache = None
-         self.mem_usage = 0
-+        self._checked_slot_bytes = False
-         self._snapshots: dict[int, dict[int, _CacheSnapshot]] = {}
-         self._alloc_iter: Optional[Iterator[torch.Tensor]] = None
-         self.clear()
-@@ -268,9 +311,13 @@ class MlxAuxiliaryStatePool:
-         cache: list[Any],
-         layer_indices: Iterable[int],
-     ) -> None:
--        self._snapshots[self._index(index)] = {
-+        snapshot = {
-             layer_idx: _snapshot_cache(cache[layer_idx]) for layer_idx in layer_indices
-         }
-+        self._snapshots[self._index(index)] = snapshot
-+        if not self._checked_slot_bytes and self.expected_slot_bytes is not None:
-+            self._checked_slot_bytes = True
-+            check_snapshot_bytes(snapshot, self.expected_slot_bytes)
- 
-     def restore_cache(
-         self,

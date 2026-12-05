@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v0.5.23** (`297e54f`) + 68 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v1.0.0** (`168f85b`) + 68 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -165,7 +165,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 68 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 68 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
@@ -210,7 +210,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v0.5.23** (`297e54f`) + 68 patches |
+| SGLang | **v1.0.0** (`168f85b`) + 68 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |
@@ -221,9 +221,9 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 Manual install, equivalent to `scripts/setup.sh`:
 
 ```bash
-conda create -y -n sglang-0523 python=3.12 && conda activate sglang-0523
+conda create -y -n sglang-100 python=3.12 && conda activate sglang-100
 conda install -y -c conda-forge "rust>=1.88"   # SGLang builds a Rust extension at install time
-git clone --depth 1 --branch v0.5.23 https://github.com/sgl-project/sglang.git components/sglang
+git clone --depth 1 --branch v1.0.0 https://github.com/sgl-project/sglang.git components/sglang
 cd components/sglang
 for p in ../../patches/0[0-9][0-9]-*.patch; do git apply "$p"; done
 cd python && cp pyproject_other.toml pyproject.toml
@@ -233,7 +233,7 @@ pip install "mlx-vlm==0.6.5" --no-deps    # --no-deps keeps SGLang's transformer
 ```
 
 **Patches** (rationale, gates and per-patch tests in [patches/README.md](patches/README.md)):
-002 MPS defaults + `--kv-cache-dtype` aliases · 003 MLX quantization-config shape ·
+002 MPS defaults · 003 MLX quantization-config shape ·
 005 attention-wrapper varargs · 007 MPS tensor shim + multimodal shm · 008 VLM/hybrid
 integration (mlx_vlm loader, radix-for-hybrids, NemotronH, MLX buffer-cache cap) ·
 014 HF processor fixes · 015 attention-cache pre-sizing · 018 auxiliary-slot admission
