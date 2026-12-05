@@ -71,3 +71,24 @@ holds one), and 018 now reserves those.
 | `qwen36-27b` | STRONG (2.86 s) | 192 of 192 (64) | 0 |
 | `nemotron-30b` | STRONG (0.95 s) | 192 of 192 (64) | 0 |
 | `flint` | STRONG (0.74 s) | 192 of 192 (64) | 0 |
+
+## Decode tripwire against the v0.5.23 baselines (`tripwire.sh`, `tripwire.txt`)
+
+`bench_regression.sh` live compare, tripwire recipe (`CTX=36000 MEM_FRAC=0.45`, radix off), 64 output
+tokens, one run per depth; a drop over 10 % at any depth fails.
+
+| Preset | 1K | 8K | 32K | Against the baseline |
+|--------|---:|---:|----:|----------------------|
+| `qwen36` | 100.1 | 80.9 | 65.3 | +0.5 / +0.5 / +0.3 %, recall 6/6 at 28K |
+| `qwen4` | 55.5 | 47.6 | 45.5 | +4.5 / +3.3 / +4.4 % |
+| `gemma4` | 74.9 | 62.0 | 48.6 | +8.1 / -4.2 / -7.4 % |
+| `inkling2` | 47.1 | 55.9 | 41.5 | -9.2 / +0.5 / -2.8 % |
+| `gemma4-31b` | 22.4 | 18.7 | 19.0 | baseline taken without its draft |
+| `qwen36-27b` | 28.0 | 27.5 | 21.0 | baseline taken without its draft |
+| `nemotron-30b` | 88.7 | 78.2 | 69.5 | no baseline armed |
+| `flint` | 67.8 | 60.1 | 45.0 | no baseline armed |
+
+The first `qwen36` and `qwen36-27b` runs served a 470-token pool and refused every request: the
+launcher passed the 64-slot radix checkpoint budget with the radix cache off, and the pool sizer
+(patch 054) reserved 4 GB of snapshots that cannot exist there. `launch.sh` now passes the budget
+only with the radix cache on; the 256K recipe (radix off) gets that memory back too.

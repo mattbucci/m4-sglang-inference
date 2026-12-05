@@ -752,7 +752,11 @@ CMD=(python3 -m sglang.launch_server
 [[ -n "$CHAT_TEMPLATE" ]] && CMD+=($CHAT_TEMPLATE)
 [[ -n "$REASONING" ]] && CMD+=($REASONING)
 [[ -n "$WARMUP" ]] && CMD+=($WARMUP)
-[[ -n "$AUX_SLOTS" && "$HYBRID_AUX" == 1 ]] && CMD+=(--max-mamba-cache-size "$AUX_SLOTS")
+# Radix checkpoints are what the slot budget buys; with the radix cache off the
+# sizer keeps one slot per running request, and reserving 64 snapshots there
+# (4 GB on qwen36) leaves a 0.45 memory fraction a 470-token pool.
+[[ -n "$AUX_SLOTS" && "$HYBRID_AUX" == 1 && " $EXTRA_ARGS " != *" --disable-radix-cache "* ]] \
+    && CMD+=(--max-mamba-cache-size "$AUX_SLOTS")
 [[ -n "$AUX_PATH_STATES" ]] && CMD+=(--mamba-max-states-per-path "$AUX_PATH_STATES")
 [[ -n "${SAMPLING_FALLBACK:-}" ]] && CMD+=(--sampling-defaults-fallback "$SAMPLING_FALLBACK")
 [[ -n "${TEMPLATE_KWARGS:-}" ]] && CMD+=(--default-chat-template-kwargs "$TEMPLATE_KWARGS")
