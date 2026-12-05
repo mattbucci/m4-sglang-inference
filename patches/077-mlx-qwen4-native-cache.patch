@@ -1,0 +1,251 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 7091887..ccf70cd 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -31,7 +31,7 @@ import os
+ import time
+ from dataclasses import dataclass
+ from types import MappingProxyType
+-from typing import Any, Mapping
++from typing import Any, Mapping, Sequence
+ 
+ import mlx.core as mx
+ import numpy as np
+@@ -88,6 +88,9 @@ from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_T
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import (
+     NativePrefixCache,
+     PrefixEntry,
++    native_token_counter,
++    restore_cache,
++    snapshot_cache,
+ )
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import grid_due as prefix_grid_due
+ from sglang.srt.hardware_backend.mlx.sampling import (
+@@ -477,14 +480,10 @@ class MlxModelRunner:
+         submit_parts = envs.SGLANG_MLX_DECODE_SUBMIT_PARTS.get()
+         if submit_parts > 1:
+             # Native cache mode lays out cache entries, not layers: the
+-            # language model's own layer list is the one to mark.
++            # language model's own layer list is the one to mark (Inkling 2
++            # nests it under language_model, Qwen4 is a plain mlx-lm model).
+             submit_layers = (
+-                getattr(
+-                    getattr(getattr(self.model, "model", None), "language_model", None),
+-                    "layers",
+-                    None,
+-                )
+-                or ()
++                self._native_layer_list()
+                 if self._native_cache_only
+                 else self._cache_layout.layers
+             )
+@@ -637,19 +636,43 @@ class MlxModelRunner:
+         """No layer exposes an attention module the contract recognises, but the
+         model builds its own cache list (Inkling 2: a looped core visits layers
+         6..17 three times, one KV + short-conv cache per visit). Such a model runs
+-        on its own mlx-lm caches, one request at a time, without the radix cache."""
++        on its own mlx-lm caches, one request at a time, without the radix cache.
++        So does a model whose attention layers keep a grouped cache (Qwen4's QSA:
++        the attention KV plus the indexer's block keys), which the pool cannot hold."""
+         try:
+-            find_attention_layers(self.model)
++            _, attn_attrs = find_attention_layers(self.model)
+         except ValueError:
+             if not hasattr(self.model, "make_cache"):
+                 raise
+-            if not self.disable_radix_cache:
+-                raise ValueError(
+-                    f"{type(self.model).__name__} runs on its own mlx-lm caches "
+-                    "only; launch it with --disable-radix-cache."
+-                ) from None
+-            return True
+-        return False
++        else:
++            if not self._attention_cache_grouped(attn_attrs):
++                return False
++        if not self.disable_radix_cache:
++            raise ValueError(
++                f"{type(self.model).__name__} runs on its own mlx-lm caches "
++                "only; launch it with --disable-radix-cache."
++            )
++        return True
++
++    def _native_layer_list(self) -> Sequence[Any]:
++        """The decoder layers of a model on its own caches."""
++        inner = getattr(self.model, "model", None)
++        language_model = getattr(inner, "language_model", None)
++        if language_model is not None:
++            return getattr(language_model, "layers", None) or ()
++        return getattr(inner, "layers", None) or ()
++
++    def _attention_cache_grouped(self, attn_attrs: list[str | None]) -> bool:
++        """An attention layer's own cache entry is an mlx-lm CacheList."""
++        if not hasattr(self.model, "make_cache"):
++            return False
++        cache = self.model.make_cache()
++        if len(cache) != len(attn_attrs):
++            return False
++        return any(
++            attr is not None and type(entry).__name__ == "CacheList"
++            for attr, entry in zip(attn_attrs, cache)
++        )
+ 
+     def _maybe_patch_inkling2_loopcd(self) -> None:
+         """LoopCD (arXiv:2610.02185) for a looped Inkling 2, off by default.
+@@ -866,12 +889,7 @@ class MlxModelRunner:
+ 
+     def _first_attention_cache(self, cache: list[Any]) -> Any:
+         if self._native_cache_only:
+-            # The first entry may group caches (mlx-lm CacheList); its first
+-            # member counts the request's tokens.
+-            first = cache[0]
+-            while not hasattr(first, "offset"):
+-                first = first[0]
+-            return first
++            return native_token_counter(cache)
+         return cache[self._cache_layout.first_attention_layer_index]
+ 
+     def _get_auxiliary_state_pool_index(self, req_pool_idx: int) -> Any | None:
+@@ -3315,23 +3333,8 @@ class MlxModelRunner:
+         kind: str = PREFIX_TAIL,
+         supersedes: PrefixEntry | None = None,
+     ) -> None:
+-        """Keep the request's cache list as a prefix cache entry.
+-
+-        A full-attention cache only ever writes past its offset, so its arrays are
+-        held as they are. A rotating window and the conv states are rewritten in
+-        place by later decode steps, so the window is copied (a derived array keeps
+-        the value it was built from).
+-        """
+-        saved = []
+-        for entry in cache:
+-            kv, conv = entry[0], entry[1]
+-            if kv.keys is None:
+-                kv_state = (None, None, kv.offset, getattr(kv, "_idx", None), False)
+-            elif hasattr(kv, "_idx"):
+-                kv_state = (mx.array(kv.keys), mx.array(kv.values), kv.offset, kv._idx, True)
+-            else:
+-                kv_state = (kv.keys, kv.values, kv.offset, None, False)
+-            saved.append((kv_state, list(conv.cache)))
++        """Keep the request's cache list as a prefix cache entry (snapshot_cache)."""
++        saved = [snapshot_cache(entry) for entry in cache]
+         ctx = self._dspark_ctx.get(req_id) if self._dspark is not None else None
+         if self._native_prefixes is None:
+             self._native_prefixes = self._new_native_prefix_cache()
+@@ -3349,17 +3352,8 @@ class MlxModelRunner:
+         """A fresh cache list holding an entry's state (the newest entry by default)."""
+         prefix = prefix or self._native_prefixes.newest()
+         cache = self._new_native_cache()
+-        for entry, (kv_state, conv_state) in zip(cache, prefix.saved):
+-            kv, conv = entry[0], entry[1]
+-            keys, values, offset, idx, rotating = kv_state
+-            if rotating:
+-                # The restored request rewrites its window in place: give it its own copy.
+-                kv.keys, kv.values, kv._idx = mx.array(keys), mx.array(values), idx
+-            elif keys is not None:
+-                kv.keys, kv.values = keys, values
+-            kv.offset = offset
+-            for i, state in enumerate(conv_state):
+-                conv.cache[i] = state
++        for entry, state in zip(cache, prefix.saved, strict=True):
++            restore_cache(entry, state)
+         return cache
+ 
+     def _native_prefill_start(
+diff --git a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+index f24d8bd..655ace8 100644
+--- a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+@@ -28,7 +28,6 @@ counted once per distinct array.
+ 
+ from __future__ import annotations
+ 
+-import itertools
+ from typing import Any
+ 
+ import mlx.core as mx
+@@ -48,10 +47,80 @@ class PrefixEntry:
+         self.used = 0
+ 
+     def arrays(self):
+-        for kv_state, conv_state in self.saved:
+-            for item in itertools.chain(kv_state[:2], conv_state):
+-                if isinstance(item, mx.array):
+-                    yield item
++        for state in self.saved:
++            yield from _state_arrays(state)
++
++
++def native_token_counter(cache: list[Any]) -> Any:
++    """The first KV cache of a native cache list: its offset counts the request's
++    tokens. Entries may group caches (mlx-lm CacheList) or hold only recurrent
++    state (ArraysCache: Qwen4's DeltaNet layers come first)."""
++    for entry in cache:
++        found = _first_kv(entry)
++        if found is not None:
++            return found
++    raise ValueError("the native cache list holds no KV cache")
++
++
++def _first_kv(entry: Any) -> Any:
++    if hasattr(entry, "caches"):
++        for member in entry.caches:
++            found = _first_kv(member)
++            if found is not None:
++                return found
++        return None
++    return entry if hasattr(entry, "offset") else None
++
++
++def snapshot_cache(entry: Any) -> tuple:
++    """One cache entry's state, kept by a prefix cache entry.
++
++    A full-attention cache only ever writes past its offset, so its arrays are
++    held as they are. A rotating window is rewritten in place by later decode
++    steps, so it is copied. Recurrent and conv states are rebound, not written,
++    so holding the arrays keeps their values.
++    """
++    if hasattr(entry, "caches"):
++        return ("group", tuple(snapshot_cache(c) for c in entry.caches))
++    if hasattr(entry, "offset"):
++        idx = getattr(entry, "_idx", None)
++        if entry.keys is None:
++            return ("kv", None, None, entry.offset, idx, False)
++        if hasattr(entry, "_idx"):
++            return ("kv", mx.array(entry.keys), mx.array(entry.values), entry.offset, idx, True)
++        return ("kv", entry.keys, entry.values, entry.offset, None, False)
++    return ("arrays", tuple(entry.cache))
++
++
++def restore_cache(entry: Any, state: tuple) -> None:
++    """Put a :func:`snapshot_cache` state into a fresh entry of the same kind."""
++    kind = state[0]
++    if kind == "group":
++        for member, member_state in zip(entry.caches, state[1], strict=True):
++            restore_cache(member, member_state)
++    elif kind == "kv":
++        _, keys, values, offset, idx, rotating = state
++        if rotating:
++            # The restored request rewrites its window in place: give it its own copy.
++            entry.keys, entry.values, entry._idx = mx.array(keys), mx.array(values), idx
++        elif keys is not None:
++            entry.keys, entry.values = keys, values
++        entry.offset = offset
++    else:
++        for i, value in enumerate(state[1]):
++            entry.cache[i] = value
++
++
++def _state_arrays(state: tuple):
++    kind = state[0]
++    if kind == "group":
++        for member in state[1]:
++            yield from _state_arrays(member)
++        return
++    items = state[1:3] if kind == "kv" else state[1]
++    for item in items:
++        if isinstance(item, mx.array):
++            yield item
+ 
+ 
+ class NativePrefixCache:

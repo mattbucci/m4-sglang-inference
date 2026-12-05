@@ -113,6 +113,8 @@ MODELS = {
                          cold=[f"{_FLINT}/quiet/ladder.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),
     "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
     "gemma4": _model("Gemma 4 26B-A4B 4-bit (MoE, SWA)", "moe", "4bit", "forest", "d", baseline="gemma4"),
+    "qwen4": _model("Qwen4-35B-A3B 4-bit (MoE + DeltaNet + sparse attention)", "moe", "4bit", "orange", "x",
+                    baseline="qwen4"),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",

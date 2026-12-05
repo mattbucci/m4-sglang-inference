@@ -524,6 +524,29 @@ apply_preset() {
             EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser inkling2 --disable-radix-cache"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
+        qwen4)
+            # Qwen4-35B-A3B (35B total / 3B active MoE: 256 experts top-8 plus a
+            # shared one; 40 layers, 30 Gated DeltaNet and 10 Qwen Sparse Attention,
+            # whose indexer picks 2048 keys per query from 4-token block keys; four
+            # hyper-connection streams; a 20B n-gram embedding at layer 2; vision
+            # tower). mlx-lm PR 2141 runs it, so it uses its own conda env
+            # (scripts/setup_qwen4_env.sh). Patch 077: the runner keeps the model's
+            # own cache list per request (native cache mode, as inkling2) with the
+            # native prefix cache for follow-up turns; text only. reasoning_effort
+            # ("off", "low", "high", "xhigh") sets thinking; enable_thinking=false is "off".
+            CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-0523-qwen4}"
+            MODEL="${MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
+            # Patches 038 and 077 (=1 restores the single submission): a decode step
+            # reaches the GPU in five parts. Bit-identical; 60.0 against 52.9 tok/s
+            # at 1K and 54.4 against 47.8 at 7.6K (benchmarks/perf/2026-12-04/qwen4/).
+            export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
+            CTX=32768; MAX_RUNNING=1; CHUNKED=2048
+            # <think>, </think>, <tool_call> and </tool_call> are special tokens in
+            # this tokenizer; patch 078 keeps them in the decoded text for the parsers.
+            REASONING="--reasoning-parser qwen3"
+            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser qwen3_coder --disable-radix-cache"
+            WARMUP="--skip-server-warmup"; WATCHDOG=1800
+            ;;
         flint)
             HYBRID_AUX=1
             # Recursive Flint (FlintForCausalLM): 39.8B-total / ~2.5B-active

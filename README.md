@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v0.5.23** (`297e54f`) + 66 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v0.5.23** (`297e54f`) + 68 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -39,6 +39,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.9 / 55.6 / 42.7¶ | 84 s | 32K measured, 131K served |
+| `qwen4` | `Qwen4-35B-A3B-4bit` | MoE+DeltaNet+sparse attn+VL | 32 GB | 53.1 / 46.1 / 43.6 | 51 s | 32K preset |
 | `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 69.3 / 64.7 / 52.5‖ | 65 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
@@ -137,8 +138,9 @@ Checkpoint audits and the in-house 4-bit builds:
 | `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser; eight slots, decode steps of several requests run as one forward (patch 060) |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
-| `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; 59 / 57 tok/s decode at 1K / 8K, a 32K cold read in 69 s and its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
-| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own conda env (`scripts/setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (patch 045): four slots whose decode steps share one forward (patches 056-058; 45 tok/s for one stream, 69 aggregate for four), a prefix cache of several conversations that serves follow-up turns (patches 048, 063; 0.4 s to first token on a 9K-token history), text only; validator 3/3, thinking VERIFIED, codegen 8/8, defaults 8/8; greedy text token-identical to mlx-lm; DSpark draft on by default (patches 046-047: verify-shape kernels keep it ahead of plain decode to 131K) |
+| `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; a 32K cold read in 69 s, its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
+| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own conda env (`scripts/setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (patch 045): four slots sharing one decode forward (056-058), a prefix cache that serves follow-up turns (048, 063), text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
+| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own conda env (`scripts/setup_qwen4_env.sh`, mlx-lm PR 2141); native cache mode with the prefix cache (patch 077), one slot, text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8 |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
 
@@ -155,8 +157,7 @@ Several streams on the Qwen3.5/3.6 presets: `SGLANG_MLX_BATCH_MROPE_DECODE=1` (p
 `qwen35`, `qwen35-9b-8bit`, `qwen36` and `qwen36-27b` default; `MAX_RUNNING=8` on `qwen36` and
 `qwen35-9b-8bit`, 4 on `qwen36-27b`) decodes a step of several requests as one forward. Aggregate tok/s at 1 / 2 / 4 / 8 streams: qwen36 94.6 / 124.5 /
 163.9 / 187.7 (93.3 / 92.1 / 97.7 / 95.6 with one forward per request), qwen36-27b 15.1 / 27.7 / 39.8 /
-37.9 (14.9 / 15.6 / 16.0 / 15.0; Qwen3.8-27B and Qwopus within 1.5 tok/s of it), qwen35-9b-8bit 26.8 /
-48.5 / 84.6 / 97.2 (25.7 / 26.1 / 26.7 / 26.5); a single stream does not move. With the flag a greedy request's text depends on which of its
+37.9 (14.9 / 15.6 / 16.0 / 15.0; Qwen3.8-27B and Qwopus within 1.5 tok/s of it); a single stream does not move. With the flag a greedy request's text depends on which of its
 steps had company (one row and several rows round differently in MLX); `=0` keeps solo text under load.
 Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2026-11-12/streams/`,
 `benchmarks/perf/2026-11-29/streams/`.
@@ -164,7 +165,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 66 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v0.5.23, MLX deps, 68 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen36                  # PRIMARY (any preset from the table above)
@@ -209,7 +210,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v0.5.23** (`297e54f`) + 66 patches |
+| SGLang | **v0.5.23** (`297e54f`) + 68 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |
@@ -264,7 +265,7 @@ chat-template fixes: the 3090 pair (NVIDIA, AWQ_Marlin) and the R9700 pair (AMD 
 ## Repo map
 
 ```
-patches/                    # 32 numbered patches; see patches/README.md
+patches/                    # numbered patches; see patches/README.md
 docs/                       # agentic, flint, long-context, performance-ceiling, quality
 experiments/                # Experiment specs (method, probes, dispositions)
 benchmarks/                 # Per-model JSON, regression baselines, dated receipts

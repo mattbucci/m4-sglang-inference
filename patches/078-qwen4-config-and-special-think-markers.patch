@@ -1,0 +1,69 @@
+diff --git a/python/sglang/srt/utils/hf_transformers/common.py b/python/sglang/srt/utils/hf_transformers/common.py
+index 9975f2b..004f845 100644
+--- a/python/sglang/srt/utils/hf_transformers/common.py
++++ b/python/sglang/srt/utils/hf_transformers/common.py
+@@ -282,6 +282,19 @@ try:
+ except ImportError:
+     pass
+ 
++
++# The Qwen4 release (Qwen4-35B-A3B) names the Qwen4-Exp schema qwen4_moe.
++class _Qwen4MoeConfigAlias(Qwen4ExpConfig):
++    model_type = "qwen4_moe"
++
++    # An explicit __init__: transformers would otherwise give the subclass a
++    # generated one that skips Qwen4ExpConfig's sub-config construction.
++    def __init__(self, **kwargs):
++        super().__init__(**kwargs)
++
++
++_CONFIG_REGISTRY["qwen4_moe"] = _Qwen4MoeConfigAlias
++
+ # Bare register: `get_config` re-parses every registry entry through its own
+ # class, so AutoConfig need not resolve to it.
+ #
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index e5b0c0e..2ddb0ab 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -411,6 +411,19 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+     return config or None
+ 
+ 
++def _think_markers_special(tokenizer: Any, detector: Any) -> bool:
++    """Whether the tokenizer counts a reasoning detector's think delimiters as
++    special tokens, which skip_special_tokens removes before parsing."""
++    if tokenizer is None or detector is None:
++        return False
++    special = set(getattr(tokenizer, "all_special_tokens", None) or ())
++    markers = (
++        getattr(detector, "think_start_token", None),
++        getattr(detector, "think_end_token", None),
++    )
++    return any(m in special for m in markers if m)
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+@@ -446,6 +459,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                     self.reasoning_parser,
+                     e,
+                 )
++        # A tokenizer that marks the parser's think delimiters special (Qwen4)
++        # would have them stripped from the decoded text.
++        self._reasoning_markers_special = _think_markers_special(
++            self.tokenizer_manager.tokenizer, self._reasoning_detector
++        )
+ 
+         # Get default sampling parameters from model's generation config
+         self.default_sampling_params = (
+@@ -3449,6 +3467,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         Some reasoning parsers rely on special-token delimiters that would be
+         removed during detokenization when ``skip_special_tokens=True``.
+         """
++        if self._reasoning_markers_special:
++            request.skip_special_tokens = False
+         if self.reasoning_parser == "apertus2509":
+             request.skip_special_tokens = False
+         if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
