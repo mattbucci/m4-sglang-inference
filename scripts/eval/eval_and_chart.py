@@ -189,7 +189,9 @@ def _strip_chat_code(text: str) -> str:
     """
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     text = re.sub(r"<think>.*", "", text, flags=re.DOTALL)
-    fenced = re.search(r"```(?:python|py)?\s*\n?(.*?)```", text, flags=re.DOTALL)
+    # Consume only the rest of the fence line: a `\s*` here also ate the first code line's
+    # indentation, so an indented body came back with its first line at column 0.
+    fenced = re.search(r"```(?:python|py)?[ \t]*\n?(.*?)```", text, flags=re.DOTALL)
     if fenced:
         text = fenced.group(1)
     # If the model re-emitted the `def` signature, drop it and keep only the body.
@@ -234,7 +236,7 @@ def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode=
                 raw = r["choices"][0]["message"]["content"] or ""
                 comp = _strip_chat_code(raw)
                 # If chat model emitted just the body without indent, indent it.
-                if comp and not comp.lstrip().startswith(("    ", "\t")) \
+                if comp and not comp.startswith(("    ", "\t")) \
                         and "\n    " not in comp[:80]:
                     comp = "\n".join("    " + ln if ln.strip() else ln
                                      for ln in comp.splitlines())
