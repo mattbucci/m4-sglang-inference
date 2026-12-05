@@ -542,6 +542,16 @@ apply_preset() {
             # reaches the GPU in five parts. Bit-identical; 60.0 against 52.9 tok/s
             # at 1K and 54.4 against 47.8 at 7.6K (benchmarks/perf/2026-12-04/qwen4/).
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
+            # Patch 081: the release's MTP head drafts (scripts/fetch_qwen4_mtp.py writes it
+            # once, 1.7 GB); 0 to 3 drafts per step, chosen per request from its acceptance:
+            # 53 -> 61 tok/s on prose, 74 on code (benchmarks/perf/2026-12-05/qwen4-mtp/).
+            # Without the head, or with DSPARK_DRAFT= (empty), the preset decodes plain.
+            MTP_HEAD="${MTP_DRAFTS:-$HOME/AI/models/mtp-drafts}/Qwen4-35B-A3B-mtp"
+            if [[ "$MODEL" == mlx-community/Qwen4-35B-A3B-4bit && -f "$MTP_HEAD/config.json" ]]; then
+                DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}"
+                export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
+                export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
+            fi
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
             # <think>, </think>, <tool_call> and </tool_call> are special tokens in
             # this tokenizer; patch 078 keeps them in the decoded text for the parsers.

@@ -1,0 +1,533 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 221e7e7929..c8c938fe20 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -73,6 +73,20 @@ GEMMA4_MOE_STEP_MS = {
+ GEMMA4_MOE_RUN_RATES = (0.80, 0.72)
+ 
+ 
++# Qwen4-35B-A3B with its MTP head (patch 081), qwen4 preset: ms per step by verify
++# rows, proposals excluded (2.5 ms each with the head's feed). Row 1 is the plain
++# pipelined step; the others are the drafting steps of the 1- and 2-draft arms
++# (decode time over forwards) on the raw-forward slope of qwen4_mtp_probe.py
++# (benchmarks/perf/2026-12-05/qwen4-mtp/).
++QWEN4_STEP_MS = {
++    1024: {1: 18.7, 2: 25.5, 3: 29.0, 4: 33.0},
++    8192: {1: 20.4, 2: 28.5, 3: 32.0, 4: 36.0},
++}
++QWEN4_DRAFT_MS_PER_TOKEN = 2.5
++# Greedy acceptance by position, the probe's prose and code averaged.
++QWEN4_RUN_RATES = (0.85, 0.53, 0.18)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -238,3 +252,11 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+         prior=conditional_rates(GEMMA4_MOE_RUN_RATES),
+         probe_every=8,
+     )
++
++
++def qwen4_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(QWEN4_STEP_MS, QWEN4_DRAFT_MS_PER_TOKEN),
++        prior=conditional_rates(QWEN4_RUN_RATES),
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index ac90e9613b..212081bd19 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -300,6 +300,8 @@ class MlxModelRunner:
+     _native_prefixes = None
+     # Patch 080: Qwen4 image prompts (qwen4_vision.Qwen4Vision), else None.
+     _qwen4_vision = None
++    # Patch 081: Qwen4's drafting-forward rollback (qwen4_draft_rollback), else None.
++    _qwen4_rollback = None
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
+@@ -3058,6 +3060,11 @@ class MlxModelRunner:
+         if is_qwen_mtp(draft_dir):
+             self._load_qwen_mtp(draft_dir)
+             return
++        from sglang.srt.hardware_backend.mlx.qwen4_mtp_draft import is_qwen4_mtp
++
++        if is_qwen4_mtp(draft_dir):
++            self._load_qwen4_mtp(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+@@ -3255,6 +3262,45 @@ class MlxModelRunner:
+             "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
+         )
+ 
++    def _load_qwen4_mtp(self, draft_dir: str) -> None:
++        """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
++        target's streams before its final mixer; wrong drafts are cut back at the
++        last kept row (qwen4_draft_rollback.py)."""
++        from sglang.srt.hardware_backend.mlx.qwen4_draft_rollback import (
++            MixerCapture,
++            Qwen4StateCapture,
++        )
++        from sglang.srt.hardware_backend.mlx.qwen4_mtp_draft import _context_cls, load_qwen4_mtp
++
++        if not self._native_cache_only or not type(self.model).__module__.startswith(
++            "mlx_lm.models.qwen4_exp"
++        ):
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Qwen4 MTP head) needs the qwen4 preset; ignored")
++            return
++        bits = int(os.environ.get("SGLANG_MLX_MTP_BITS", "8")) or None
++        self._dspark = load_qwen4_mtp(draft_dir, self.model, quantize_bits=bits)
++        self._dspark_context_cls = _context_cls()
++        self._dspark_capture = MixerCapture(self.model)
++        self._qwen4_rollback = Qwen4StateCapture(self.model)
++        self._gdn_capture = self._qwen4_rollback
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Qwen4 MTP head enabled: %s, %d drafts per step, %s-bit head, wrong "
++            "drafts cut at the last kept row",
++            draft_dir,
++            self._dspark_drafts,
++            bits or 16,
++        )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import qwen4_policy
++
++            self._dspark_policy = qwen4_policy(self._dspark_drafts)
++            logger.info(
++                "MLX Qwen4 MTP adaptive draft count: 0 to %d per step (Qwen4 step costs)",
++                self._dspark_drafts,
++            )
++
+     def _mtp_shared_kv(self, req_id: str) -> dict | None:
+         """The request's keys and values for the assistant draft, by layer type."""
+         cache = self._req_caches.get(req_id)
+@@ -3566,6 +3612,9 @@ class MlxModelRunner:
+ 
+     def _lookup_set_offset(self, *, cache: list[Any], offset: int) -> None:
+         """Shorten the attention caches; rows past the offset are overwritten."""
++        if self._qwen4_rollback is not None:
++            self._qwen4_rollback.set_offset(cache, offset)
++            return
+         for layer_idx in self._cache_layout.attention_layer_indices:
+             entry = cache[layer_idx]
+             if type(entry) is WindowedAttentionKVCache:
+@@ -3579,6 +3628,9 @@ class MlxModelRunner:
+     ) -> None:
+         """Put a hybrid's caches back to where a drafting forward started."""
+         offset, views = mark
++        if self._qwen4_rollback is not None:
++            self._qwen4_rollback.restore(cache, views)
++            return
+         if self._native_cache_only:
+             self._native_restore(cache, views)
+             return
+@@ -3697,7 +3749,9 @@ class MlxModelRunner:
+             and self._dspark is not None
+             and self._dspark_capture.records_windows
+         )
+-        if drafts and self._native_cache_only and not native_trim:
++        if drafts and self._qwen4_rollback is not None:
++            state.mark = (consumed, self._qwen4_rollback.mark(cache))
++        elif drafts and self._native_cache_only and not native_trim:
+             # Every native entry may hold rows a wrong draft wrote.
+             state.mark = (consumed, self._native_mark(cache))
+         elif drafts and self._has_snapshot_state and not self._lookup_trims_windows:
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+new file mode 100644
+index 0000000000..de64393221
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+@@ -0,0 +1,211 @@
++"""Drafting on Qwen4 in native cache mode (patch 081): the target's taps for the MTP
++head, and cutting its caches back to the last kept row of a drafting forward.
++
++The head reads the target's four streams before the final mixer (``MixerCapture``).
++
++A drafting forward writes every row into the caches; a wrong draft leaves rows the
++next forward must not see. The attention layers keep keys (and the indexer's block
++keys) in token rows, so lowering their offset cuts them. The other caches are
++windows and a recurrent state:
++
++* a GatedDeltaNet keeps the last ``kernel - 1`` rows of its conv input and the
++  delta rule's state;
++* the n-gram (PLE) layer keeps the last rows of its short-conv input and the last
++  ``ngram_size - 1`` tokens.
++
++While armed, ``Qwen4StateCapture`` records what each such layer computed (the conv
++input, the delta rule's inputs and starting state, the short-conv input, the token
++history); ``accept`` sets each window to the rows that end at the last kept row and
++runs the delta rule again over the kept rows only, from the state the forward
++started with. The image position state needs nothing: during decode every row's
++position delta is the same.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++
++
++class MixerCapture:
++    """Record the input of the target's final mixer (``[B, rows, hc * d]``) on every
++    forward."""
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, model: Any):
++        self.out: mx.array | None = None
++        capture = self
++        mixer = model.model.hyper_connection_mixer
++        base = type(mixer)
++
++        def call(self, hyper, _base=base):
++            capture.out = hyper
++            return _base.__call__(self, hyper)
++
++        mixer.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        return self.out
++
++
++class Qwen4StateCapture:
++    """Record the windowed and recurrent layers of drafting forwards; cut them back."""
++
++    def __init__(self, model: Any):
++        from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
++
++        self._gdu = gated_delta_update
++        self.armed = False
++        self.records: dict[int, dict[str, tuple]] = {}
++        layers = model.model.layers
++        self.attention = [i for i, l in enumerate(layers) if l.layer_type == "full_attention"]
++        self.recurrent = [i for i, l in enumerate(layers) if l.layer_type == "linear_attention"]
++        for idx, layer in enumerate(layers):
++            if layer.layer_type == "linear_attention":
++                self._wrap_gdn(layer.linear_attn, idx, normalize_qk, gated_delta_update)
++            if layer.ple is not None:
++                self._wrap_ple(layer.ple, idx)
++
++    # -- recording ---------------------------------------------------------
++
++    def _rec(self, idx: int) -> dict[str, tuple]:
++        return self.records.setdefault(idx, {})
++
++    def _wrap_gdn(self, gdn: Any, idx: int, normalize_qk: Any, gated_delta_update: Any) -> None:
++        capture = self
++        base = type(gdn)
++
++        def call(self, x, mask=None, cache=None, _base=base):
++            # mlx-lm's GatedDeltaNet.__call__, recording the conv input and the delta
++            # rule's inputs while a drafting forward is armed.
++            if not (capture.armed and cache is not None):
++                return _base.__call__(self, x, mask, cache)
++            B, S, _ = x.shape
++            mixed_qkv = self.in_proj_qkv(x)
++            z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
++            b = self.in_proj_b(x)
++            a = self.in_proj_a(x)
++            conv_state = (
++                cache[0]
++                if cache[0] is not None
++                else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
++            )
++            if mask is not None:
++                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
++            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
++            cache[0] = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1):])
++            conv_out = nn.silu(self.conv1d(conv_input))
++            q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
++            q = q.reshape(B, S, self.n_k, self.dk)
++            k = k.reshape(B, S, self.n_k, self.dk)
++            v = v.reshape(B, S, self.n_v, self.dv)
++            q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
++            state0 = cache[1]
++            out, state = gated_delta_update(
++                q, k, v, a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
++                state=state0, mask=mask, use_kernel=not self.training,
++            )
++            cache[1] = state
++            cache.advance(S)
++            capture._rec(idx)["gdn"] = (self, conv_input, q, k, v, a, b, state0)
++            return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
++
++        gdn.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def _wrap_ple(self, ple: Any, idx: int) -> None:
++        capture = self
++        base = type(ple)
++
++        def short_conv(self, x, cache, _base=base):
++            if not (capture.armed and cache is not None):
++                return _base._short_conv(self, x, cache)
++            n = self.short_conv_state_len
++            state = cache[2] if cache[2] is not None else mx.zeros((x.shape[0], n, x.shape[-1]), dtype=x.dtype)
++            full = mx.concatenate([state, x], axis=1)
++            cache[2] = mx.contiguous(full[:, -n:])
++            capture._rec(idx)["ple_conv"] = (full, n)
++            return nn.silu(self.conv1d(full))
++
++        ple.__class__ = type(base.__name__, (base,), {"_short_conv": short_conv})
++        emb = ple.ple_embedding
++        ebase = type(emb)
++
++        def embed(self, ids, cache=None, _base=ebase):
++            if capture.armed and cache is not None:
++                n, eos = self.ngram_size, self.eos_token_id
++                prev = cache[3] ^ eos if cache[3] is not None else mx.full((ids.shape[0], n - 1), eos, ids.dtype)
++                capture._rec(idx)["ngram"] = (mx.concatenate([prev, ids], axis=1), n - 1, eos)
++            return _base.__call__(self, ids, cache)
++
++        emb.__class__ = type(ebase.__name__, (ebase,), {"__call__": embed})
++
++    def build_ok(self) -> bool:
++        return bool(self.recurrent)
++
++    def arm(self) -> None:
++        self.records = {}
++        self.armed = True
++
++    def take(self) -> dict[int, dict[str, tuple]]:
++        self.armed = False
++        records, self.records = self.records, {}
++        return records
++
++    # -- cutting back ------------------------------------------------------
++
++    def accept(self, *, cache: list[Any], records: dict, kept: int, rows: int) -> bool:
++        """Put every recorded layer at the state after ``kept`` of the forward's
++        ``rows`` rows. False when a layer of the forward was not recorded."""
++        if kept >= rows:
++            return True
++        if any("gdn" not in records.get(i, {}) for i in self.recurrent):
++            return False
++        for idx, rec in records.items():
++            c = cache[idx]
++            if "gdn" in rec:
++                gdn, conv_input, q, k, v, a, b, state0 = rec["gdn"]
++                w = gdn.conv_kernel_size - 1
++                c[0] = mx.contiguous(conv_input[:, kept : kept + w])
++                if kept == 0:
++                    c[1] = state0
++                else:
++                    _, c[1] = self._gdu(
++                        q[:, :kept], k[:, :kept], v[:, :kept], a=a[:, :kept], b=b[:, :kept],
++                        A_log=gdn.A_log, dt_bias=gdn.dt_bias, state=state0, use_kernel=True,
++                    )
++            if "ple_conv" in rec:
++                full, n = rec["ple_conv"]
++                c[2] = mx.contiguous(full[:, kept : kept + n])
++            if "ngram" in rec:
++                history, n1, eos = rec["ngram"]
++                c[3] = mx.contiguous(history[:, kept : kept + n1]) ^ eos
++        return True
++
++    def set_offset(self, cache: list[Any], offset: int) -> None:
++        """Cut the attention layers' keys (and block keys) back to ``offset`` tokens."""
++        for idx in self.attention:
++            for sub in cache[idx].caches[:2]:
++                sub.trim(sub.offset - offset)
++
++    def mark(self, cache: list[Any]) -> list[tuple]:
++        """What a drafting forward may change: attention offsets and every array
++        state (held by reference: the forward rebinds, it does not write in place)."""
++        saved = []
++        for idx, entry in enumerate(cache):
++            if idx in self.attention:
++                saved.append(("attn", [sub.offset for sub in entry.caches[:2]]))
++            else:
++                saved.append(("arrays", list(entry.cache)))
++        return saved
++
++    def restore(self, cache: list[Any], saved: list[tuple]) -> None:
++        for entry, (kind, state) in zip(cache, saved):
++            if kind == "attn":
++                for sub, off in zip(entry.caches[:2], state):
++                    sub.trim(sub.offset - off)
++            else:
++                entry.cache = list(state)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+new file mode 100644
+index 0000000000..38f83c710c
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+@@ -0,0 +1,171 @@
++"""Qwen4's multi-token-prediction head, as a draft (patch 081).
++
++The release keeps one Qwen4 decoder layer (full attention with the sparse indexer,
++both hyper-connection blocks, the 256-expert MoE) behind an input fusion: the
++embedding of token i + 1 through ``pre_fc_norm_embedding`` and ``fc_embedding`` is
++added to each of the four streams of the target's hidden state at position i
++(before its final mixer: ``pre_fc_norm_hidden`` over all four, ``fc_hidden`` per
++stream). The layer's output streams go through the head's own mixer and the
++target's LM head to predict token i + 2, and are the hidden state the next draft
++step fuses with its token (SGLang's ``Qwen4ExpForCausalLMMTP``).
++
++MLX conversions drop the head; ``scripts/fetch_qwen4_mtp.py`` writes it (the
++release's names, bf16) with a ``config.json`` of ``model_type: qwen4_mtp``. The
++draft follows the interface ``QwenMtpContext`` drives: ``_input_embed``,
++``_forward_hidden`` (four streams in and out), ``_lm_head_fn`` and ``make_cache``.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import json
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++
++MTP_MODEL_TYPE = "qwen4_mtp"
++
++# Norms the release stores as `w` for a `1 + w` scale (mlx-lm's qwen4 checkpoint
++# folds the same set for the target).
++_FOLD_ONE = (
++    "q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
++    "hc_norm.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
++)
++
++
++def is_qwen4_mtp(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    return path.exists() and json.loads(path.read_text()).get("model_type") == MTP_MODEL_TYPE
++
++
++class Qwen4MtpHead(nn.Module):
++    def __init__(self, text_args: Any):
++        super().__init__()
++        from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual, RMSNorm
++
++        args = dataclasses.replace(
++            text_args, num_hidden_layers=1, layer_types=["full_attention"], ple_layer_ids=[]
++        )
++        self.hc = args.hc_count
++        self.d = args.hidden_size
++        self.pre_fc_norm_embedding = RMSNorm(self.d, eps=args.rms_norm_eps)
++        self.pre_fc_norm_hidden = RMSNorm(self.hc * self.d, eps=args.rms_norm_eps)
++        self.fc_embedding = nn.Linear(self.d, self.d, bias=False)
++        self.fc_hidden = nn.Linear(self.d, self.d, bias=False)
++        self.layers = [DecoderLayer(args, layer_idx=0)]
++        self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
++
++    def fuse(self, embed: mx.array, hidden: mx.array) -> mx.array:
++        """[B, S, d] embeddings and [B, S, hc * d] target streams to the layer's input."""
++        e = self.fc_embedding(self.pre_fc_norm_embedding(embed))
++        h = self.pre_fc_norm_hidden(hidden)
++        h = self.fc_hidden(h.reshape(*h.shape[:-1], self.hc, self.d))
++        return (e[..., None, :] + h).reshape(hidden.shape)
++
++    def __call__(self, embed: mx.array, hidden: mx.array, cache: list[Any]) -> mx.array:
++        from mlx_lm.layers.attention import create_attention_mask
++
++        x = self.fuse(embed, hidden)
++        mask = create_attention_mask(x, cache=cache[0][0] if cache else None)
++        return self.layers[0](x, mask=mask, conv_mask=None, cache=cache[0] if cache else None, ids=None)
++
++
++def sanitize(weights: dict[str, mx.array]) -> dict[str, mx.array]:
++    """The release's ``mtp.*`` tensors to the head's parameter names."""
++    out: dict[str, mx.array] = {}
++    for k, v in weights.items():
++        if not k.startswith("mtp."):
++            continue
++        k = k[len("mtp."):]
++        if k.endswith("mlp.experts.gate_up_proj"):
++            base = k[: -len("experts.gate_up_proj")]
++            mid = v.shape[-2] // 2
++            out[base + "switch_mlp.gate_proj.weight"] = v[..., :mid, :]
++            out[base + "switch_mlp.up_proj.weight"] = v[..., mid:, :]
++            continue
++        if k.endswith("mlp.experts.down_proj"):
++            out[k[: -len("experts.down_proj")] + "switch_mlp.down_proj.weight"] = v
++            continue
++        if k.endswith(_FOLD_ONE):
++            v = 1.0 + v.astype(mx.float32)
++            v = v.astype(mx.bfloat16)
++        out[k] = v
++    # The block inject rows follow the mix down, as the target's checkpoint merges them.
++    for k in [k for k in out if k.endswith("block_inject_weight.weight")]:
++        p = k[: -len("block_inject_weight.weight")]
++        down = p + "input_mix_weight_down.weight"
++        out[down] = mx.concatenate([out[down], out.pop(k)], axis=0)
++    return out
++
++
++class Qwen4MtpDraft:
++    """The head bound to the target's embedding and LM head."""
++
++    _input_embed_scale = 1.0
++
++    def __init__(self, head: Qwen4MtpHead, target: Any):
++        self.head = head
++        self._embed = target.model.embed_tokens
++        self._tied = target.args.text.tie_word_embeddings
++        self._lm_head = None if self._tied else target.lm_head
++
++    def _input_embed(self, ids: mx.array) -> mx.array:
++        return self._embed(ids)
++
++    def _forward_hidden(self, embed: mx.array, hidden: mx.array, cache: list[Any], positions: Any = None) -> mx.array:
++        # The head's layer numbers tokens by its own cache offset (RoPE is relative).
++        return self.head(embed, hidden, cache)
++
++    def _lm_head_fn(self, hidden: mx.array) -> mx.array:
++        mixed = self.head.hyper_connection_mixer(hidden)
++        return self._embed.as_linear(mixed) if self._tied else self._lm_head(mixed)
++
++    def make_cache(self) -> list[Any]:
++        from mlx_lm.models.cache import CacheList, KVCache
++
++        return [CacheList(KVCache(), KVCache())]
++
++    def parameters(self):
++        return self.head.parameters()
++
++
++def _context_cls():
++    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import QwenMtpContext
++
++    class Qwen4MtpContext(QwenMtpContext):
++        """QwenMtpContext with ``snapshot`` for the native prefix cache: each entry
++        keeps the head's state at its prefix, and a hit starts from a copy of it."""
++
++        def snapshot(self) -> "Qwen4MtpContext":
++            # The head trims its guesses and writes below its old offset, so the copy
++            # takes its own key and value arrays (a slice is a new array).
++            twin = Qwen4MtpContext(self.draft)
++            twin.fed, twin.position, twin.guessed = self.fed, self.position, self.guessed
++            twin.held, twin.last_hidden = list(self.held), self.last_hidden
++            for src, dst in zip(self.cache, twin.cache, strict=True):
++                for s, d in zip(src.caches, dst.caches, strict=True):
++                    if s.keys is not None:
++                        d.keys = s.keys[..., : s.offset, :]
++                        d.values = s.values[..., : s.offset, :]
++                        d.offset = s.offset
++            return twin
++
++    return Qwen4MtpContext
++
++
++def load_qwen4_mtp(draft_dir: str | Path, target: Any, quantize_bits: int | None = 8) -> Qwen4MtpDraft:
++    """The head from ``draft_dir``; its linear and expert weights quantized to
++    ``quantize_bits`` (None keeps bf16)."""
++    head = Qwen4MtpHead(target.args.text)
++    weights = sanitize(mx.load(str(Path(draft_dir) / "mtp.safetensors")))
++    head.load_weights(list(weights.items()), strict=True)
++    if quantize_bits:
++        nn.quantize(
++            head, group_size=64, bits=quantize_bits,
++            class_predicate=lambda path, m: hasattr(m, "to_quantized")
++            and not path.endswith("mlp.gate") and m.weight.shape[-1] % 64 == 0,
++        )
++    mx.eval(head.parameters())
++    return Qwen4MtpDraft(head, target)

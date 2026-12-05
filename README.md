@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v1.0.0** (`168f85b`) + 70 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v1.0.0** (`168f85b`) + 71 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -10,8 +10,8 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 ## Results
 
-- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 53.1 /
-  46.1 / 43.6 tok/s at 1K / 8K / 32K. **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
+- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 72.7 tok/s
+  at 1K with its MTP head (53.1 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
   model: 99.6 / 80.5 / 65.1, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
@@ -40,7 +40,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.9 / 55.6 / 42.7¶ | 84 s | 32K measured, 131K served |
-| `qwen4` | `Qwen4-35B-A3B-4bit` | MoE+DeltaNet+sparse attn+VL | 32 GB | 53.1 / 46.1 / 43.6 | 51 s | 32K preset |
+| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 53.1 / 46.1 / 43.6‖ | 51 s | 32K preset |
 | `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 69.3 / 64.7 / 52.5‖ | 65 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
@@ -56,8 +56,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 § Display awake. ¶ DSpark on (patches 046-047, the preset default); without the draft
 29.9 / 28.2 / 25.5. The instrument's random-token prompts draft unusually well; on repo text, 256 greedy
 tokens read 30.6 → 42.3 tok/s at 1K and 16.9 → 20.8 at 131K (`benchmarks/dspark/`).
-‖ Without the draft; these launches draft by default (patches 065-067). At 1K / deep:
-Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, gemma4 80 at 1K (`benchmarks/perf/`).
+‖ Without the draft; these launches draft by default (patches 065-067, 081). At 1K / deep:
+Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, qwen4 72.7 / 59.7, gemma4 80 at 1K (`benchmarks/perf/`).
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while Qwen3's full attention halves or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
@@ -141,7 +141,7 @@ Checkpoint audits and the in-house 4-bit builds:
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; a 32K cold read in 69 s, its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
 | `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own env (`setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (045): four slots, one decode forward (056-058), follow-up prefix cache (048, 063), text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
-| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), one slot, images; validator 3/3, thinking VERIFIED, codegen, tool edit, sessions, vision, video STRONG |
+| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), one slot, images, MTP draft (081); every gate passes |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
 
@@ -166,7 +166,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 70 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 71 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen4                   # PRODUCTION (any preset from the table above)
@@ -211,7 +211,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v1.0.0** (`168f85b`) + 70 patches |
+| SGLang | **v1.0.0** (`168f85b`) + 71 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |
