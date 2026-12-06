@@ -71,6 +71,10 @@ check("LAB-Bench at the asked budget is reused", ec._labbench_cache_ok(lab, 25, 
 needle = {"results": [{"context": 1024, "found": True}], "score": 1.0}
 check("needle without haystack: full re-runs", not ec._needle_cache_ok(needle, [1024]))
 check("needle with haystack: full is reused", ec._needle_cache_ok({**needle, "haystack": "full"}, [1024]))
+miss = {"results": [{"context": 1024, "found": False}], "score": 0.0, "haystack": "full"}
+check("a needle miss saved without its reply re-runs", not ec._needle_cache_ok(miss, [1024]))
+miss["results"][0]["reply"] = "I'm not going to do that."
+check("a needle miss saved with its reply is reused", ec._needle_cache_ok(miss, [1024]))
 
 print(f"\n{sum(checks)}/{len(checks)} passed")
 sys.exit(0 if all(checks) else 1)

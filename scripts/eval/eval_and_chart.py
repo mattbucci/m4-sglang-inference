@@ -92,7 +92,8 @@ def _server_dead_check_and_set(exc: BaseException) -> bool:
 
 
 def _post(url: str, payload: dict, timeout: int = 300) -> dict:
-    if _chat_template_kwargs is not None and "chat/completions" in url:
+    if (_chat_template_kwargs is not None and "chat/completions" in url
+            and "chat_template_kwargs" not in payload):
         payload = dict(payload)
         payload["chat_template_kwargs"] = _chat_template_kwargs
     req = urllib.request.Request(
@@ -406,14 +407,27 @@ def needle_eval(chat_url, lengths=[1024, 4096, 16384, 65536], max_tokens=512):
         prompt = haystack[:ctx * 4] + "\n\nWhat is the secret password? Answer with just the password."
         entry = {"context": ctx, "found": False}
         try:
-            r = _post(chat_url, {
+            body = {
                 "model": "default",
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": needle_budget, "temperature": 0,
-            }, timeout=900)  # long-context prefill on M4 takes a while
+            }
+            r = _post(chat_url, body, timeout=900)  # long-context prefill on M4 takes a while
             content = r["choices"][0]["message"]["content"] or ""
             entry["found"] = "BANANA42" in content
             entry["prompt_tokens"] = (r.get("usage") or {}).get("prompt_tokens")
+            if not entry["found"]:
+                # A miss keeps its reply: a refusal ("prompt injection") reads the needle
+                # and is not a retrieval failure.
+                entry["reply"] = content[:200]
+                if (_chat_template_kwargs or {}).get("enable_thinking") is False:
+                    # Asked once more with reasoning on, recorded as such.
+                    r = _post(chat_url, dict(body, max_tokens=max(max_tokens, 1024),
+                                             chat_template_kwargs={"enable_thinking": True}),
+                              timeout=900)
+                    content = r["choices"][0]["message"]["content"] or ""
+                    entry["found"] = "BANANA42" in content
+                    entry["thinking_retry"] = True
         except (urllib.error.URLError, http.client.RemoteDisconnected,
                 ConnectionRefusedError, socket.timeout) as e:
             entry["server_dead"] = True
@@ -487,10 +501,14 @@ def _needle_cache_ok(d, expected_lengths):
 
     Extra cached lengths are fine; missing any means re-run. A result without
     ``haystack: full`` came from a filler capped at 4,500 characters (every
-    length from 4K up was a 2,048-token prompt) and re-runs.
+    length from 4K up was a 2,048-token prompt) and re-runs, as does a miss saved
+    without its reply.
     """
     if not d or not d.get("results") or d.get("haystack") != "full":
         return False
+    if any(not r.get("found") and not r.get("server_dead") and "reply" not in r
+           and "error" not in r for r in d["results"]):
+        return False  # a miss recorded without its reply: re-run to tell a refusal from a miss
     cached_lengths = {r["context"] for r in d["results"]}
     return all(L in cached_lengths for L in expected_lengths)
 
