@@ -23,6 +23,7 @@ Usage:
         --mmlu-samples 50 --humaneval-samples 10 --labbench-samples 10
 """
 import argparse
+import hashlib
 import json
 import re
 import time
@@ -134,6 +135,7 @@ def mmlu_eval(chat_url, n_samples=200, max_workers=1, max_tokens=1024):
     samples = samples[:n_samples]
     choices_map = ["A", "B", "C", "D"]
     correct = total = 0
+    no_answer = []  # replies cut at max_tokens before an answer letter (reasoning ran out the budget)
 
     def eval_one(item):
         if _server_dead_flag["dead"]:
@@ -152,6 +154,8 @@ def mmlu_eval(chat_url, n_samples=200, max_workers=1, max_tokens=1024):
             content = r["choices"][0]["message"]["content"] or ""
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             matches = re.findall(r"\b[ABCD]\b", content)
+            if not matches and r["choices"][0].get("finish_reason") == "length":
+                no_answer.append(1)
             return (matches[-1] if matches else "") == choices_map[answer_idx]
         except Exception as e:
             if _server_dead_check_and_set(e):
@@ -165,11 +169,14 @@ def mmlu_eval(chat_url, n_samples=200, max_workers=1, max_tokens=1024):
                 # server died; don't count this sample
                 continue
             total += 1; correct += int(result)
-    out = {"correct": correct, "total": total, "accuracy": correct / total if total else 0}
+    out = {"correct": correct, "total": total, "accuracy": correct / total if total else 0,
+           "no_answer": len(no_answer), "max_tokens": max_tokens}
     if _server_dead_flag["dead"]:
         out["server_dead"] = True
     return out
 
+
+HUMANEVAL_CHAT_EXTRACTOR = 3  # version of the chat-reply extraction a chat-mode result was graded with
 
 _HUMANEVAL_CHAT_INSTRUCTION = (
     "Complete the following Python function. Return ONLY the function body "
@@ -199,6 +206,29 @@ def _strip_chat_code(text: str) -> str:
     if def_match:
         text = def_match.group(1)
     return text.rstrip()
+
+
+def _indent_chat_body(comp: str, prompt: str) -> str:
+    """Give a chat reply's function body the indentation the prompt's `def` needs.
+
+    Three shapes arrive: an indented body; a body whose first line alone lost its indent (the
+    reply's leading whitespace was trimmed, as on Gemma 4); a body written at column 0. Each
+    candidate is compiled behind the prompt and the first that parses wins.
+    """
+    if not comp.strip():
+        return comp
+    candidates = [
+        comp,
+        "    " + comp,
+        "\n".join("    " + ln if ln.strip() else ln for ln in comp.splitlines()),
+    ]
+    for cand in candidates:
+        try:
+            compile(prompt + cand + "\n", "<humaneval>", "exec")
+            return cand
+        except SyntaxError:
+            continue
+    return comp
 
 
 def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode="completions"):
@@ -234,12 +264,7 @@ def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode=
                     "temperature": 0,
                 }, timeout=900)  # a 4096-token answer on a slow arm (30 tok/s) runs past 2 min
                 raw = r["choices"][0]["message"]["content"] or ""
-                comp = _strip_chat_code(raw)
-                # If chat model emitted just the body without indent, indent it.
-                if comp and not comp.startswith(("    ", "\t")) \
-                        and "\n    " not in comp[:80]:
-                    comp = "\n".join("    " + ln if ln.strip() else ln
-                                     for ln in comp.splitlines())
+                comp = _indent_chat_body(_strip_chat_code(raw), item["prompt"])
             else:
                 r = _post(completions_url, {
                     "prompt": item["prompt"],
@@ -266,6 +291,8 @@ def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode=
             total += 1; passed += int(result)
     out = {"passed": passed, "total": total, "pass_rate": passed / total if total else 0,
            "mode": mode}
+    if mode == "chat":
+        out["extractor"] = HUMANEVAL_CHAT_EXTRACTOR
     if _server_dead_flag["dead"]:
         out["server_dead"] = True
     return out
@@ -280,6 +307,7 @@ def labbench_eval(chat_url, bench_name, n_samples=50, max_workers=1, max_tokens=
         random.seed(42)
         ds = random.sample(ds, n_samples)
     correct = total = 0
+    no_answer = []  # replies cut at max_tokens before an answer letter
 
     # Sentinel to disambiguate "no distractors, skip" (=None) from
     # "server dead, abort" (=_SERVER_DEAD).
@@ -294,8 +322,8 @@ def labbench_eval(chat_url, bench_name, n_samples=50, max_workers=1, max_tokens=
         if not distractors:
             return None
         options = [ideal] + distractors
-        random.seed(hash(q))
-        random.shuffle(options)
+        # str hashes are salted per process; a digest keeps the option order the same on every run.
+        random.Random(int(hashlib.sha256(q.encode()).hexdigest()[:16], 16)).shuffle(options)
         choices_map = list(string.ascii_uppercase[:len(options)])
         correct_letter = choices_map[options.index(ideal)]
 
@@ -312,6 +340,8 @@ def labbench_eval(chat_url, bench_name, n_samples=50, max_workers=1, max_tokens=
             content = r["choices"][0]["message"]["content"] or ""
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             matches = re.findall(r"\b[A-Z]\b", content)
+            if not matches and r["choices"][0].get("finish_reason") == "length":
+                no_answer.append(1)
             return (matches[-1] if matches else "") == correct_letter
         except Exception as e:
             if _server_dead_check_and_set(e):
@@ -324,7 +354,8 @@ def labbench_eval(chat_url, bench_name, n_samples=50, max_workers=1, max_tokens=
             if result is None or result is _SERVER_DEAD:
                 continue
             total += 1; correct += int(result)
-    out = {"correct": correct, "total": total, "accuracy": correct / total if total else 0}
+    out = {"correct": correct, "total": total, "accuracy": correct / total if total else 0,
+           "no_answer": len(no_answer)}
     if _server_dead_flag["dead"]:
         out["server_dead"] = True
     return out
@@ -342,6 +373,8 @@ def labbench_suite(chat_url, n_samples=50, max_workers=1, max_tokens=1024):
     results["_overall"] = {
         "correct": total_correct, "total": total_n,
         "accuracy": total_correct / total_n if total_n else 0,
+        "no_answer": sum(r.get("no_answer", 0) for r in results.values()),
+        "max_tokens": max_tokens,
     }
     return results
 
@@ -397,7 +430,7 @@ def needle_eval(chat_url, lengths=[1024, 4096, 16384, 65536], max_tokens=512):
     }
 
 
-def _mmlu_cache_ok(d, expected_n):
+def _mmlu_cache_ok(d, expected_n, min_budget=0):
     """Cached MMLU is reusable when sample size meets the bar and accuracy is plausible.
 
     A cache with MORE samples than asked is fine — it's a stricter measurement.
@@ -406,6 +439,8 @@ def _mmlu_cache_ok(d, expected_n):
     server-crashed-mid-eval state.
     """
     if not d or d.get("total", 0) < expected_n:
+        return False
+    if d.get("max_tokens", 1024) < min_budget:
         return False
     return d.get("accuracy", 0) > 0.05
 
@@ -420,15 +455,20 @@ def _humaneval_cache_ok(d, expected_n, mode="completions"):
     cached_mode = d.get("mode", "completions")  # legacy JSONs default to completions
     if cached_mode != mode:
         return False
+    # Chat-mode results graded before extractor 2 lost the first code line's indent (issue #53).
+    if mode == "chat" and d.get("extractor", 1) < HUMANEVAL_CHAT_EXTRACTOR:
+        return False
     # 0% pass@1 is technically possible for a broken model, but combined with
     # 0% on MMLU it indicates a crash. Caller checks MMLU first; if that's
     # invalid, this also gets re-run via the corrupt-run detector.
     return True
 
 
-def _labbench_cache_ok(d, expected_n):
+def _labbench_cache_ok(d, expected_n, min_budget=0):
     """Cached LAB-Bench is reusable when each benchmark meets the sample bar."""
     if not d or not d.get("_overall"):
+        return False
+    if d["_overall"].get("max_tokens", 1024) < min_budget:
         return False
     for bench in LAB_BENCH_BENCHMARKS:
         if bench not in d:
@@ -457,7 +497,7 @@ def _needle_cache_ok(d, expected_lengths):
 
 def run_eval(port, tag, mmlu_n=200, he_n=30, labbench_n=50,
              needle_lengths=[1024, 4096, 16384, 65536], workers=1,
-             humaneval_mode="completions"):
+             humaneval_mode="completions", mc_max_tokens=1024, also_chat_humaneval=False):
     # Reset the jetsam flag — a previous run in the same Python process
     # shouldn't leave us tagged "dead" for a fresh server.
     _server_dead_flag["dead"] = False
@@ -466,7 +506,7 @@ def run_eval(port, tag, mmlu_n=200, he_n=30, labbench_n=50,
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     max_ctx = get_max_tokens(base_url)
-    mc_budget = min(1024, max_ctx - 512)
+    mc_budget = min(mc_max_tokens, max_ctx - 512)
     code_budget = min(4096, max_ctx - 512)
     print(f"{'=' * 50}")
     print(f"Quality Eval: {tag} (workers={workers}, max_context={max_ctx})")
@@ -494,7 +534,9 @@ def run_eval(port, tag, mmlu_n=200, he_n=30, labbench_n=50,
         with open(outfile, "w") as f:
             json.dump(results, f, indent=2)
 
-    if not _mmlu_cache_ok(results.get("mmlu"), mmlu_n):
+    results["max_context"] = max_ctx
+
+    if not _mmlu_cache_ok(results.get("mmlu"), mmlu_n, mc_budget):
         print(f"\nMMLU ({mmlu_n} samples)...")
         results["mmlu"] = mmlu_eval(chat_url, mmlu_n, max_workers=workers, max_tokens=mc_budget)
         print(f"  {results['mmlu']['accuracy']:.1%}")
@@ -512,9 +554,20 @@ def run_eval(port, tag, mmlu_n=200, he_n=30, labbench_n=50,
         print(f"\nHumanEval: {results['humaneval']['pass_rate']:.1%} "
               f"(cached, {results['humaneval']['total']} samples, mode={humaneval_mode})")
 
+    if also_chat_humaneval and humaneval_mode != "chat":
+        # A second HumanEval row in chat mode, for checkpoints that do not follow base completion.
+        if not _humaneval_cache_ok(results.get("humaneval_chat"), he_n, "chat"):
+            print(f"\nHumanEval, chat mode ({he_n} samples)...")
+            results["humaneval_chat"] = humaneval_eval(chat_url, he_n, max_workers=workers,
+                                                       max_tokens=code_budget, mode="chat")
+            print(f"  {results['humaneval_chat']['pass_rate']:.1%}")
+            save()
+        else:
+            print(f"\nHumanEval, chat mode: {results['humaneval_chat']['pass_rate']:.1%} (cached)")
+
     if labbench_n <= 0:
         print(f"\nLAB-Bench: skipped (labbench_n={labbench_n})")
-    elif not _labbench_cache_ok(results.get("labbench"), labbench_n):
+    elif not _labbench_cache_ok(results.get("labbench"), labbench_n, mc_budget):
         print(f"\nLAB-Bench ({labbench_n} samples per benchmark, {len(LAB_BENCH_BENCHMARKS)} benchmarks)...")
         results["labbench"] = labbench_suite(chat_url, n_samples=labbench_n, max_workers=workers, max_tokens=mc_budget)
         print(f"  Overall: {results['labbench']['_overall']['accuracy']:.1%}")
@@ -653,6 +706,13 @@ if __name__ == "__main__":
                              "`chat` uses /v1/chat/completions with an explicit "
                              "completion instruction — required for IT models "
                              "like Gemma4 that don't respond to raw base completion.")
+    parser.add_argument("--mc-max-tokens", type=int, default=1024,
+                        help="Reply budget for MMLU, LAB-Bench and the needle. Raise it for checkpoints "
+                             "that reason before answering: a reply cut inside the reasoning has no "
+                             "answer letter (counted as no_answer). Sections cached at a smaller "
+                             "budget re-run.")
+    parser.add_argument("--also-chat-humaneval", action="store_true",
+                        help="Also run HumanEval in chat mode and store it as humaneval_chat.")
     args = parser.parse_args()
 
     if args.no_thinking:
@@ -671,7 +731,8 @@ if __name__ == "__main__":
         lengths = [int(x) for x in args.needle_lengths.split(",")]
         run_eval(args.port, args.tag, args.mmlu_samples, args.humaneval_samples,
                  args.labbench_samples, lengths, args.workers,
-                 humaneval_mode=args.humaneval_mode)
+                 humaneval_mode=args.humaneval_mode, mc_max_tokens=args.mc_max_tokens,
+                 also_chat_humaneval=args.also_chat_humaneval)
     if args.chart:
         generate_charts()
     if not args.run and not args.chart:
