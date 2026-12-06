@@ -19,13 +19,15 @@ LAB-Bench category, 175 in all); the other rows predate it.
 | Coder-30B-A3B-4bit-DWQ § | 84% | **100%** | 32.0% | 100% |
 | Qwen3.5-9B-MLX-8bit | 81% | 80% | 52/150 (clean cats) | **100%** |
 | Qwen3.6-35B-A3B-4bit § | 85% | 85% | 32.6% | 100% |
-| Qwen4-35B-A3B-4bit § | 81% | 65% (95%‡) | 31.4% | 67%※ |
+| Qwen4-35B-A3B-4bit § | 81% | 65% (95%‡) | 31.4% | 33%※ |
+| Looped Qwen4-35B-A3B, T = 2 (patch 082) § | 83% | 85% | 34.9% | 0%※ |
+| Looped Qwen4-35B-A3B, T = 3 (patch 082) § | 79% | 75% | 34.9% | 0%※ |
 | Flint oQ8e § | 76% | 75% | 5.1%◊ | 100% |
 | Nemotron-3-Nano-Omni-30B-A3B-Reasoning-4bit | 82% | 65% | 8.6% | 100% |
 | NVIDIA Nemotron-3-Nano-30B-A3B-4bit § | 80% | 10%¶ | 13.1% | 100% |
 | Devstral-24B-4bit | 71% | 55% | 34.3% | 100% |
 
-‡ Chat-mode HumanEval, not comparable to base-completion HE. The Gemma 4 rows were graded by an extractor that dropped the first line's indentation of a fenced body, so they understate (rerun: issue #53). ※ With thinking off, Qwen4 declines the 1K needle as a prompt injection; with thinking on it answers. "N/M (clean cats)" and
+‡ Chat-mode HumanEval, not comparable to base-completion HE. The Gemma 4 rows were graded by an extractor that dropped the first line's indentation of a fenced body, so they understate (rerun: issue #53). ※ With thinking off, Qwen4 declines the repeated-filler needle as a prompt injection (plain at 1K and 4K, looped T = 2 and T = 3 at every length); a haystack of distinct sentences is found at every length by all three, and with thinking on plain Qwen4 answers. The Qwen4 needle rows ran at the real lengths; the other rows ran the 4K and 16K lengths as 2,048-token prompts (issue #54). "N/M (clean cats)" and
 "partial" are LAB-Bench subsets where the server died mid-run (full LAB-Bench needs a restart
 between categories). ¶ Thinking on (60% MMLU with `--no-thinking`); HumanEval
 is base-completion mode, which a reasoning checkpoint does not follow. ◊ Below the multiple-choice chance rate, which

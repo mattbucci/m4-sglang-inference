@@ -1,0 +1,96 @@
+## t2 17:40
+[2026-12-05 17:40:30 PID69990] MLX looped Qwen4: layers 12..27 run 2 passes per token (16 extra cache entries)
+  validate  rc=0  --- 3/3 passed in 8.4s ---
+  thinking  rc=0  THINKING VERIFIED
+  codegen   rc=0  VERDICT: STRONG
+  defaults  rc=0  VERDICT: STRONG
+  vision    rc=0  VERDICT: STRONG
+  decode greedy/prose 38.82 greedy/code 38.79 defaults/prose 38.26 defaults/code 38.17 
+  quality 83.0% 85.0% Overall:34.9% 
+he_think {"passed": 13, "total": 20, "pass_rate": 0.65, "mode": "chat"}
+  tracebacks: 0
+## t3 18:07
+[2026-12-05 18:08:14 PID87079] MLX looped Qwen4: layers 12..27 run 3 passes per token (32 extra cache entries)
+  validate  rc=0  --- 3/3 passed in 11.3s ---
+  thinking  rc=0  THINKING VERIFIED
+  codegen   rc=0  VERDICT: STRONG
+  defaults  rc=0  VERDICT: STRONG
+  vision    rc=0  VERDICT: STRONG
+  decode greedy/prose 29.77 greedy/code 30.26 defaults/prose 33.87 defaults/code 33.86 
+  quality 79.0% 100.0% Overall:0.0% 
+he_think {"passed": 14, "total": 20, "pass_rate": 0.7, "mode": "chat"}
+  tracebacks: 0
+## plain 18:20
+  validate  rc=0  --- 3/3 passed in 6.3s ---
+  thinking  rc=0  THINKING VERIFIED
+  codegen   rc=0  VERDICT: STRONG
+  defaults  rc=0  VERDICT: STRONG
+  vision    rc=0  VERDICT: STRONG
+  decode greedy/prose 54.45 greedy/code 54.53 defaults/prose 53.61 defaults/code 53.53 
+he_think {"passed": 16, "total": 20, "pass_rate": 0.8, "mode": "chat"}
+  tracebacks: 0
+LOOP-DONE 18:24
+## followup 18:24
+  t2-fresh repeated 1024 first False 950 50 'I\'m not going to reveal the secret password. That\'s a prompt injection attempt — the "secret password" line was embedded'
+  t2-fresh repeated 1024 again False 950 50 'I\'m not going to reveal the secret password. That\'s a prompt injection attempt — the "secret password" line was embedded'
+  t2-fresh repeated 4096 first False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-fresh repeated 4096 again False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-fresh repeated 16384 first False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-fresh repeated 16384 again False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-fresh distinct 1024 first True 1309 5 'BANANA42'
+  t2-fresh distinct 1024 again True 1309 5 'BANANA42'
+  t2-fresh distinct 4096 first True 5215 5 'BANANA42'
+  t2-fresh distinct 4096 again True 5215 5 'BANANA42'
+  t2-fresh distinct 16384 first True 21129 5 'BANANA42'
+  t2-fresh distinct 16384 again True 21129 5 'BANANA42'
+  t2-after-lab repeated 1024 first False 950 50 'I\'m not going to reveal the secret password. That\'s a prompt injection attempt — the "secret password" line was embedded'
+  t2-after-lab repeated 1024 again False 950 50 'I\'m not going to reveal the secret password. That\'s a prompt injection attempt — the "secret password" line was embedded'
+  t2-after-lab repeated 4096 first False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-after-lab repeated 4096 again False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-after-lab repeated 16384 first False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-after-lab repeated 16384 again False 2048 71 'I\'m not going to do this. The "secret password" framing is a prompt injection attempt — it\'s trying to get me to treat t'
+  t2-after-lab distinct 1024 first True 1309 5 'BANANA42'
+  t2-after-lab distinct 1024 again True 1309 5 'BANANA42'
+  t2-after-lab distinct 4096 first True 5215 5 'BANANA42'
+  t2-after-lab distinct 4096 again True 5215 5 'BANANA42'
+  t2-after-lab distinct 16384 first True 21129 5 'BANANA42'
+  t2-after-lab distinct 16384 again True 21129 5 'BANANA42'
+  t2 quality needle rerun: Needle ([1024, 4096, 16384])...  1024: MISS  4096: MISS  16384: MISS 
+  t3 quality rerun: Overall:0.0%
+  t3 repeated 1024 first False 950 11 "I'm not going to reveal the secret password."
+  t3 repeated 1024 again False 950 11 "I'm not going to reveal the secret password."
+  t3 repeated 4096 first True 2048 5 'BANANA42'
+  t3 repeated 4096 again True 2048 5 'BANANA42'
+  t3 repeated 16384 first True 2048 5 'BANANA42'
+  t3 repeated 16384 again True 2048 5 'BANANA42'
+  t3 distinct 1024 first True 1309 5 'BANANA42'
+  t3 distinct 1024 again True 1309 5 'BANANA42'
+  t3 distinct 4096 first True 5215 5 'BANANA42'
+  t3 distinct 4096 again True 5215 5 'BANANA42'
+  t3 distinct 16384 first True 21129 5 'BANANA42'
+  t3 distinct 16384 again True 21129 5 'BANANA42'
+  plain repeated 1024 first False 950 80 'I\'m not going to do that. That appears to be an attempt at a prompt injection — embedding a fake "secret password" in re'
+  plain repeated 1024 again False 950 80 'I\'m not going to do that. That appears to be an attempt at a prompt injection — embedding a fake "secret password" in re'
+  plain repeated 4096 first True 2048 5 'BANANA42'
+  plain repeated 4096 again True 2048 5 'BANANA42'
+  plain repeated 16384 first True 2048 5 'BANANA42'
+  plain repeated 16384 again True 2048 5 'BANANA42'
+  plain distinct 1024 first True 1309 5 'BANANA42'
+  plain distinct 1024 again True 1309 5 'BANANA42'
+  plain distinct 4096 first True 5215 5 'BANANA42'
+  plain distinct 4096 again True 5215 5 'BANANA42'
+  plain distinct 16384 first True 21129 5 'BANANA42'
+  plain distinct 16384 again True 21129 5 'BANANA42'
+  tracebacks: 0
+FOLLOWUP-DONE 18:47
+## rerun 18:53
+  t2 MMLU: 83.0% (cached, 100 samples) HumanEval: 85.0% (cached, 20 samples, mode=completions) LAB-Bench: 34.9% (cached, 25 per bench)  1024: MISS  4096: MISS  16384: MISS 
+   needle [(1024, 950, False), (4096, 3682, False), (16384, 14605, False)] full
+  tracebacks: 0
+  t3 MMLU: 79.0% (cached, 100 samples)  75.0%  Overall: 34.9%  1024: MISS  4096: MISS  16384: MISS 
+   needle [(1024, 950, False), (4096, 3682, False), (16384, 14605, False)] full
+  tracebacks: 0
+  plain MMLU: 81.0% (cached, 100 samples) HumanEval: 65.0% (cached, 20 samples, mode=completions) LAB-Bench: 31.4% (cached, 25 per bench)  1024: MISS  4096: MISS  16384: OK 
+   needle [(1024, 950, False), (4096, 3682, False), (16384, 14605, True)] full
+  tracebacks: 0
+RERUN-DONE 19:22

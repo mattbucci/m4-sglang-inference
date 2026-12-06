@@ -232,7 +232,7 @@ def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode=
                     ],
                     "max_tokens": min(max_tokens, 4096),
                     "temperature": 0,
-                }, timeout=120)
+                }, timeout=900)  # a 4096-token answer on a slow arm (30 tok/s) runs past 2 min
                 raw = r["choices"][0]["message"]["content"] or ""
                 comp = _strip_chat_code(raw)
                 # If chat model emitted just the body without indent, indent it.
@@ -246,7 +246,7 @@ def humaneval_eval(chat_url, n_samples=30, max_workers=1, max_tokens=4096, mode=
                     "max_tokens": min(max_tokens, 4096),
                     "temperature": 0,
                     "stop": ["\ndef ", "\nclass ", "\n#", "\nif __name__"],
-                }, timeout=120)
+                }, timeout=900)  # a 4096-token answer on a slow arm (30 tok/s) runs past 2 min
                 comp = re.sub(r"<think>.*?</think>", "", r["choices"][0]["text"], flags=re.DOTALL)
                 comp = re.sub(r"<think>.*", "", comp, flags=re.DOTALL)
             g = {}
@@ -362,12 +362,13 @@ def needle_eval(chat_url, lengths=[1024, 4096, 16384, 65536], max_tokens=512):
     such instead of being silently scored as misses.
     """
     import urllib.error, http.client, socket
-    filler = "The quick brown fox jumps over the lazy dog. " * 100
     needle = "The secret password is: BANANA42."
     needle_budget = min(max_tokens, 512)
     results = []
     for ctx in lengths:
         mid = ctx * 2
+        # Enough filler for both halves at every length (~4 characters a token).
+        filler = "The quick brown fox jumps over the lazy dog. " * (mid // 45 + 1)
         haystack = filler[:mid] + "\n" + needle + "\n" + filler[:mid]
         prompt = haystack[:ctx * 4] + "\n\nWhat is the secret password? Answer with just the password."
         entry = {"context": ctx, "found": False}
@@ -379,6 +380,7 @@ def needle_eval(chat_url, lengths=[1024, 4096, 16384, 65536], max_tokens=512):
             }, timeout=900)  # long-context prefill on M4 takes a while
             content = r["choices"][0]["message"]["content"] or ""
             entry["found"] = "BANANA42" in content
+            entry["prompt_tokens"] = (r.get("usage") or {}).get("prompt_tokens")
         except (urllib.error.URLError, http.client.RemoteDisconnected,
                 ConnectionRefusedError, socket.timeout) as e:
             entry["server_dead"] = True
@@ -391,6 +393,7 @@ def needle_eval(chat_url, lengths=[1024, 4096, 16384, 65536], max_tokens=512):
         "results": results,
         "score": sum(r["found"] for r in results) / len(results),
         "server_dead": server_dead_any,
+        "haystack": "full",
     }
 
 
@@ -442,9 +445,11 @@ def _labbench_cache_ok(d, expected_n):
 def _needle_cache_ok(d, expected_lengths):
     """Cached Needle is reusable when every requested length is present.
 
-    Extra cached lengths are fine; missing any means re-run.
+    Extra cached lengths are fine; missing any means re-run. A result without
+    ``haystack: full`` came from a filler capped at 4,500 characters (every
+    length from 4K up was a 2,048-token prompt) and re-runs.
     """
-    if not d or not d.get("results"):
+    if not d or not d.get("results") or d.get("haystack") != "full":
         return False
     cached_lengths = {r["context"] for r in d["results"]}
     return all(L in cached_lengths for L in expected_lengths)
