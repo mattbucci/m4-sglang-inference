@@ -245,7 +245,7 @@ def fleet_results(meta, baselines=None, bench_dir=BENCH_DIR):
             rows.append({"context": int(label), "input_len": row["actual_input_tokens"],
                          "tok_per_sec": row["tok_per_sec"]})
     if rows:
-        context_dates.append(baselines["_meta"]["saved"])
+        context_dates.append(preset.get("_saved") or baselines["_meta"]["saved"])
     elif own:
         rows = [{"context": p["context"], "input_len": _input_len(p), "tok_per_sec": p["tok_per_sec"]}
                 for p in _valid(own.get("context_sweep", [])) if p["context"] in FLEET_RUNGS]

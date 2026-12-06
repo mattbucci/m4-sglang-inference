@@ -9,7 +9,8 @@
 #
 # Baselines: benchmarks/baselines.json, fleet-standard SCHEMA v2 —
 #   { "_meta": {schema:2, instrument, stack, hardware, output_tokens, saved},
-#     "<preset>": { "1024": {tok_per_sec,tpot_ms,ttft_ms,actual_input_tokens},
+#     "<preset>": { "_stack": <stack it was armed on>, "_saved": <date>,
+#                   "1024": {tok_per_sec,tpot_ms,ttft_ms,actual_input_tokens},
 #                   "8192": {...}, "32768": {...} } }
 # Gate: tok_per_sec drop >THRESHOLD% (default 10) at any depth => REGRESSION,
 # exit 1. ttft_ms drift is reported WARN-only. Points with depth_shortfall /
@@ -128,6 +129,9 @@ if save:
             saved += 1
         else:
             print(f"  {label}: NOT-SAVED (missing or flagged)")
+    # Presets are re-armed one at a time, so each records its own stack and date.
+    base["_stack"] = run.get("sglang_version", os.environ.get("STACK_TAG", ""))
+    base["_saved"] = time.strftime("%Y-%m-%d")
     baselines["_meta"] = {
         "schema": 2,
         "instrument": "scripts/bench/bench_all_unified.py --context-list",
