@@ -1,0 +1,438 @@
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index bbaeed65c3..b701c14a55 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -2679,6 +2679,8 @@ multimodal_model_archs = [
+     "Qwen3_5MoeForConditionalGeneration",
+     "Qwen4ExpForConditionalGeneration",
+     "Qwen4MoeForConditionalGeneration",
++    "Inkling2ForConditionalGeneration",
++    "Inkling2LoopForConditionalGeneration",
+     "InternS2PreviewForConditionalGeneration",
+     "InternS2MobiusForConditionalGeneration",
+     "Qwen3ASRForConditionalGeneration",
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py b/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py
+new file mode 100644
+index 0000000000..94f1b479d7
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py
+@@ -0,0 +1,171 @@
++"""Image prompts for mlx-lm's Inkling 2 in native cache mode (patch 085).
++
++Inkling 2 gives an image one token per 40 x 40 pixel block (``native_patch_size`` 20
++times ``adapter_merge_size`` 2): its vision tower turns a (3, H, W) image padded to
++whole blocks into one row per block, and the model splices the rows into the token
++embeddings at the image-token positions (``Model.embed_inputs``). There are no image
++positions beyond that, so a chunk needs only its slice of the rows.
++
++The runner forwards a prompt in chunks, some served by the native prefix cache, so the
++image is bound to the request's cache list as on Qwen4 (``qwen4_vision``): the text
++model's ``__call__`` reads the binding and embeds each chunk itself.
++
++``multimodal/processors/inkling2.py`` hands over one float32 row per block, the block's
++(40, 40, 3) pixels flattened, with the grid as ``image_grid_thw`` rows (1, rows, cols):
++rows of every image concatenate along axis 0 whatever the image sizes. ``block_image``
++puts an image's rows back into the (3, H, W) array the tower takes.
++
++The native prefix cache keys entries by token ids, and every image of a size has the
++same image-token ids; ``prefix_key`` replaces each image's ids with a value derived
++from its pixels, so a cached prefix holding an image matches only that image.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import logging
++from typing import Any
++
++import mlx.core as mx
++import numpy as np
++
++logger = logging.getLogger(__name__)
++
++
++def supports(model: Any) -> bool:
++    """An mlx-lm inkling2 model built with its vision tower."""
++    inner = getattr(model, "model", None)
++    return (
++        type(model).__module__.startswith("mlx_lm.models.inkling2")
++        and inner is not None
++        and "vision_tower" in inner
++        and getattr(model.args, "image_token_id", None) is not None
++    )
++
++
++def block_image(blocks: mx.array, rows: int, cols: int, block: int) -> mx.array:
++    """One image's block rows ([rows * cols, block * block * 3], raster order, each
++    row a (block, block, 3) block) as the (3, rows * block, cols * block) image."""
++    x = blocks.reshape(rows, cols, block, block, 3).transpose(0, 2, 1, 3, 4)
++    return x.reshape(rows * block, cols * block, 3).transpose(2, 0, 1)
++
++
++def _image_grids(grid_thw: Any) -> list[tuple[int, int]]:
++    grids = np.asarray(grid_thw, dtype=np.int64).reshape(-1, 3)
++    for t, _, _ in grids:
++        if int(t) != 1:
++            raise ValueError("Inkling 2 on MLX takes images; video frames are not supported.")
++    return [(int(r), int(c)) for _, r, c in grids]
++
++
++class ImagePrompt:
++    """One prompt's images: the image-token positions and each image's pixels, span
++    and prefix-cache key."""
++
++    def __init__(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any,
++                 token_id: int, block: int):
++        grids = _image_grids(grid_thw)
++        arr = np.asarray(ids, dtype=np.int64)
++        self.length = arr.size
++        self.positions = np.flatnonzero(arr == token_id)
++        counts = [r * c for r, c in grids]
++        if sum(counts) != self.positions.size or sum(counts) != pixel_values.shape[0]:
++            raise ValueError(
++                f"The prompt has {self.positions.size} image tokens and "
++                f"{pixel_values.shape[0]} pixel blocks for images of {sum(counts)}."
++            )
++        self.images, self.spans, self.keys, self.counts = [], [], [], counts
++        row = 0
++        for (r, c), n in zip(grids, counts):
++            blocks = pixel_values[row : row + n]
++            self.images.append(block_image(blocks, r, c, block))
++            self.spans.append((int(self.positions[row]), int(self.positions[row + n - 1]) + 1))
++            digest = hashlib.sha1(
++                np.asarray(blocks.astype(mx.float32)).tobytes() + bytes(f"{r}x{c}", "ascii")
++            ).digest()
++            self.keys.append(-1 - int.from_bytes(digest[:4], "little") % (1 << 30))
++            row += n
++        self.rows: mx.array | None = None
++        self.row_base = 0
++
++    def prefix_key(self, ids: list[int]) -> list[int]:
++        """``ids`` with each image's token ids replaced by that image's key."""
++        key = list(ids)
++        for (lo, hi), k in zip(self.spans, self.keys):
++            key[lo:hi] = [k] * (hi - lo)
++        return key
++
++    def embed_from(self, tower: Any, start: int) -> None:
++        """Run the tower on the images whose tokens reach past ``start`` (the prefix
++        cache serves the tokens before it)."""
++        first = next((i for i, (_, hi) in enumerate(self.spans) if hi > start), None)
++        if first is None:
++            self.rows, self.row_base = None, self.positions.size
++            return
++        self.row_base = sum(self.counts[:first])
++        self.rows = mx.concatenate([tower(image) for image in self.images[first:]])
++        mx.eval(self.rows)
++
++
++class Inkling2Vision:
++    """Binds image prompts to cache lists and embeds each chunk for the text model."""
++
++    def __init__(self, model: Any):
++        self._text = model.model.language_model
++        self._tower = model.model.vision_tower
++        self._token_id = int(model.args.image_token_id)
++        vision = model.args.vision
++        self._block = int(vision.native_patch_size) * int(vision.adapter_merge_size)
++        self._bound: dict[int, ImagePrompt] = {}
++        text_cls = type(self._text)
++        owner = self
++
++        class _ImageText(text_cls):
++            def __call__(self, inputs, cache=None, input_embeddings=None):
++                if input_embeddings is None and cache is not None:
++                    input_embeddings = owner._chunk_embeddings(inputs, cache)
++                return super().__call__(inputs, cache, input_embeddings)
++
++        _ImageText.__name__ = text_cls.__name__
++        self._text.__class__ = _ImageText
++
++    def prepare(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any) -> ImagePrompt:
++        if grid_thw is None:
++            raise ValueError("an Inkling 2 image request carries no image_grid_thw")
++        return ImagePrompt(
++            ids=ids, pixel_values=pixel_values, grid_thw=grid_thw,
++            token_id=self._token_id, block=self._block,
++        )
++
++    def bind(self, cache: list[Any], prompt: ImagePrompt | None, *, start: int = 0) -> None:
++        """Bind ``prompt`` to ``cache`` (None clears it: every request that takes a
++        cache list rebinds it, so a reused list never carries an old image)."""
++        self._bound.pop(id(cache), None)
++        if prompt is None:
++            return
++        prompt.embed_from(self._tower, start)
++        self._bound[id(cache)] = prompt
++
++    def unbind(self, cache: list[Any] | None) -> None:
++        if cache is not None:
++            self._bound.pop(id(cache), None)
++
++    def _chunk_embeddings(self, ids: mx.array, cache: list[Any]) -> mx.array | None:
++        prompt = self._bound.get(id(cache))
++        if prompt is None:
++            return None
++        start = int(cache[0][0].offset)
++        n = ids.shape[1]
++        if start >= prompt.length or start + n > prompt.length:
++            # Decode, or a row past the prompt: plain token embeddings from here on.
++            self._bound.pop(id(cache), None)
++            return None
++        i0, i1 = np.searchsorted(prompt.positions, [start, start + n])
++        if i1 == i0:
++            return None
++        if prompt.rows is None or i0 < prompt.row_base:
++            raise RuntimeError("image rows for a chunk the tower did not run on")
++        from mlx_lm.layers.common import splice
++
++        rows = prompt.rows[i0 - prompt.row_base : i1 - prompt.row_base]
++        return splice(self._text.embed(ids), ids, rows=rows, token_id=self._token_id)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 2e277e029a..713c775c04 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -82,7 +82,7 @@ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+ from sglang.srt.hardware_backend.mlx import sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+-from sglang.srt.hardware_backend.mlx import qwen4_loop, qwen4_vision
++from sglang.srt.hardware_backend.mlx import inkling2_vision, qwen4_loop, qwen4_vision
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import GRID as PREFIX_GRID
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_TAIL
+@@ -299,7 +299,8 @@ class MlxModelRunner:
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
+     _native_prefixes = None
+-    # Patch 080: Qwen4 image prompts (qwen4_vision.Qwen4Vision), else None.
++    # Patch 080: Qwen4 image prompts (qwen4_vision.Qwen4Vision); patch 085: Inkling 2's
++    # (inkling2_vision.Inkling2Vision); else None.
+     _qwen4_vision = None
+     # Patch 081: Qwen4's drafting-forward rollback (qwen4_draft_rollback), else None.
+     _qwen4_rollback = None
+@@ -516,6 +517,10 @@ class MlxModelRunner:
+         )
+         if self._qwen4_vision is not None:
+             logger.info("MLX Qwen4 vision enabled: image prompts in native cache mode")
++        elif self._native_cache_only and inkling2_vision.supports(self.model):
++            # Patch 085: Inkling 2's images take the same hooks (prepare / bind / unbind).
++            self._qwen4_vision = inkling2_vision.Inkling2Vision(self.model)
++            logger.info("MLX Inkling 2 vision enabled: image prompts in native cache mode")
+ 
+         # The batched-decode attention wrapper applies RoPE via
+         # ``inner.rope(offset=...)``. mlx_vlm attention uses ``rotary_emb``
+diff --git a/python/sglang/srt/multimodal/processors/inkling2.py b/python/sglang/srt/multimodal/processors/inkling2.py
+new file mode 100644
+index 0000000000..b72c15ab1e
+--- /dev/null
++++ b/python/sglang/srt/multimodal/processors/inkling2.py
+@@ -0,0 +1,208 @@
++"""SGLang multimodal processor for Inkling 2 on the MLX backend (patch 085).
++
++Inkling 2's processor (mlx-lm ``models/inkling2/processor.py``, the reference the MLX
++vision tower was checked against) does no resizing: an image is put on a canvas of
++whole 40 x 40 pixel blocks (``native_patch_size`` x ``adapter_merge_size``), the
++padding at -1 on the 0..255 scale, scaled to mean 0.5 / std 0.5, and takes one image
++token per block. Transparent pixels go on a gray checkerboard first. This module
++repeats those steps in NumPy, so the tokenizer process needs no MLX.
++
++The chat template writes one image token per image; ``assemble`` repeats it once per
++block and attaches each image's blocks as the item's feature: a float32 row per block,
++the block's (40, 40, 3) pixels flattened, with ``image_grid_thw`` = (1, rows, cols).
++The MLX runner rebuilds the image from the rows (``hardware_backend/mlx/
++inkling2_vision.py``).
++
++The tower attends over four native patches per block in one sequence, so a large
++photo costs both prompt tokens and tower memory: an image over
++``SGLANG_INKLING2_IMAGE_MAX_TOKENS`` blocks (default 1024, a 1280 x 1280 image) is
++scaled down, keeping its aspect ratio, until it fits.
++"""
++
++from __future__ import annotations
++
++import io
++import logging
++import math
++import os
++from typing import Any, Dict, List, Optional, Union
++
++import numpy as np
++import torch
++
++from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
++from sglang.srt.multimodal.modality import Modality
++from sglang.srt.multimodal.processors.base_processor import (
++    BaseMultimodalProcessor as SGLangBaseProcessor,
++)
++
++logger = logging.getLogger(__name__)
++
++IMAGE_TOKEN = "<|unused_200054|>"
++IMAGE_TOKEN_ID = 200054
++DEFAULT_MAX_TOKENS = 1024
++
++
++class Inkling2ForConditionalGeneration:
++    """Architecture name only: the processor registry matches by class name, and the
++    model itself is mlx-lm's."""
++
++
++class Inkling2LoopForConditionalGeneration:
++    """The looped checkpoints' architecture name (see above)."""
++
++
++class Inkling2Processor:
++    """What ``get_processor`` returns for inkling2 checkpoints (``configs/inkling2.py``
++    registers it; transformers has no processor class for them): the tokenizer. The
++    image steps are this module's functions."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++
++    @classmethod
++    def from_pretrained(cls, path, *, revision=None, trust_remote_code=False, **kwargs):
++        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
++
++        return cls(get_tokenizer(path, revision=revision, trust_remote_code=trust_remote_code))
++
++
++def _cfg(obj: Any, name: str, default: Any = None) -> Any:
++    if obj is None:
++        return default
++    if isinstance(obj, dict):
++        return obj.get(name, default)
++    return getattr(obj, name, default)
++
++
++def composite_alpha(rgba: np.ndarray) -> np.ndarray:
++    """Transparent pixels on the reference's gray checkerboard (8-pixel squares)."""
++    height, width, _ = rgba.shape
++    y, x = np.ogrid[:height, :width]
++    background = np.where((x // 8 + y // 8) % 2 == 0, 204, 153)[..., None]
++    rgb, alpha = rgba[..., :3].astype(np.int32), rgba[..., 3:].astype(np.int32)
++    return ((rgb * alpha + background * (255 - alpha) + 127) // 255).astype(np.uint8)
++
++
++def load_image(data: Any, *, block: int, max_tokens: int) -> np.ndarray:
++    """A uint8 (H, W, 3) image from bytes, a path or a PIL image, scaled down when it
++    would take more than ``max_tokens`` blocks."""
++    from PIL import Image
++
++    if isinstance(data, Image.Image):
++        image = data
++    else:
++        if isinstance(data, str):
++            from sglang.srt.multimodal.media_io import read_local_media_file
++
++            path = data[len("file://") :] if data.startswith("file://") else data
++            data = read_local_media_file(path)
++        image = Image.open(io.BytesIO(bytes(data)))
++    image.load()
++    width, height = image.size
++    tokens = math.ceil(height / block) * math.ceil(width / block)
++    while tokens > max_tokens:
++        scale = math.sqrt(max_tokens / tokens) * 0.999
++        width, height = max(1, int(width * scale)), max(1, int(height * scale))
++        tokens = math.ceil(height / block) * math.ceil(width / block)
++    if (width, height) != image.size:
++        image = image.resize((width, height), resample=Image.Resampling.LANCZOS)
++    if not image.has_transparency_data:
++        return np.asarray(image.convert("RGB"))
++    return composite_alpha(np.asarray(image.convert("RGBA")))
++
++
++def image_blocks(image: np.ndarray, block: int) -> tuple[np.ndarray, int, int]:
++    """(rows * cols, block * block * 3) float32 blocks in raster order, rows, cols."""
++    if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
++        raise ValueError("Inkling 2 images must be uint8 (H, W, 3)")
++    height, width, _ = image.shape
++    rows, cols = math.ceil(height / block), math.ceil(width / block)
++    x = np.full((rows * block, cols * block, 3), -1.0, np.float32)
++    x[:height, :width] = image
++    x = (x * np.float32(1 / 255) - np.float32(0.5)) / np.float32(0.5)
++    x = x.reshape(rows, block, cols, block, 3).transpose(0, 2, 1, 3, 4)
++    return np.ascontiguousarray(x.reshape(rows * cols, block * block * 3)), rows, cols
++
++
++def _resolve(item: Any) -> Any:
++    """Request media (ImageData, data: / http(s) URLs) as bytes; paths, bytes and PIL
++    images pass through."""
++    from sglang.srt.multimodal.processors.inkling import _resolve_media_item
++
++    return _resolve_media_item(item)
++
++
++class Inkling2MultimodalProcessor(SGLangBaseProcessor):
++    models = [Inkling2ForConditionalGeneration, Inkling2LoopForConditionalGeneration]
++    # The tokenizer manager's own ids of the rendered chat prompt are the input.
++    prefer_tokenized_input = True
++
++    def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
++        super().__init__(hf_config, server_args, _processor, *args, **kwargs)
++        vision = _cfg(hf_config, "vision_config")
++        self.enabled = bool(vision)
++        self.block = int(_cfg(vision, "native_patch_size", 20)) * int(
++            _cfg(vision, "adapter_merge_size", 2)
++        )
++        self.IMAGE_TOKEN_ID = int(_cfg(hf_config, "image_token_id") or IMAGE_TOKEN_ID)
++        self.max_tokens = int(
++            os.environ.get("SGLANG_INKLING2_IMAGE_MAX_TOKENS", DEFAULT_MAX_TOKENS)
++        )
++
++    def assemble(self, input_ids: List[int], images: List[np.ndarray]) -> MultimodalProcessorOutput:
++        """Repeat each image token once per block of its image and attach the blocks."""
++        placeholders = sum(1 for t in input_ids if t == self.IMAGE_TOKEN_ID)
++        if placeholders != len(images):
++            raise ValueError(
++                f"Inkling 2: {placeholders} image token(s) in the prompt for "
++                f"{len(images)} image(s)"
++            )
++        out_ids: List[int] = []
++        mm_items: List[MultimodalDataItem] = []
++        pending = iter(images)
++        for tok in input_ids:
++            if tok != self.IMAGE_TOKEN_ID:
++                out_ids.append(tok)
++                continue
++            blocks, rows, cols = image_blocks(next(pending), self.block)
++            start = len(out_ids)
++            out_ids.extend([self.IMAGE_TOKEN_ID] * (rows * cols))
++            mm_items.append(
++                MultimodalDataItem(
++                    modality=Modality.IMAGE,
++                    feature=torch.from_numpy(blocks),
++                    offsets=[(start, start + rows * cols - 1)],
++                    model_specific_data={
++                        "image_grid_thw": torch.tensor([[1, rows, cols]], dtype=torch.long)
++                    },
++                )
++            )
++        return MultimodalProcessorOutput(
++            input_ids=out_ids, mm_items=mm_items, im_token_id=self.IMAGE_TOKEN_ID
++        )
++
++    async def process_mm_data_async(
++        self,
++        image_data: Optional[List[Union[str, bytes, Dict]]] = None,
++        audio_data: Optional[List[Union[str, bytes, Dict]]] = None,
++        input_text: Any = "",
++        request_obj: Any = None,
++        *args,
++        **kwargs,
++    ) -> Optional[MultimodalProcessorOutput]:
++        if audio_data:
++            raise ValueError("Inkling 2 on MLX takes text and images; audio is not supported.")
++        if not self.enabled:
++            raise ValueError("this Inkling 2 checkpoint has no vision_config")
++        if isinstance(input_text, str):
++            input_ids = self._tokenizer(input_text).input_ids
++        else:
++            input_ids = input_text
++        if isinstance(input_ids, torch.Tensor):
++            input_ids = input_ids.flatten().tolist()
++        images = [
++            load_image(_resolve(item), block=self.block, max_tokens=self.max_tokens)
++            for item in (image_data or [])
++        ]
++        return self.assemble(list(input_ids), images)

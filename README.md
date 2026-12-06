@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v1.0.0** (`168f85b`) + 74 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v1.0.0** (`168f85b`) + 75 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -140,7 +140,7 @@ Checkpoint audits and the in-house 4-bit builds:
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; a 32K cold read in 69 s, its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
-| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own env (`setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (045): four slots, one decode forward (056-058), follow-up prefix cache (048, 063), text only; validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
+| `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own env (`setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (045): four slots, one decode forward (056-058), follow-up prefix cache (048, 063), images (085); validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
 | `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), one slot, images, MTP draft (081); every gate passes |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
@@ -166,7 +166,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 74 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 75 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen4                   # PRODUCTION (any preset from the table above)
@@ -211,7 +211,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v1.0.0** (`168f85b`) + 74 patches |
+| SGLang | **v1.0.0** (`168f85b`) + 75 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |

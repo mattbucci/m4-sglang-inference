@@ -498,8 +498,9 @@ apply_preset() {
             # from its own conda env (scripts/setup_inkling_env.sh). Patch 045: the
             # runner keeps the model's own 48-entry cache list per request (native
             # cache mode), a prefix cache of several conversations for follow-up turns
-            # (patches 048, 063) instead of the radix cache; text only
-            # (the Inkling 2 image processor is not ported). enable_thinking does not
+            # (patches 048, 063) instead of the radix cache. Patch 085: images (one token
+            # per 40 x 40 pixel block; an image over SGLANG_INKLING2_IMAGE_MAX_TOKENS
+            # blocks, default 1024, is scaled down). enable_thinking does not
             # switch its thinking; reasoning_effort does ("none" to "max", default 0.9).
             # SGLANG_MLX_INKLING_LOOPCD=1 (patch 053, off by default) decodes with
             # LoopCD: the last loop pass contrasted with the first, outside thinking
@@ -528,7 +529,7 @@ apply_preset() {
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             CTX=32768; MAX_RUNNING=4; CHUNKED=2048
             REASONING="--reasoning-parser inkling"
-            EXTRA_ARGS="$EXTRA_ARGS --tool-call-parser inkling2 --disable-radix-cache"
+            EXTRA_ARGS="$EXTRA_ARGS --enable-multimodal --tool-call-parser inkling2 --disable-radix-cache"
             WARMUP="--skip-server-warmup"; WATCHDOG=1800
             ;;
         qwen4)
