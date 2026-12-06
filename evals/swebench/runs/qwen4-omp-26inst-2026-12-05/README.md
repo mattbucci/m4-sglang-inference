@@ -37,7 +37,7 @@ most 2 repeats of a call. The lane samples, so the same instance loops on one ro
 
 Qwen4's model card recommends a separate sampling profile with thinking off: temperature 0.7, top-p 0.8, top-k 20,
 presence penalty 1.5 ("between 0 and 2 to reduce endless repetition"). The generation config the lane applies is
-the card's thinking profile. `SAMPLING_DEFAULTS` on `smoke.sh` sets fields like these on requests that send none.
+the card's thinking profile. At the non-thinking profile the loops get worse, not better (`../qwen4-nothink-omp-26inst-2026-12-05/`: one call 295 times in a row on `astropy-12907`): the presence penalty counts one reply's tokens, and these loops run across turns.
 
 ### Served decode rate
 

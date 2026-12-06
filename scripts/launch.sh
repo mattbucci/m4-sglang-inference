@@ -566,10 +566,10 @@ apply_preset() {
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
                 export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
             fi
-            # Patch 084: a thinking-off request that sends no sampling field (omp) takes the
-            # card's non-thinking profile; at the generation config (the thinking profile)
-            # the omp lane repeated tool calls to the cap (evals/swebench/runs/qwen4-omp-*).
-            SAMPLING_NO_THINKING="${SAMPLING_NO_THINKING-$QWEN4_NO_THINKING}"
+            # Patch 084: SAMPLING_NO_THINKING="$QWEN4_NO_THINKING" gives a thinking-off request
+            # that sends no sampling field the card's non-thinking profile. Off by default: on
+            # the omp lane it repeats tool calls more, not less (the presence penalty counts one
+            # reply's tokens, the loops run across turns; evals/swebench/runs/qwen4-nothink-*).
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
             # <think>, </think>, <tool_call> and </tool_call> are special tokens in
             # this tokenizer; patch 078 keeps them in the decoded text for the parsers.

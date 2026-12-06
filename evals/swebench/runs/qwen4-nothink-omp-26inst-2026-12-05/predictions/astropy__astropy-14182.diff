@@ -1,0 +1,33 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..5148281cd 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,25 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
++    def __init__(self, delimiter_pad=None, bookend=False, header_rows=None):
++        super().__init__(delimiter_pad=delimiter_pad, bookend=bookend, header_rows=header_rows)
+ 
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
++        # The base class returns a list of lines where the first line is the
++        # column names and subsequent lines are the data.  For RST we need to
++        # wrap this in a border of '=' characters.
++        #
++        # If there are multiple header rows, they all appear before the first
++        # position line.  The position line itself is always written by
++        # FixedWidthData.write() after the header rows.
++        if self.data.header.position_line is not None:
++            # Find the first occurrence of the position line (the '=' line).
++            pos_line_idx = next(
++                i for i, line in enumerate(lines) if set(line.strip()) == {"="}
++            )
++            # Insert the top border before the first header row.
++            lines.insert(pos_line_idx, lines[pos_line_idx])
++            # Insert the bottom border after the last data row.
++            lines.append(lines[pos_line_idx])
+         return lines

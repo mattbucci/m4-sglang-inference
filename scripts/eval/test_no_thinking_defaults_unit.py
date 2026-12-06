@@ -14,7 +14,7 @@ requests that turn thinking off. No server, no model.
   4. Fields: a request sending none takes the profile, then the generation config; one
      sending temperature 0 (a gate) keeps the generation config and no penalty; a
      thinking request keeps the generation config and no penalty.
-  5. Launcher: the qwen4 preset passes the card's profile and it parses.
+  5. Launcher: the card's profile parses; the qwen4 preset documents it as opt-in.
 
   python scripts/eval/test_no_thinking_defaults_unit.py
 """
@@ -117,7 +117,9 @@ launch = open(os.path.join(REPO, "scripts/launch.sh")).read()
 m = re.search(r"^QWEN4_NO_THINKING='([^']+)'", launch, re.M)
 check("launch.sh defines the qwen4 card's profile", bool(m) and json.loads(m.group(1)) == CARD, m and m.group(1))
 block = re.search(r"^        qwen4\)\n(.*?)^            ;;", launch, re.M | re.S)
-check("the qwen4 preset sets it", bool(block) and "SAMPLING_NO_THINKING=" in block.group(1))
+check("the qwen4 preset leaves it opt-in (documented, not set)",
+      bool(block) and 'SAMPLING_NO_THINKING="$QWEN4_NO_THINKING"' in block.group(1)
+      and not re.search(r"^\s*SAMPLING_NO_THINKING=", block.group(1), re.M))
 check("the launcher passes the argument", '--sampling-defaults-no-thinking "$SAMPLING_NO_THINKING"' in launch)
 
 print(f"\n{count - len(fails)}/{count} passed")
