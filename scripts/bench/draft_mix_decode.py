@@ -7,8 +7,12 @@ prose, three code), each decoded for --tokens tokens with ignore_eos, once
 greedy and once with no sampling fields (the checkpoint's generation config,
 as an agent harness sends). Reports tokens over decode time per mode and
 class; decode time excludes the first token. Run once per server arm.
+--mode NAME='<JSON>' adds a mode sending those sampling fields (a card's
+non-thinking profile, a penalty).
 
   python scripts/bench/draft_mix_decode.py --tag k4 --out out.json
+  python scripts/bench/draft_mix_decode.py --tag k4 --out out.json \
+      --mode 'nothink={"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}'
 """
 import argparse
 import json
@@ -29,12 +33,13 @@ PROMPTS = {
 }
 
 
-def run(base, model, prompt, tokens, greedy):
+def run(base, model, prompt, tokens, greedy, fields=None):
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": tokens,
             "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False}}
     if greedy:
         body["temperature"] = 0
+    body.update(fields or {})
     req = urllib.request.Request(f"{base}/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     first = usage = None
@@ -58,18 +63,21 @@ def main():
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--mode", action="append", default=[], help="NAME='<JSON sampling fields>'")
+    ap.add_argument("--only-modes", action="store_true", help="run the --mode modes alone")
     a = ap.parse_args()
+    extra = dict((m.split("=", 1)[0], json.loads(m.split("=", 1)[1])) for m in a.mode)
     base = f"http://127.0.0.1:{a.port}"
     with urllib.request.urlopen(f"{base}/v1/models", timeout=30) as r:
         model = json.load(r)["data"][0]["id"]
     run(base, model, "Say hello.", 8, True)  # warm the kernels
     out = {"tag": a.tag, "model": model, "tokens": a.tokens, "repeats": a.repeats, "cells": {}}
-    for mode in ("greedy", "defaults"):
+    for mode in (() if a.only_modes else ("greedy", "defaults")) + tuple(extra):
         for kind, prompts in PROMPTS.items():
             n = t = 0.0
             for _ in range(a.repeats):
                 for prompt in prompts:
-                    dn, dt = run(base, model, prompt, a.tokens, mode == "greedy")
+                    dn, dt = run(base, model, prompt, a.tokens, mode == "greedy", extra.get(mode))
                     n, t = n + dn, t + dt
             out["cells"][f"{mode}/{kind}"] = round(n / t, 2)
             print(a.tag, mode, kind, round(n / t, 2), flush=True)

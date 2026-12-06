@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index 3bdc16621c..057f87b911 100644
+index cafc006998..32cf4ea09c 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
-@@ -1234,11 +1234,30 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -1237,11 +1237,31 @@ class OpenAIServingChat(OpenAIServingBase):
              prompt = processed_messages.prompt
              if prompt is None and isinstance(processed_messages.prompt_ids, list):
                  prompt = self.tokenizer_manager.tokenizer.decode(processed_messages.prompt_ids)
@@ -20,6 +20,7 @@ index 3bdc16621c..057f87b911 100644
 +        bos = getattr(tokenizer, "bos_token", None)
 +        if (
 +            not isinstance(prompt, str)
++            or not isinstance(bos, str)
 +            or not bos
 +            or not self._tokenizer_auto_adds_specials
 +            or not prompt.startswith(bos)

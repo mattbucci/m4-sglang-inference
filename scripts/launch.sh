@@ -31,6 +31,11 @@
 # request fields a client leaves unset; a checkpoint that ships the file
 # keeps its own. SAMPLING_FALLBACK= (empty) leaves the OpenAI defaults.
 #
+# SAMPLING_NO_THINKING: JSON sampling defaults for a chat request that turns
+# thinking off and sends no sampling field (patch 084), in place of the
+# generation config; for a card whose non-thinking profile differs (qwen4).
+# SAMPLING_NO_THINKING= (empty) leaves the generation config.
+#
 # TEMPLATE_KWARGS: JSON chat-template kwargs the server applies to every request
 # (--default-chat-template-kwargs); a request's own kwargs win key by key.
 # TEMPLATE_KWARGS= (empty) passes none.
@@ -76,6 +81,8 @@ CHUNKED="${CHUNKED:-4096}"
 # Generation config of the Qwen3 and Qwen3.5 base models (Qwen/Qwen3-32B,
 # Qwen/Qwen3-30B-A3B, Qwen/Qwen3.5-27B), for conversions that dropped it.
 QWEN3_SAMPLING='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}'
+# Qwen4's card: non-thinking profile (its generation config is the thinking one).
+QWEN4_NO_THINKING='{"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5}'
 # Qwen3.6/3.8 templates drop the think block of every assistant turn before the
 # last user message unless this is set, so a new user message (an agent's handoff
 # or a typed follow-up) re-renders the whole agentic history and misses the cache:
@@ -559,6 +566,10 @@ apply_preset() {
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
                 export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
             fi
+            # Patch 084: a thinking-off request that sends no sampling field (omp) takes the
+            # card's non-thinking profile; at the generation config (the thinking profile)
+            # the omp lane repeated tool calls to the cap (evals/swebench/runs/qwen4-omp-*).
+            SAMPLING_NO_THINKING="${SAMPLING_NO_THINKING-$QWEN4_NO_THINKING}"
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
             # <think>, </think>, <tool_call> and </tool_call> are special tokens in
             # this tokenizer; patch 078 keeps them in the decoded text for the parsers.
@@ -778,6 +789,7 @@ CMD=(python3 -m sglang.launch_server
     && CMD+=(--max-mamba-cache-size "$AUX_SLOTS")
 [[ -n "$AUX_PATH_STATES" ]] && CMD+=(--mamba-max-states-per-path "$AUX_PATH_STATES")
 [[ -n "${SAMPLING_FALLBACK:-}" ]] && CMD+=(--sampling-defaults-fallback "$SAMPLING_FALLBACK")
+[[ -n "${SAMPLING_NO_THINKING:-}" ]] && CMD+=(--sampling-defaults-no-thinking "$SAMPLING_NO_THINKING")
 [[ -n "${TEMPLATE_KWARGS:-}" ]] && CMD+=(--default-chat-template-kwargs "$TEMPLATE_KWARGS")
 # Hybrid presets keep the pipelined (overlap) decode loop under the radix
 # cache (patch 028): 5-25 % more decode tok/s than the normal loop, with a

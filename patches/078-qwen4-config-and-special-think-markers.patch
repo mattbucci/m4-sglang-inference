@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
-index c3ef4a37d5..3bdc16621c 100644
+index c3ef4a37d5..cafc006998 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
-@@ -416,6 +416,19 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+@@ -416,6 +416,22 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
      return config or None
  
  
@@ -11,7 +11,10 @@ index c3ef4a37d5..3bdc16621c 100644
 +    special tokens, which skip_special_tokens removes before parsing."""
 +    if tokenizer is None or detector is None:
 +        return False
-+    special = set(getattr(tokenizer, "all_special_tokens", None) or ())
++    special = getattr(tokenizer, "all_special_tokens", None)
++    if not isinstance(special, (list, tuple, set, frozenset)):
++        return False
++    special = set(special)
 +    markers = (
 +        getattr(detector, "think_start_token", None),
 +        getattr(detector, "think_end_token", None),
@@ -22,7 +25,7 @@ index c3ef4a37d5..3bdc16621c 100644
  class OpenAIServingChat(OpenAIServingBase):
      """Handler for /v1/chat/completions requests"""
  
-@@ -455,6 +468,11 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -455,6 +471,11 @@ class OpenAIServingChat(OpenAIServingBase):
                      self.reasoning_parser,
                      e,
                  )
@@ -34,7 +37,7 @@ index c3ef4a37d5..3bdc16621c 100644
  
          # Get default sampling parameters from model's generation config
          self.default_sampling_params = (
-@@ -3524,6 +3542,8 @@ class OpenAIServingChat(OpenAIServingBase):
+@@ -3524,6 +3545,8 @@ class OpenAIServingChat(OpenAIServingBase):
          Some reasoning parsers rely on special-token delimiters that would be
          removed during detokenization when ``skip_special_tokens=True``.
          """

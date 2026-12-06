@@ -11,7 +11,8 @@ Metal (small arrays), no server, no model.
      repetition-scaled logit gets its bias added after scaling).
   3. Runner: greedy selection moves off a penalized token; a request without
      penalties is untouched; removing the request drops its rows.
-  4. Lookup decode stays off while a request has penalty rows.
+  4. Lookup decode stays off while a request has penalty rows without a draft spec
+     (the worker adds one, patch 083; test_lookup_penalties_unit.py).
   5. Chain rule: a batch with a penalized request does not chain; min_new_tokens
      stops counting once the output reaches it.
   6. Worker: rows built from each request's output at launch, None for an
@@ -171,7 +172,7 @@ runner._lookup_rows = {"a": object()}
 runner._lookup_decode_start = fake_lookup
 runner.set_request_penalties({"a": (None, mx.ones((4,)))})
 runner.decode_batch_start(["a"])
-check("penalty rows keep lookup decode off", seen.get("plain") is False, seen)
+check("penalty rows without a draft spec keep lookup decode off", seen.get("plain") is False, seen)
 runner.set_request_penalties({"a": None})
 runner.decode_batch_start(["a"])
 check("without them it may run", seen.get("plain") is True, seen)
@@ -198,7 +199,7 @@ fake_worker = SimpleNamespace(_sampling_active=lambda batch: True,
 wbatch = SimpleNamespace(sampling_info=SimpleNamespace(vocab_size=8),
                          reqs=[make_req("p", freq=1.0, output=[2, 2, 5]), make_req("q", output=[1])])
 MlxTpModelWorker._push_penalty_rows(fake_worker, wbatch)
-add, scale = pushed["p"]
+add, scale = pushed["p"][:2]
 check("rows come from the request's output", scale is None and np.array(add).tolist() == [0, 0, -2, 0, 0, -1, 0, 0],
       None if add is None else np.array(add).tolist())
 check("an unpenalized request gets None", "q" in pushed and pushed["q"] is None)

@@ -1,0 +1,147 @@
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index 29ae1be90b..7d2a82bf33 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -152,6 +152,7 @@ POSITIONAL_FIELD_ORDER = (
+     "tool_server",
+     "sampling_defaults",
+     "sampling_defaults_fallback",
++    "sampling_defaults_no_thinking",
+     "asr_max_buffer_seconds",
+     "asr_max_concurrent_sessions",
+     "preferred_sampling_params",
+diff --git a/python/sglang/srt/arg_groups/fields/serving.py b/python/sglang/srt/arg_groups/fields/serving.py
+index ed8c1ed599..3d7c98eea2 100644
+--- a/python/sglang/srt/arg_groups/fields/serving.py
++++ b/python/sglang/srt/arg_groups/fields/serving.py
+@@ -238,6 +238,13 @@ class Serving(msgspec.Struct):
+             type_parser=json.loads,
+         ),
+     ] = None
++    sampling_defaults_no_thinking: A[
++        Optional[str],
++        Arg(
++            help="json-formatted sampling parameters for chat requests that turn thinking off (chat_template_kwargs enable_thinking false, or reasoning_effort none) and send no sampling field: they replace the model's generation config for such a request; a request that sends any sampling field keeps the generation config. For a model card whose non-thinking profile differs from the generation config. Supported keys: temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty.",
++            type_parser=json.loads,
++        ),
++    ] = None
+     asr_max_buffer_seconds: A[
+         int,
+         "Maximum seconds of PCM audio the streaming ASR WebSocket handler will accumulate before closing the session with a buffer_overflow error. Guards against OOM when a client streams audio faster than inference can consume it. Default 60s.",
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 32cf4ea09c..d9ada2e1cd 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -432,16 +432,83 @@ def _think_markers_special(tokenizer: Any, detector: Any) -> bool:
+     return any(m in special for m in markers if m)
+ 
+ 
++_NO_THINKING_SAMPLING_KEYS = (
++    "temperature",
++    "top_p",
++    "top_k",
++    "min_p",
++    "repetition_penalty",
++    "presence_penalty",
++    "frequency_penalty",
++)
++_NO_THINKING_PENALTY_KEYS = ("presence_penalty", "frequency_penalty")
++
++
++def parse_no_thinking_sampling_defaults(value) -> dict:
++    """``--sampling-defaults-no-thinking``: a dict of supported keys, {} when unset."""
++    if value is None:
++        return {}
++    if isinstance(value, str):
++        value = json.loads(value)
++    if not isinstance(value, dict):
++        raise ValueError("--sampling-defaults-no-thinking must be a JSON object")
++    unknown = sorted(set(value) - set(_NO_THINKING_SAMPLING_KEYS))
++    if unknown:
++        raise ValueError(
++            f"--sampling-defaults-no-thinking: unsupported keys {unknown}; "
++            f"supported: {', '.join(_NO_THINKING_SAMPLING_KEYS)}"
++        )
++    return dict(value)
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+     _default_sampling_params_logged = False
++    _no_thinking_logged = False
++    no_thinking_sampling_params: dict = {}
+ 
+     async def handle_request(self, request, raw_request):
+         if self._doc_splitter is not None:
+             return await self._doc_splitter.handle_request(request, raw_request)
+         return await super().handle_request(request, raw_request)
+ 
++    def _no_thinking_defaults(self, request: ChatCompletionRequest) -> dict:
++        """The non-thinking defaults when ``request`` turns thinking off and sends
++        no sampling field, else {}: a request that picks any of them (a gate's
++        temperature 0) keeps the model defaults for the rest."""
++        if not self.no_thinking_sampling_params:
++            return {}
++        if request.model_fields_set & set(_NO_THINKING_SAMPLING_KEYS):
++            return {}
++        kwargs = {
++            **self.default_chat_template_kwargs,
++            **(request.chat_template_kwargs or {}),
++        }
++        if kwargs.get("enable_thinking") is False:
++            return self.no_thinking_sampling_params
++        return {}
++
++    def _request_sampling_params(
++        self, request: ChatCompletionRequest, **kwargs
++    ) -> dict:
++        """request.to_sampling_params over the model defaults, with the
++        non-thinking defaults first when the request turns thinking off."""
++        no_thinking = self._no_thinking_defaults(request)
++        params = request.to_sampling_params(
++            model_generation_config=(
++                {**self.default_sampling_params, **no_thinking}
++                if no_thinking
++                else self.default_sampling_params
++            ),
++            **kwargs,
++        )
++        for key in _NO_THINKING_PENALTY_KEYS:
++            # Penalties default to 0 on the request, not None; none was sent.
++            if key in no_thinking:
++                params[key] = no_thinking[key]
++        return params
++
+     def __init__(
+         self,
+         tokenizer_manager: TokenizerManager,
+@@ -489,6 +556,16 @@ class OpenAIServingChat(OpenAIServingBase):
+                 f"Using default chat sampling params from model generation config: {self.default_sampling_params}",
+             )
+             OpenAIServingChat._default_sampling_params_logged = True
++        # Defaults for requests that turn thinking off (patch 084).
++        self.no_thinking_sampling_params = parse_no_thinking_sampling_defaults(
++            getattr(get_serving(), "sampling_defaults_no_thinking", None)
++        )
++        if self.no_thinking_sampling_params and not OpenAIServingChat._no_thinking_logged:
++            logger.info(
++                "Chat requests with thinking off take default sampling params %s",
++                self.no_thinking_sampling_params,
++            )
++            OpenAIServingChat._no_thinking_logged = True
+ 
+         # Check if the model is a GPT-OSS model
+         self.is_gpt_oss = (
+@@ -1342,9 +1419,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         # Process messages and apply chat template
+         processed_messages = self._process_messages(request, is_multimodal)
+         # Build sampling parameters
+-        sampling_params = request.to_sampling_params(
++        sampling_params = self._request_sampling_params(
++            request,
+             stop=processed_messages.stop,
+-            model_generation_config=self.default_sampling_params,
+             tool_call_constraint=processed_messages.tool_call_constraint,
+             renderer_handles_response_format=(
+                 self._encoding_adapter is not None

@@ -1,0 +1,218 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 64b49f48bb..2e277e029a 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -103,6 +103,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     all_greedy,
+     apply_penalties,
+     compute_logprobs,
++    draft_penalty_rows,
+     lazy_logprob_arrays,
+     sample_tokens,
+     sanitize_logits,
+@@ -3671,16 +3672,46 @@ class MlxModelRunner:
+         with verify_rows():
+             return self._extract_logits(self.model(input_ids, cache=cache))
+ 
++    def _lookup_penalty_ok(self, req_id: str) -> bool:
++        """Lookup decode may run: no penalty rows, or rows with a draft spec."""
++        row = self._req_penalties.get(req_id)
++        return row is None or (len(row) > 2 and row[2] is not None)
++
+     def _lookup_select(
+-        self, *, req_id: str, rows: mx.array, position: int
++        self,
++        *,
++        req_id: str,
++        rows: mx.array,
++        position: int,
++        drafts: Sequence[int] = (),
+     ) -> mx.array:
+         """One token per row, by the request's own selection rule.
+ 
+         Row i is the distribution after ``position + i`` tokens. A sampled
+         request draws every row on its own noise (a seeded one on the noise
+         the ordinary loop has at that position), so the draw of a row whose
+-        draft prefix was kept is a draw of the ordinary loop.
++        draft prefix was kept is a draw of the ordinary loop. A penalized
++        request's row i also counts the first i drafts as output, as the
++        ordinary loop's rows would once it emitted them.
+         """
++        penalty = self._req_penalties.get(req_id)
++        if penalty is not None:
++            # _lookup_penalty_ok let this request in, so the rows carry a spec.
++            for part in (penalty[0], penalty[1]):
++                if part is not None and part.shape[-1] != rows.shape[-1]:
++                    raise RuntimeError(
++                        "Penalty rows do not match the model's vocabulary: "
++                        f"{part.shape[-1]} vs lm_head width {rows.shape[-1]}"
++                    )
++            add, scale = draft_penalty_rows(
++                add=penalty[0],
++                scale=penalty[1],
++                spec=penalty[2],
++                drafts=drafts,
++                rows=rows.shape[0],
++                vocab_size=rows.shape[-1],
++            )
++            rows = apply_penalties(rows.astype(mx.float32), add, scale)
+         params = self._req_sampling[req_id] if self._enable_sampling else None
+         if params is None or params.is_greedy:
+             return mx.argmax(rows, axis=-1)
+@@ -3704,8 +3735,9 @@ class MlxModelRunner:
+         no pending, and the request's stream when the ordinary one-row
+         forward that follows belongs to a lookup request.
+ 
+-        A step of several requests, or one with logit edits, logprobs or a
+-        logits hook, ends lookup decode for its requests.
++        A step of several requests, or one with logit edits, logprobs, a
++        logits hook or a min_new_tokens ban in force, ends lookup decode for
++        its requests.
+         """
+         if len(req_ids) != 1 or not plain_logits:
+             # Sharing a step pauses lookup decode (DSpark keeps its context fed,
+@@ -3789,7 +3821,7 @@ class MlxModelRunner:
+         base = len(inputs) - 1
+         state.replay_row_ct += base
+         lazy_rows = self._lookup_select(
+-            req_id=rid, rows=logits[0, base:, :], position=consumed + base
++            req_id=rid, rows=logits[0, base:, :], position=consumed + base, drafts=drafts
+         )
+         return (
+             MlxPendingDecode(
+@@ -3957,7 +3989,7 @@ class MlxModelRunner:
+                 plain_logits=edit_rows is None
+                 and logprob_spec is None
+                 and logits_hook is None
+-                and not any(rid in self._req_penalties for rid in req_ids),
++                and all(self._lookup_penalty_ok(rid) for rid in req_ids),
+             )
+             if pending is not None:
+                 return pending
+diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+index 08746b79c7..5bfb313185 100644
+--- a/python/sglang/srt/hardware_backend/mlx/sampling.py
++++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
+@@ -31,8 +31,9 @@ Gaps against that backend:
+ from __future__ import annotations
+ 
+ import logging
++from collections import Counter
+ from dataclasses import dataclass
+-from typing import Any, Iterable, Optional, Sequence
++from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+ 
+ import mlx.core as mx
+ import numpy as np
+@@ -205,6 +206,77 @@ def penalty_rows(
+     return add, scale
+ 
+ 
++class DraftPenalty(NamedTuple):
++    """What a verify row needs beyond the request's rows: the penalties and the
++    output's token counts. A request with a min_new_tokens ban in force gets
++    none (its ban lifts at a length a draft may cross)."""
++
++    frequency: float
++    presence: float
++    repetition: float
++    counts: Mapping[int, int]
++
++
++def draft_penalty(
++    *,
++    output_ids: Sequence[int],
++    frequency: float,
++    presence: float,
++    repetition: float,
++    min_new_tokens: int,
++) -> Optional[DraftPenalty]:
++    if min_new_tokens > len(output_ids):
++        return None
++    return DraftPenalty(frequency, presence, repetition, Counter(output_ids))
++
++
++def draft_penalty_rows(
++    *,
++    add: Optional[mx.array],
++    scale: Optional[mx.array],
++    spec: DraftPenalty,
++    drafts: Sequence[int],
++    rows: int,
++    vocab_size: int,
++) -> tuple[Optional[mx.array], Optional[mx.array]]:
++    """[rows, vocab] (additive, scaling) rows for a verify forward.
++
++    Row i is the distribution after the first i drafts: the request's rows with
++    every token those drafts touch rewritten to penalty_rows' value for the
++    output plus them (same float32 arithmetic, so the rows are bit-equal).
++    """
++    freq, pres = np.float32(spec.frequency), np.float32(spec.presence)
++    additive = spec.frequency != 0.0 or spec.presence != 0.0
++    add_r, add_t, add_v, rep_r, rep_t = [], [], [], [], []
++    extra: dict[int, int] = {}
++    for i in range(1, rows):
++        t = int(drafts[i - 1])
++        if 0 <= t < vocab_size:
++            extra[t] = extra.get(t, 0) + 1
++        for tok, c in extra.items():
++            n = np.float32(spec.counts.get(tok, 0) + c)
++            if additive:
++                add_r.append(i)
++                add_t.append(tok)
++                add_v.append(-(freq * n + pres * np.float32(1.0)))
++            if spec.repetition != 1.0:
++                rep_r.append(i)
++                rep_t.append(tok)
++    adds = None
++    if add is not None or add_r:
++        base = add if add is not None else mx.zeros((vocab_size,), dtype=mx.float32)
++        adds = mx.repeat(base[None], rows, axis=0)
++        if add_r:
++            adds[mx.array(add_r), mx.array(add_t)] = mx.array(np.array(add_v, dtype=np.float32))
++    scales = None
++    if scale is not None or rep_r:
++        base = scale if scale is not None else mx.ones((vocab_size,), dtype=mx.float32)
++        scales = mx.repeat(base[None], rows, axis=0)
++        if rep_r:
++            scales[mx.array(rep_r), mx.array(rep_t)] = mx.array(spec.repetition, dtype=mx.float32)
++    return adds, scales
++
++
+ def apply_penalties(
+     logits32: mx.array, add: Optional[mx.array], scale: Optional[mx.array]
+ ) -> mx.array:
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index 9b21d47649..12c5cc608e 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     MlxLogprobSpec,
+     MlxStepLogprobs,
+     lazy_logprob_arrays,
++    draft_penalty,
+     penalty_rows,
+     request_penalized,
+     request_stop_ids,
+@@ -441,6 +442,7 @@ class MlxTpModelWorker(TpModelWorker):
+ 
+         Built from the request's output at launch, which is current because
+         penalized batches never chain (scheduler_mixin._mlx_batch_chain_safe).
++        The third part lets lookup decode penalize its verify rows (patch 083).
+         """
+         if not self._sampling_active(batch):
+             return
+@@ -463,6 +465,13 @@ class MlxTpModelWorker(TpModelWorker):
+                     row = (
+                         None if add is None else mx.array(add),
+                         None if scale is None else mx.array(scale),
++                        draft_penalty(
++                            output_ids=req.output_ids,
++                            frequency=sp.frequency_penalty,
++                            presence=sp.presence_penalty,
++                            repetition=sp.repetition_penalty,
++                            min_new_tokens=sp.min_new_tokens,
++                        ),
+                     )
+             rows[req.rid] = row
+         self._mlx_runner.set_request_penalties(rows)
