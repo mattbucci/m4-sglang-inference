@@ -54,6 +54,7 @@ and the ladder set, and the cache-clear switch leaves the output identical. Rece
 |-------|:-------:|:---------------:|:------|
 | MoE 3B-active (Coder-30B, Qwen3-30B-DWQ) | 16 GB | 24 GB | yes, with the recipe above |
 | MoE+DeltaNet (Qwen3.6-35B-A3B) | 17 GB | full-attention layers only | yes (256K validated) |
+| MoE+DeltaNet+sparse attention (Qwen4-35B-A3B, `qwen4`) | 30 GB with the 20B n-gram table, plus the MTP head (1 GB at 8 bits) | 5 GB (10 attention layers × 2 KV heads × 256, 20 KB a token) | to about 200K: 6/6 recall at 187,276 tokens; the 245K rung reaches the OOM guard's 8 GB floor at 204,800 tokens; prefill 495 / 473 tok/s at 60K / 120K (`benchmarks/perf/2026-12-05/qwen4-deep/`) |
 | Flint 40B-A2.5B (oQ8e) | 42 GB | 7.5 GB (14 full layers, 4 KV heads) | 32K preset validated; deeper runs need headroom measured per depth |
 | Dense+VL (Devstral, Qwen3.5-27B) | 14–15 GB | 42 GB | no; the dense attention ceiling applies first |
 | Gemma 4 31B (mxfp4) | 16 GB | 21.5 GB (10 full layers, 4 KV heads × 512; the 50 sliding layers hold 0.8 GB at any depth) | 32K preset validated; the limit is time, not memory: a cold read runs at about 85 tok/s (51 min for 256K) and a prefill chunk holds 32 heads × chunk × context attention scores (about 17 GB at 256K with 1024-token chunks) |

@@ -90,10 +90,10 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `nemotron-30b` | omp | 10/26 | local 1/26 | 126 min |
 | `flint` (oQ8e, bash-only) | omp | 5/26 | local 0/26 | 13 h |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | local 5/26 | 441 min |
+| `qwen4` (MTP head) | omp | 21/26 | local 4/26 (11 capped) | 226 min |
 | `qwen36` | opencode | 26/26 | local 5/26; **Docker 9/26 = 34.6 %** (21 scored) | 87 min |
-| Qwen3.8-27B | opencode | 22/26 | unscored | 9–10 h |
 
-Qwen3.8-27B resolves the most on the local scorer at six times qwen36's wall (1800 s cap against
+Qwen3.8-27B resolves the most locally at six times qwen36's wall (1800 s cap against
 900 s); the scorer cannot build 7–8 of the 26 environments, so local counts are a floor.
 One scaffold lane, omp 18.12.2 (the 3090's pin); harness variants are within noise, so the
 opencode cells stay comparable. The Docker score comes from the 3090 rig's harness. Sealed
