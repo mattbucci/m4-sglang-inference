@@ -30,7 +30,7 @@ Measured tok/s, ceiling, and share. Decode and prefill rungs are the ones the fl
 
 | Preset | Weights read per token | Decode 1K | Decode 32K | Prefill 1K | Prefill 32K |
 |---|---:|---:|---:|---:|---:|
-| qwen36 | 1.67 GB | 99.6 of 144 (69 %) | 65.1 of 104 (63 %) | 857 of 1,519 (56 %) | 563 of 997 (56 %) |
+| qwen36 | 1.67 GB | 99.5 of 144 (69 %) | 65.6 of 104 (63 %) | 857 of 1,519 (56 %) | 563 of 997 (56 %) |
 | coder-30b | 1.71 GB | 88.6 of 134 (66 %) | 33.0 of 49 (67 %) | 981 of 1,285 (76 %) | 333 of 411 (81 %) |
 | qwen3-moe | 1.71 GB | 88.3 of 134 (66 %) | 33.5 of 49 (68 %) | 978 of 1,285 (76 %) | 331 of 411 (80 %) |
 | nemotron-30b | 2.03 GB | 91.8 of 120 (77 %) | 78.8 of 110 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |

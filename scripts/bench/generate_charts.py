@@ -227,6 +227,8 @@ def stream_points(paths, bench_dir=BENCH_DIR):
     for rel in paths:
         receipt = _read_json(os.path.join(bench_dir, rel)) or {}
         for row in receipt.get("summary", []):
+            if row.get("error") or "aggregate_tok_s" not in row:
+                continue  # a stream count the server could not run (one slot: qwen4)
             by_count.setdefault(row["streams"], []).append(row["aggregate_tok_s"])
     return [{"concurrency": count, "tok_per_sec": round(sum(hits) / len(hits), 2)}
             for count, hits in sorted(by_count.items())]
@@ -628,11 +630,13 @@ def make_swebench_chart(out_path=None, bench_dir=BENCH_DIR):
     ax.tick_params(axis="y", length=0)
     ax.set_xlabel(f"instances of {total} (higher is better)")
     ax.set_title("SWE-bench Lite, 26-instance cells: patches written and patches that resolve",
-                 fontsize=13, fontweight="bold", pad=10)
+                 fontsize=13, fontweight="bold", pad=30)
     ax.grid(True, axis="x")
     ax.set_axisbelow(True)
+    # Above the bars, under the title: any spot inside the axes covers a cell's bar or label.
     ax.legend(handles=[Patch(facecolor=color, label=label) for _, label, color in SWEBENCH_SERIES],
-              loc="lower right", framealpha=0.6, edgecolor=EDGE, facecolor=PANEL, fontsize=9)
+              loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=len(SWEBENCH_SERIES), framealpha=0.6,
+              edgecolor=EDGE, facecolor=PANEL, fontsize=9)
     ax.text(0.0, -0.78 / max(len(cells), 1), textwrap.fill(SWEBENCH_NOTE, 150), transform=ax.transAxes,
             va="top", fontsize=8, color=MUTED)
     out_path = out_path or os.path.join(bench_dir, "bakeoff_swebench_lite.png")

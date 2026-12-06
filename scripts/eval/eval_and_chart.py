@@ -550,7 +550,10 @@ def generate_charts():
 
     results = []
     for f in sorted(RESULTS_DIR.glob("*.json")):
-        results.append(json.load(open(f)))
+        r = json.load(open(f))
+        # The directory also holds other receipts (bakeoff-*.json, depth recall): eval runs only.
+        if isinstance(r, dict) and "tag" in r and "mmlu" in r:
+            results.append(r)
     if not results:
         print("No results found. Run evals first.")
         return

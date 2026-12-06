@@ -12,7 +12,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 - **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 72.7 tok/s
   at 1K with its MTP head (53.1 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
-  model: 99.6 / 80.5 / 65.1, codegen, vision and video STRONG, thinking VERIFIED.
+  model: 99.5 / 80.3 / 65.6, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**: qwen36 engages 26/26 sealed instances and resolves 9/26 = 34.6 % on the
@@ -34,13 +34,13 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 | Preset | Checkpoint (mlx-community) | Type | Wts | tok/s @1K / 8K / 32K | TTFT @32K | Context |
 |--------|---------------------------|------|:---:|:--------------------:|:---------:|:--------|
-| `qwen36` | `Qwen3.6-35B-A3B-4bit` | MoE+DeltaNet+VL | 17 GB | 99.6 / 80.5 / 65.1 | 58 s | **256K validated** |
+| `qwen36` | `Qwen3.6-35B-A3B-4bit` | MoE+DeltaNet+VL | 17 GB | 99.5 / 80.3 / 65.6 | 58 s | **256K validated** |
 | `coder-30b` | `Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ` | MoE (3B active) | 16 GB | 88.6 / 57.7 / 33.0 | 98 s | 32K measured, 256K label |
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 88.3 / 57.5 / 33.5 | 99 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.9 / 55.6 / 42.7¶ | 84 s | 32K measured, 131K served |
-| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 53.1 / 46.1 / 43.6‖ | 51 s | 32K preset |
+| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 63.0 / 59.7 / 59.7 | 55 s | 32K preset, 187K recall |
 | `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 69.3 / 64.7 / 52.5‖ | 65 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 26.8 / 25.9 / 23.4 | 100 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.1 / 15.1 / 11.9 | 282 s | 32K measured |
@@ -56,8 +56,8 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 § Display awake. ¶ DSpark on (patches 046-047, the preset default); without the draft
 29.9 / 28.2 / 25.5. The instrument's random-token prompts draft unusually well; on repo text, 256 greedy
 tokens read 30.6 → 42.3 tok/s at 1K and 16.9 → 20.8 at 131K (`benchmarks/dspark/`).
-‖ Without the draft; these launches draft by default (patches 065-067, 081). At 1K / deep:
-Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, qwen4 72.7 / 59.7, gemma4 80 at 1K (`benchmarks/perf/`).
+‖ Without the draft; these launches draft by default (patches 065-067). At 1K / deep:
+Qwen3.8-27B 26.2 / 22.4, Qwen3.6-27B 26.7 / 25.9, gemma4-31b 24.6 / 16.3, gemma4 80 at 1K (`benchmarks/perf/`).
 **DeltaNet and Mamba2 hold decode flat at depth** (85–88 % of short-context speed at 32K)
 while Qwen3's full attention halves or worse. Flint checkpoints and the published M4 Pro engine
 targets: [docs/flint.md](docs/flint.md).
