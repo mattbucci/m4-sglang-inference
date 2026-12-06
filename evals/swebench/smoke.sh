@@ -50,6 +50,9 @@
 #                    tool schema on the request side (default 1 for
 #                    PRESET=flint, 0 otherwise); omp runs calls without `i`,
 #                    so this replaces both response-side repairs for Flint
+#   SAMPLING_DEFAULTS='<JSON>'
+#                    sampling fields the proxy sets on requests that send none
+#                    (omp sends none); e.g. a card's non-thinking profile
 #   PROXY_UPSTREAM   where the harness proxy forwards (default: the server);
 #                    point it at a recording proxy to capture every request
 #   DISABLE_TOOLS    comma-separated scaffold tools to switch off for the run
@@ -106,6 +109,7 @@ BACKFILL_BASH_DESCRIPTION="${BACKFILL_BASH_DESCRIPTION:-0}"
 BACKFILL_INTENT="${BACKFILL_INTENT:-0}"
 REMAP_INTENT="${REMAP_INTENT:-0}"
 if [ "$PRESET" = flint ]; then INTENT_LAST="${INTENT_LAST:-1}"; else INTENT_LAST="${INTENT_LAST:-0}"; fi
+SAMPLING_DEFAULTS="${SAMPLING_DEFAULTS:-}"
 DISABLE_TOOLS="${DISABLE_TOOLS:-}"
 PROMPT_STYLE="${PROMPT_STYLE:-default}"
 
@@ -191,7 +195,7 @@ if [ "$NO_THINKING_PROXY" = "1" ]; then
     upstream_url="${PROXY_UPSTREAM:-http://127.0.0.1:$PORT}"
     PORT="$PROXY_PORT" UPSTREAM="$upstream_url" \
         BACKFILL_BASH_DESCRIPTION="$BACKFILL_BASH_DESCRIPTION" BACKFILL_INTENT="$BACKFILL_INTENT" \
-        REMAP_INTENT="$REMAP_INTENT" INTENT_LAST="$INTENT_LAST" \
+        REMAP_INTENT="$REMAP_INTENT" INTENT_LAST="$INTENT_LAST" SAMPLING_DEFAULTS="$SAMPLING_DEFAULTS" \
         nohup python3 "$SWE_SCRIPT_DIR/no_thinking_proxy.py" > "$OUT/proxy.log" 2>&1 &
     PROXY_PID=$!
     disown

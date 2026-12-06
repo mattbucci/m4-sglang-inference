@@ -48,6 +48,8 @@ CELLS = [
      "run": "runs/inkling2-loopcd-26inst-omp-2026-11-29", "wall_min": 475},
     {"key": "inkling2-loopcd-hidden-omp", "label": "Inkling-2-Mini + LoopCD-Hidden, omp", "preset": "inkling2",
      "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479},
+    {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
+     "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226},
 ]
 
 

@@ -1,0 +1,38 @@
+diff --git a/requests/sessions.py b/requests/sessions.py
+index 425db22..702b707 100644
+--- a/requests/sessions.py
++++ b/requests/sessions.py
+@@ -85,6 +85,11 @@ class SessionRedirectMixin(object):
+                           verify=True, cert=None, proxies=None):
+         """Receives a Response. Returns a generator of Responses."""
+ 
++        method = req.method
++        body = req.body
++        headers = req.headers
++        url = req.url
++
+         i = 0
+ 
+         while resp.is_redirect:
+@@ -99,7 +104,6 @@ class SessionRedirectMixin(object):
+             resp.close()
+ 
+             url = resp.headers['location']
+-            method = req.method
+ 
+             # Handle redirection without scheme (see: RFC 1808 Section 4)
+             if url.startswith('//'):
+@@ -180,6 +184,13 @@ class SessionRedirectMixin(object):
+ 
+             extract_cookies_to_jar(self.cookies, prepared_request, resp.raw)
+ 
++            # Update the tracked variables from the prepared request
++            method = prepared_request.method
++            body = prepared_request.body
++            headers = prepared_request.headers
++            url = prepared_request.url
++
++
+             i += 1
+             yield resp
+ 

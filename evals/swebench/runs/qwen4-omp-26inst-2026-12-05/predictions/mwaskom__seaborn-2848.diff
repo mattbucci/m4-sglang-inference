@@ -1,0 +1,24 @@
+diff --git a/seaborn/axisgrid.py b/seaborn/axisgrid.py
+index 8526f44..f920aa4 100644
+--- a/seaborn/axisgrid.py
++++ b/seaborn/axisgrid.py
+@@ -1283,7 +1283,18 @@ class PairGrid(Grid):
+                 # Filter NA from the list of unique hue names
+                 hue_names = list(filter(pd.notnull, hue_names))
+             self.hue_names = hue_names
+-            self.hue_vals = data[hue]
++
++            # Filter the data to only include rows with hue values in hue_order
++            if hue_order is not None:
++                # Create a mask for rows where the hue value is in hue_order
++                hue_mask = data[hue].isin(hue_order)
++                # Filter the data to only include these rows
++                self.data = data[hue_mask].copy()
++                # Update hue_vals to match the filtered data
++                self.hue_vals = self.data[hue]
++            else:
++                self.hue_vals = data[hue]
++
+ 
+         # Additional dict of kwarg -> list of values for mapping the hue var
+         self.hue_kws = hue_kws if hue_kws is not None else {}

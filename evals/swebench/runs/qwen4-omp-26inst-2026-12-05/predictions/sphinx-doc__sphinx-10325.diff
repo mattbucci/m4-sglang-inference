@@ -1,0 +1,106 @@
+diff --git a/doc/usage/extensions/autodoc.rst b/doc/usage/extensions/autodoc.rst
+index e3d551dd4..e89788026 100644
+--- a/doc/usage/extensions/autodoc.rst
++++ b/doc/usage/extensions/autodoc.rst
+@@ -252,15 +252,25 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+      This can be combined with ``undoc-members`` to document *all* available
+      members of the class or module.
+ 
+-     It can take an ancestor class not to document inherited members from it.
+-     By default, members of ``object`` class are not documented.  To show them
+-     all, give ``None`` to the option.
++     It can take a comma-separated list of ancestor class names.  Members inherited
++     from those classes will not be documented.  By default, members of the
++     ``object`` class are not documented.  To show them all, give ``None`` to the
++     option.
+ 
+      For example; If your class ``Foo`` is derived from ``list`` class and
+      you don't want to document ``list.__len__()``, you should specify a
+      option ``:inherited-members: list`` to avoid special members of list
+      class.
+ 
++     You can give multiple ancestor class names separated by commas.  Members
++     inherited from any of those classes will not be documented.  For example:
++
++     .. code-block:: rst
++
++        .. autoclass:: Foo
++           :members:
++           :inherited-members: bar, baz
++
+      Another example; If your class Foo has ``__str__`` special method and
+      autodoc directive has both ``inherited-members`` and ``special-members``,
+      ``__str__`` will be documented as in the past, but other special method
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..f5f1d4c7a 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -109,10 +109,12 @@ def exclude_members_option(arg: Any) -> Union[object, Set[str]]:
+     return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+-def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
++def inherited_members_option(arg: Any) -> Union[object, List[str]]:
+     """Used to convert the :members: option to auto directives."""
+     if arg in (None, True):
+-        return 'object'
++        return []
++    elif isinstance(arg, str):
++        return [x.strip() for x in arg.split(',') if x.strip()]
+     else:
+         return arg
+ 
+@@ -636,6 +638,23 @@ class Documenter:
+             for line, src in zip(more_content.data, more_content.items):
+                 self.add_line(line, src[0], src[1])
+ 
++    def _is_inherited_member(self, name: str, obj: Any) -> bool:
++        """Check whether *name* is inherited from a class in *self.options.inherited_members*."""
++        if not self.options.inherited_members:
++            return False
++        if inspect.isclass(self.object):
++            for cls in self.object.__mro__:
++                if cls.__name__ in self.options.inherited_members and cls != self.object:
++                    # member is inherited from a specified ancestor class
++                    return True
++                elif name in cls.__dict__:
++                    return False
++                elif name in self.get_attr(cls, '__annotations__', {}):
++                    return False
++                elif isinstance(obj, ObjectMember) and obj.class_ is cls:
++                    return False
++        return False
++
+     def get_object_members(self, want_all: bool) -> Tuple[bool, ObjectMembers]:
+         """Return `(members_check_module, members)` where `members` is a
+         list of `(membername, member)` pairs of the members of *self.object*.
+@@ -680,19 +699,7 @@ class Documenter:
+         ``autodoc-skip-member`` event.
+         """
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+-            if inspect.isclass(self.object):
+-                for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
+-                        # given member is a member of specified *super class*
+-                        return True
+-                    elif name in cls.__dict__:
+-                        return False
+-                    elif name in self.get_attr(cls, '__annotations__', {}):
+-                        return False
+-                    elif isinstance(obj, ObjectMember) and obj.class_ is cls:
+-                        return False
+-
+-            return False
++            return self._is_inherited_member(name, obj)
+ 
+         ret = []
+ 
+@@ -829,7 +836,7 @@ class Documenter:
+             self.env.temp_data['autodoc:class'] = self.objpath[0]
+ 
+         want_all = (all_members or
+-                    self.options.inherited_members or
++                    bool(self.options.inherited_members) or
+                     self.options.members is ALL)
+         # find out which members are documentable
+         members_check_module, members = self.get_object_members(want_all)

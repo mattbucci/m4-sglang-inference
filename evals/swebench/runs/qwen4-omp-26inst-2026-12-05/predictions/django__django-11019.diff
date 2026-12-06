@@ -1,0 +1,207 @@
+diff --git a/django/forms/widgets.py b/django/forms/widgets.py
+index 02aa32b207..49a75278cf 100644
+--- a/django/forms/widgets.py
++++ b/django/forms/widgets.py
+@@ -59,22 +59,189 @@ class Media:
+ 
+     @property
+     def _css(self):
+-        css = self._css_lists[0]
+-        # filter(None, ...) avoids calling merge with empty dicts.
+-        for obj in filter(None, self._css_lists[1:]):
+-            css = {
+-                medium: self.merge(css.get(medium, []), obj.get(medium, []))
+-                for medium in css.keys() | obj.keys()
+-            }
+-        return css
++        """
++        Merge all CSS dicts while respecting ordering constraints from each.
++        """
++        if not self._css_lists:
++            return {}
++        
++        # Collect all unique mediums
++        all_mediums = set()
++        for lists in self._css_lists:
++            all_mediums.update(lists.keys())
++        
++        result = {}
++        for medium in all_mediums:
++            # Collect all files for this medium
++            files = []
++            seen = set()
++            for lists in self._css_lists:
++                if medium in lists:
++                    for file in lists[medium]:
++                        if file not in seen:
++                            files.append(file)
++                            seen.add(file)
++            
++            # Build "must come after" relationships
++            from collections import defaultdict
++            must_come_after = defaultdict(set)
++            
++            for lists in self._css_lists:
++                if medium in lists:
++                    lst = lists[medium]
++                    for i in range(len(lst)):
++                        for j in range(i + 1, len(lst)):
++                            a, b = lst[i], lst[j]
++                            must_come_after[b].add(a)
++            
++            # Find an ordering that satisfies all constraints
++            merged = []
++            remaining = set(files)
++            
++            while remaining:
++                # Find an item with no unsatisfied dependencies
++                placed = False
++                for file in files:  # Preserve original order
++                    if file in remaining:
++                        # Check if all files that must come before this file are already placed
++                        can_place = True
++                        for dep in must_come_after.get(file, set()):
++                            if dep in remaining:
++                                can_place = False
++                                break
++                        if can_place:
++                            merged.append(file)
++                            remaining.remove(file)
++                            placed = True
++                            break
++                
++                if not placed:
++                    # Cycle detected - just add remaining files in order
++                    merged.extend([file for file in files if file in remaining])
++                    break
++            
++            result[medium] = merged
++        
++        return result
+ 
+     @property
+     def _js(self):
+-        js = self._js_lists[0]
+-        # filter(None, ...) avoids calling merge() with empty lists.
+-        for obj in filter(None, self._js_lists[1:]):
+-            js = self.merge(js, obj)
+-        return js
++        """
++        Merge all JS lists while respecting ordering constraints from each.
++        """
++        if not self._js_lists:
++            return []
++        
++        # Build "must come after" relationships from all lists
++        from collections import defaultdict
++        must_come_after = defaultdict(set)
++        
++        for lst in self._js_lists:
++            for i in range(len(lst)):
++                for j in range(i + 1, len(lst)):
++                    a, b = lst[i], lst[j]
++                    must_come_after[b].add(a)
++        
++        # Get all unique items in order of first appearance
++        items = []
++        seen = set()
++        for lst in self._js_lists:
++            for item in lst:
++                if item not in seen:
++                    items.append(item)
++                    seen.add(item)
++        
++        # Find an ordering that satisfies all constraints
++        result = []
++        remaining = set(items)
++        
++        while remaining:
++            # Find an item with no unsatisfied dependencies
++            placed = False
++            for item in items:  # Preserve original order
++                if item in remaining:
++                    # Check if all items that must come before this item are already placed
++                    can_place = True
++                    for dep in must_come_after.get(item, set()):
++                        if dep in remaining:
++                            can_place = False
++                            break
++                    if can_place:
++                        result.append(item)
++                        remaining.remove(item)
++                        placed = True
++                        break
++            
++            if not placed:
++                # Cycle detected - just add remaining items in order
++                result.extend([item for item in items if item in remaining])
++                break
++        
++        return result
++
++
++
++    @staticmethod
++    def _merge_lists(list_1, list_2):
++        """
++        Merge two lists while respecting ordering constraints from both.
++        
++        For each list, if item A appears before item B, then A must come before B
++        in the final result.
++        """
++        if not list_1:
++            return list(list_2)
++        if not list_2:
++            return list(list_1)
++        
++        # Build "must come after" relationships from both lists
++        from collections import defaultdict
++        must_come_after = defaultdict(set)
++        
++        for lst in [list_1, list_2]:
++            for i in range(len(lst)):
++                for j in range(i + 1, len(lst)):
++                    a, b = lst[i], lst[j]
++                    must_come_after[b].add(a)
++        
++        # Get all unique items in order of first appearance
++        items = []
++        seen = set()
++        for lst in [list_1, list_2]:
++            for item in lst:
++                if item not in seen:
++                    items.append(item)
++                    seen.add(item)
++        
++        # Find an ordering that satisfies all constraints
++        result = []
++        remaining = set(items)
++        
++        while remaining:
++            # Find an item with no unsatisfied dependencies
++            placed = False
++            for item in items:  # Preserve original order
++                if item in remaining:
++                    # Check if all items that must come before this item are already placed
++                    can_place = True
++                    for dep in must_come_after.get(item, set()):
++                        if dep in remaining:
++                            can_place = False
++                            break
++                    if can_place:
++                        result.append(item)
++                        remaining.remove(item)
++                        placed = True
++                        break
++            
++            if not placed:
++                # Cycle detected - just add remaining items in order
++                result.extend([item for item in items if item in remaining])
++                break
++        
++        return result
++
++
+ 
+     def render(self):
+         return mark_safe('\n'.join(chain.from_iterable(getattr(self, 'render_' + name)() for name in MEDIA_TYPES)))

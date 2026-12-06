@@ -66,6 +66,12 @@ INTENT_LAST = os.environ.get("INTENT_LAST", "0") == "1"
 TRAILING_KEYS = ("i", "description", "intent", "explanation", "reason", "summary")
 OMP_PAYLOAD_KEY = {"edit": "input", "bash": "command", "eval": "code", "grep": "pattern", "read": "path"}
 INTENT_MAX = 200
+# SAMPLING_DEFAULTS='<JSON>': sampling fields set on every chat request that does
+# not send them itself (omp sends none, so the server's generation config
+# applies). For a model card whose non-thinking profile differs from the
+# generation config, which is the thinking profile: Qwen4 recommends
+# temperature 0.7 / top-p 0.8 / top-k 20 / presence penalty 1.5 with thinking off.
+SAMPLING_DEFAULTS = json.loads(os.environ.get("SAMPLING_DEFAULTS") or "{}")
 BACKFILL_TOOLS = {"bash"}
 INTENT_SOURCES = ("command", "path", "pattern", "input", "code", "op", "content")
 
@@ -288,6 +294,8 @@ def _inject_no_thinking(body_bytes: bytes) -> bytes:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         ctk["enable_thinking"] = False
+    for key, value in SAMPLING_DEFAULTS.items():
+        payload.setdefault(key, value)
     if INTENT_LAST:
         for tool in payload.get("tools") or []:
             fn = tool.get("function") if isinstance(tool, dict) else None
@@ -373,6 +381,8 @@ def main() -> int:
         print("  backfills omp's required `i` (intent) argument on tool calls that omit it", file=sys.stderr)
     if REMAP_INTENT:
         print("  moves a payload sent as `i` to the tool's own argument and clamps `i` to 200 chars", file=sys.stderr)
+    if SAMPLING_DEFAULTS:
+        print(f"  sets {json.dumps(SAMPLING_DEFAULTS)} on requests that do not send those fields", file=sys.stderr)
     if INTENT_LAST:
         print("  moves `i` and other metadata keys last in every tool schema (request side)", file=sys.stderr)
     web.run_app(app, host="127.0.0.1", port=PORT, access_log=None, print=None)

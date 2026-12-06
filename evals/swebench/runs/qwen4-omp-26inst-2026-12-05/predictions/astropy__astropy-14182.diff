@@ -1,0 +1,42 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..c5339e0b6 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,32 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
++    def __init__(self, header_rows=None):
++        if header_rows is None:
++            header_rows = ["name"]
++        super().__init__(delimiter_pad=None, bookend=False, header_rows=header_rows)
+ 
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
+-        return lines
++        # lines now contains (from FixedWidthData.write):
++        #   [0] header row 0 (name)
++        #   [1] header row 1 (unit), if present
++        #   [2] position line (====)
++        #   [3..] data rows
++
++        # Find the first position line (all "=" characters) and use it as
++        # the top and bottom border. The position line is written after
++        # the header rows, so its index is n_header_rows.
++        n_header_rows = len(getattr(self.data, "header_rows", ["name"]))
++        position_line = lines[n_header_rows]
++
++        # Build the final output:
++        # [position line] + [header rows] + [position line] + [data rows] + [position line]
++        result = []
++        result.append(position_line)  # opening border
++        result.extend(lines[0:n_header_rows])  # header rows
++        result.append(position_line)  # middle border
++        result.extend(lines[n_header_rows + 1:])  # data rows
++        result.append(position_line)  # closing border
++
++        return result
+\ No newline at end of file

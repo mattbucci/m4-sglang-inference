@@ -32,6 +32,10 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   (`runs/qwopus38-coder-flash-26inst-omp-2026-11-30/`, 23/26 non-empty, local scorer 4/26,
   model name `sglang/qwopus38-coder-flash`); awaiting Docker scoring.
 
+- `qwen4-omp-26inst-predictions.jsonl` — the same 26 instances on the production preset `qwen4`
+  under omp (`runs/qwen4-omp-26inst-2026-12-05/`, 21/26 non-empty, local scorer 4/26, model name
+  `sglang/qwen4-omp`); awaiting Docker scoring.
+
 - `inkling2-omp-26inst-predictions.jsonl` — the same 26 instances on Inkling-2-Mini under omp
   (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
   5/26, model name `sglang/inkling2`; awaiting Docker scoring on the 3090.
