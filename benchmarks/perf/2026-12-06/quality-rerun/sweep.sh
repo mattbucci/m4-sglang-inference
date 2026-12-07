@@ -18,7 +18,7 @@ SPECS=(
   "qwen36|qwen36|Qwen3.6-35B-A3B|--no-thinking|"
   "qwen38|qwen36-27b|Qwen3.8-27B|--no-thinking|MODEL=mlx-community/Qwen3.8-27B-4bit"
   "qwen36-27b|qwen36-27b|Qwen3.6-27B|--no-thinking|"
-  "qwopus38|qwen36-27b|Qwopus3.8-27B-Coder-Flash|--no-thinking|MODEL=$HOME/AI/models/Qwopus3.8-27B-Coder-Flash-4bit-inhouse"
+  "qwopus38|qwen36-27b|Qwopus3.8-27B-Coder-Flash|--no-thinking|MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit"
   "qwen4-mtp|qwen4|Qwen4-35B-A3B-mtp|--no-thinking|"
   "coder-30b|coder-30b|Coder-30B-DWQ||"
   "qwen3-moe|qwen3-moe|Qwen3-30B-A3B-DWQ|--no-thinking|"

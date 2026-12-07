@@ -109,14 +109,14 @@ harness, per-cell notes and the model ranking: [docs/agentic.md](docs/agentic.md
 | `qwen36-27b` + Qwopus3.8-27B-Coder-Flash | 84 | 90 | 40.0 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
 | `coder-30b` | 84 | 100 | 32.0 | 100 | **STRONG** | n/a | n/a | validate gate |
 | `qwen3-moe` | 85 | 75 | 29.7 | 100 | **STRONG** | n/a | n/a | validate gate |
-| `flint` (oQ8e) | 76 | 75 | 5.1 | 100 | **STRONG** | n/a | n/a | **VERIFIED** |
-| `nemotron-30b` | 80 | 10 | 13.1 | 100 | **STRONG** | n/a | n/a | **VERIFIED** |
+| `flint` (oQ8e) | 81 | 75 | 13.7 | 100 | **STRONG** | n/a | n/a | **VERIFIED** |
+| `nemotron-30b` | 86 | 95 | 20.0 | 100 | **STRONG** | n/a | n/a | **VERIFIED** |
 | `qwen35` | 90 | 100 | 53/125 | 100 | **STRONG** | **STRONG** | PARTIAL | **VERIFIED** |
 | `qwen35-9b-8bit` | 81 | 80 | 52/150 | 100 | **STRONG** | **STRONG** | **STRONG** | validate gate |
 | `qwen3-32b` | 90 | 95 | 33.1 | 100 | **STRONG** | n/a | n/a | validate gate |
 | `devstral` | 71 | 55 | 34.3 | 100 | **STRONG** | **STRONG** | PARTIAL | n/a |
 
-Percent; MMLU 100 questions, HumanEval 20 tasks, LAB-Bench 7 categories x 25, needle to 16K
+MMLU 100 questions, HumanEval 20 tasks (nemotron: chat), LAB-Bench 7 categories x 25, needle to 16K
 (`benchmarks/quality/`). Probes run with the radix cache on (`benchmarks/quality/probe-trio/`).
 Checkpoint audits and the in-house 4-bit builds:
 [docs/quality.md](docs/quality.md).
