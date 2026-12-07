@@ -1,0 +1,27 @@
+diff --git a/requests/packages/urllib3/response.py b/requests/packages/urllib3/response.py
+index 7e0d47f..8ab99da 100644
+--- a/requests/packages/urllib3/response.py
++++ b/requests/packages/urllib3/response.py
+@@ -1,9 +1,9 @@
+ import zlib
+ import io
+-from socket import timeout as SocketTimeout
++from socket import error as SocketError, timeout as SocketTimeout
+ 
+ from ._collections import HTTPHeaderDict
+-from .exceptions import ProtocolError, DecodeError, ReadTimeoutError
++from .exceptions import ProtocolError, DecodeError, ReadTimeoutError, ConnectionError
+ from .packages.six import string_types as basestring, binary_type
+ from .connection import HTTPException, BaseSSLError
+ from .util.response import is_fp_closed
+@@ -210,7 +210,9 @@ class HTTPResponse(io.IOBase):
+                 # This includes IncompleteRead.
+                 raise ProtocolError('Connection broken: %r' % e, e)
+ 
+-            self._fp_bytes_read += len(data)
++            except SocketError as e:
++                # Read from socket failed due to connection reset.
++                raise ConnectionError(e, None)
+ 
+             try:
+                 if decode_content and self._decoder:

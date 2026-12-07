@@ -1,0 +1,35 @@
+diff --git a/test_reproduce.py b/test_reproduce.py
+new file mode 100644
+index 000000000..24cc5c1d0
+--- /dev/null
++++ b/test_reproduce.py
+@@ -0,0 +1,29 @@
++#!/usr/bin/env python3
++
++from astropy.modeling import models as m
++from astropy.modeling.separable import separability_matrix
++import numpy as np
++
++print("Testing separability matrix issue...")
++
++# Create simple compound model
++cm = m.Linear1D(10) & m.Linear1D(5)
++print("Simple compound model:")
++simple_result = separability_matrix(cm)
++print(simple_result)
++
++# More complex model
++complex_model = m.Pix2Sky_TAN() & m.Linear1D(10) & m.Linear1D(5)
++print("\nComplex model:")
++complex_result = separability_matrix(complex_model)
++print(complex_result)
++
++# Nested model - the problematic case
++print("\nNested model:")
++nested_model = m.Pix2Sky_TAN() & cm
++nested_result = separability_matrix(nested_model)
++print(nested_result)
++
++print("\nExpected: diagonal matrix with True only on diagonal")
++print("Actual nested result:")
++print(nested_result)

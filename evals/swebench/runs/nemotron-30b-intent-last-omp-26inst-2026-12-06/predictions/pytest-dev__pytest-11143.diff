@@ -1,0 +1,72 @@
+diff --git a/src/_pytest/assertion/rewrite.py b/src/_pytest/assertion/rewrite.py
+index 157903faf..8d6fccc62 100644
+--- a/src/_pytest/assertion/rewrite.py
++++ b/src/_pytest/assertion/rewrite.py
+@@ -678,7 +678,7 @@ class AssertionRewriter(ast.NodeVisitor):
+                 and isinstance(item.value, ast.Constant)
+             ):
+                 doc = item.value.value
+-                if self.is_rewrite_disabled(doc):
++                if isinstance(doc, str) and self.is_rewrite_disabled(doc):
+                     return
+                 expect_docstring = False
+             elif (
+diff --git a/test_issue/bare_number.py b/test_issue/bare_number.py
+new file mode 100644
+index 000000000..573541ac9
+--- /dev/null
++++ b/test_issue/bare_number.py
+@@ -0,0 +1 @@
++0
+diff --git a/test_issue/exact_reproduce.py b/test_issue/exact_reproduce.py
+new file mode 100644
+index 000000000..573541ac9
+--- /dev/null
++++ b/test_issue/exact_reproduce.py
+@@ -0,0 +1 @@
++0
+diff --git a/test_issue/test_bug_repro.py b/test_issue/test_bug_repro.py
+new file mode 100644
+index 000000000..5f9232a6e
+--- /dev/null
++++ b/test_issue/test_bug_repro.py
+@@ -0,0 +1,6 @@
++#!/usr/bin/env python
++"""Module docstring."""
++0
++
++def test_example():
++    assert True
+diff --git a/test_issue/test_crash.py b/test_issue/test_crash.py
+new file mode 100644
+index 000000000..573541ac9
+--- /dev/null
++++ b/test_issue/test_crash.py
+@@ -0,0 +1 @@
++0
+diff --git a/test_issue/test_file.py b/test_issue/test_file.py
+new file mode 100644
+index 000000000..573541ac9
+--- /dev/null
++++ b/test_issue/test_file.py
+@@ -0,0 +1 @@
++0
+diff --git a/test_issue/test_pure_number.py b/test_issue/test_pure_number.py
+new file mode 100644
+index 000000000..573541ac9
+--- /dev/null
++++ b/test_issue/test_pure_number.py
+@@ -0,0 +1 @@
++0
+diff --git a/test_issue/test_repro.py b/test_issue/test_repro.py
+new file mode 100644
+index 000000000..e07f74437
+--- /dev/null
++++ b/test_issue/test_repro.py
+@@ -0,0 +1,6 @@
++#!/usr/bin/env python
++"""This is a test module with a docstring."""
++0
++
++def test_something():
++    pass

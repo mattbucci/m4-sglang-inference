@@ -48,7 +48,7 @@
 #                    tool's own argument and clamp `i` to omp's 200 chars
 #   INTENT_LAST=1    move `i` and the other metadata keys last in every omp
 #                    tool schema on the request side (default 1 for
-#                    PRESET=flint, 0 otherwise); omp runs calls without `i`,
+#                    PRESET=flint and nemotron-30b, 0 otherwise); omp runs calls without `i`,
 #                    so this replaces both response-side repairs for Flint
 #   SAMPLING_DEFAULTS='<JSON>'
 #                    sampling fields the proxy sets on requests that send none
@@ -108,7 +108,7 @@ NO_THINKING_PROXY="${NO_THINKING_PROXY:-1}"
 BACKFILL_BASH_DESCRIPTION="${BACKFILL_BASH_DESCRIPTION:-0}"
 BACKFILL_INTENT="${BACKFILL_INTENT:-0}"
 REMAP_INTENT="${REMAP_INTENT:-0}"
-if [ "$PRESET" = flint ]; then INTENT_LAST="${INTENT_LAST:-1}"; else INTENT_LAST="${INTENT_LAST:-0}"; fi
+if [ "$PRESET" = flint ] || [ "$PRESET" = nemotron-30b ]; then INTENT_LAST="${INTENT_LAST:-1}"; else INTENT_LAST="${INTENT_LAST:-0}"; fi
 SAMPLING_DEFAULTS="${SAMPLING_DEFAULTS:-}"
 DISABLE_TOOLS="${DISABLE_TOOLS:-}"
 PROMPT_STYLE="${PROMPT_STYLE:-default}"

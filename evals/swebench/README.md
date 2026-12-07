@@ -58,7 +58,8 @@ tool's own key first and nothing is rewritten after the fact for the model
 to copy into later calls; the 3090 made the same move inside its strict
 tool grammar. On the astropy trio the reorder alone made all 366 calls
 well-formed with 0 omp rejections (omp runs a call that omits `i`), so
-`smoke.sh` sets `INTENT_LAST=1` for `PRESET=flint` and leaves the two
+`smoke.sh` sets `INTENT_LAST=1` for `PRESET=flint` and `nemotron-30b` (which put the
+shell command in `i` on 666 of 1,821 bash calls without it) and leaves the two
 response-side repairs off; all three are passed by `smoke.sh` to the proxy. The
 rationale is the Qwen3.6 agent loop: thinking on, the model's content either
 lands in `reasoning_content` or leaks `</think>` markers into the tool-call

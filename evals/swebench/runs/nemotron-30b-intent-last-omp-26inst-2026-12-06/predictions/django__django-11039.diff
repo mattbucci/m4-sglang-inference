@@ -1,0 +1,54 @@
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000000..4d53de25fe
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,5 @@
++# django__django-11039
++
++This repo is a silver testbed of 2588 stars django 4.2.13 LTS(GitHub Top 0.05% проекта).
++
++The git commit hash is `6195a551fc1cm2789442be990b1e2c4d5a1b3ac0`.
+diff --git a/django/core/management/commands/sqlmigrate.py b/django/core/management/commands/sqlmigrate.py
+index f0b663222a..b51d1739a4 100644
+--- a/django/core/management/commands/sqlmigrate.py
++++ b/django/core/management/commands/sqlmigrate.py
+@@ -56,7 +56,7 @@ class Command(BaseCommand):
+         targets = [(app_label, migration.name)]
+ 
+         # Show begin/end around output only for atomic migrations
+-        self.output_transaction = migration.atomic
++        self.output_transaction = migration.atomic and connection.features.can_rollback_ddl
+ 
+         # Make a plan that represents just the requested migrations and show SQL
+         # for it
+diff --git a/tests/migrations/test_commands.py b/tests/migrations/test_commands.py
+index 0e8fa9fdd1..93e9525b4c 100644
+--- a/tests/migrations/test_commands.py
++++ b/tests/migrations/test_commands.py
+@@ -1592,3 +1592,25 @@ class AppLabelErrorTests(TestCase):
+     def test_squashmigrations_app_name_specified_as_label(self):
+         with self.assertRaisesMessage(CommandError, self.did_you_mean_auth_error):
+             call_command('squashmigrations', 'django.contrib.auth', '0002')
++
++    def test_sqlmigrate_non_atomic_without_rollback(self):
++        """Test that non-atomic migrations aren't wrapped in transactions when DDL can't be rolled back."""
++        from unittest import mock
++        
++        # Mock a connection where can_rollback_ddl is False
++        with mock.patch.object(connection.features, 'can_rollback_ddl', False):
++            response = self.client.get('/sqlmigrate/app/0001_initial/')
++            # The response should not contain BEGIN/COMMIT for non-atomic migrations
++            self.assertNotIn('BEGIN', response.content.decode())
++            self.assertNotIn('COMMIT', response.content.decode())
++
++    def test_sqlmigrate_atomic_with_rollback(self):
++        """Test that atomic migrations with rollback support are wrapped in transactions."""
++        from unittest import mock
++        
++        # Mock a connection where can_rollback_ddl is True
++        with mock.patch.object(connection.features, 'can_rollback_ddl', True):
++            response = self.client.get('/sqlmigrate/app/0001_initial/')
++            # The response should contain BEGIN/COMMIT for atomic migrations
++            self.assertIn('BEGIN', response.content.decode())
++            self.assertIn('COMMIT', response.content.decode())
