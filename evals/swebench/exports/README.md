@@ -34,7 +34,8 @@ predictions.jsonl    ────────►   score_docker.py --predictions
 
 - `qwen4-omp-26inst-predictions.jsonl` — the same 26 instances on the production preset `qwen4`
   under omp (`runs/qwen4-omp-26inst-2026-12-05/`, 21/26 non-empty, local scorer 4/26, model name
-  `sglang/qwen4-omp`); awaiting Docker scoring.
+  `sglang/qwen4-omp`). **Docker 7/26 = 26.9 %** on the 3090 rig (`qwen4-omp-docker-summary.json`;
+  7 resolved, 14 unresolved, 5 empty).
 
 - `inkling2-omp-26inst-predictions.jsonl` — the same 26 instances on Inkling-2-Mini under omp
   (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
@@ -78,6 +79,9 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   `sphinx-doc__sphinx-10451`, `sympy__sympy-11870`.
 - `qwen36-docker-summary.json` — the official Docker verdict from the
   3090 rig (2026-07-19; see Results below).
+- `nemotron-30b-intent-last-omp-26inst-predictions.jsonl` — nemotron-30b under omp with the intent
+  field last (`runs/nemotron-30b-intent-last-omp-26inst-2026-12-06/`, 16/26 non-empty, local 1/26);
+  awaiting Docker scoring.
 
 ## Regenerate
 
