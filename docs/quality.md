@@ -4,20 +4,20 @@
 
 Qwen3 family and Qwen4 run `--no-thinking`; Gemma 4 runs `--humaneval-mode chat`. Rows marked § are
 from the fleet rerun on the current stack (`benchmarks/quality/<tag>.json`, 25 questions per
-LAB-Bench category, 175 in all); the other rows predate it.
+LAB-Bench category, 175 in all); the Nemotron-Omni row predates it.
 
 | Model | MMLU | HumanEval | LAB-Bench | Needle |
 |:------|:----:|:---------:|:---------:|:------:|
 | Gemma 4 31B-it-mxfp4 § | **92%** | 90%‡ | 42.3% | **100%** |
-| Qwen3.5-27B-4bit | **90%** | **100%** | 53/125 (clean cats) | **100%** |
-| Qwen3-32B-4bit-DWQ | **90%** | 95% | 33.1% | 100% |
+| Qwen3.5-27B-4bit § | **90%** | **100%** | 42.9% | **100%** |
+| Qwen3-32B-4bit-DWQ § | **90%** | 95% | 33.1% | 100% |
 | Qwen3.6-27B-4bit § | 89% | **100%** | 35.4% | **100%** |
 | Qwen3.8-27B-4bit § | 86% | 90% | **43.4%** | **100%** |
 | Qwopus3.8-27B-Coder-Flash MLX-4bit (in-house, published) § | 84% | 90% | 40.0% | **100%** |
 | Qwen3-30B-A3B-4bit-DWQ § | 85% | 75% | 29.7% | 100% |
 | Gemma 4 26B-A4B-it-4bit § | 85% | **100%**‡ | 33.1% | 100% |
 | Coder-30B-A3B-4bit-DWQ § | 84% | **100%** | 32.0% | 100% |
-| Qwen3.5-9B-MLX-8bit | 81% | 80% | 52/150 (clean cats) | **100%** |
+| Qwen3.5-9B-MLX-8bit § | 81% | 80% | 42.9% | **100%** |
 | Qwen3.6-35B-A3B-4bit § | 85% | 85% | 32.6% | 100% |
 | Qwen4-35B-A3B-4bit § | 81% | 65% (95%‡) | 31.4% | 33%※ |
 | Looped Qwen4-35B-A3B, T = 2 (patch 082) § | 83% | 85% | 34.9% | 0%※ |
@@ -25,16 +25,15 @@ LAB-Bench category, 175 in all); the other rows predate it.
 | Flint oQ8e § | 81%◊ | 75% | 13.7%◊ | 100% |
 | Nemotron-3-Nano-Omni-30B-A3B-Reasoning-4bit | 82% | 65% | 8.6% | 100% |
 | NVIDIA Nemotron-3-Nano-30B-A3B-4bit § | 86%◊ | 10% (95%‡)¶ | 20.0%◊ | 100% |
-| Devstral-24B-4bit | 71% | 55% | 34.3% | 100% |
+| Devstral-24B-4bit § | 71% | 55% | 34.3% | 100% |
 
 ‡ Chat-mode HumanEval (the reply's fenced function body, graded behind the prompt), not comparable to
 base-completion HE. ※ With thinking off, Qwen4 reads the repeated-filler needle and declines to repeat it as
 a prompt injection (plain at 1K and 4K, looped T = 2 and T = 3 at every length); a haystack of distinct
 sentences is found at every length by all three, and with thinking on plain Qwen4 answers at every length.
 The eval keeps a miss's reply and asks once more with reasoning on (`thinking_retry` in the JSON). Needle
-prompts are the real lengths (about 940, 3,670 and 14,600 tokens) on every § row; the rows without § ran the
-4K and 16K lengths as 2,048-token prompts. "N/M (clean cats)" is a LAB-Bench subset where the server died
-mid-run. ¶ Thinking on; base-completion HumanEval is a mode a reasoning checkpoint does not follow, so the
+prompts are the real lengths (about 940, 3,670 and 14,600 tokens) on every § row; the Nemotron-Omni row
+predates that and ran the 4K and 16K lengths as 2,048-token prompts. ¶ Thinking on; base-completion HumanEval is a mode a reasoning checkpoint does not follow, so the
 chat-mode score is the one to read. ◊ Run with a 4,096-token answer budget (`--mc-max-tokens 4096`): a
 reasoning checkpoint that has not answered by then scores as wrong. Flint left 131 of 175 LAB-Bench
 questions unanswered (24 of the 44 it answered are right) and 10 of 100 MMLU; Nemotron left 99 of 175

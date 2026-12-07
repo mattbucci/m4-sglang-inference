@@ -610,6 +610,12 @@ def run_eval(port, tag, mmlu_n=200, he_n=30, labbench_n=50,
     return results
 
 
+def _current_run(path) -> bool:
+    """A model's current eval run: not a dated receipt or a pre-change snapshot."""
+    import re
+    return not re.search(r"\.hardened-pre|\.pre-patch|-20\d\d-\d\d-\d\d|-v\d+\.\d+\.\d+$", path.stem)
+
+
 def generate_charts():
     try:
         import matplotlib
@@ -623,13 +629,11 @@ def generate_charts():
     for f in sorted(RESULTS_DIR.glob("*.json")):
         r = json.load(open(f))
         # The directory also holds other receipts (bakeoff-*.json, depth recall): eval runs only.
-        if isinstance(r, dict) and "tag" in r and "mmlu" in r:
+        if isinstance(r, dict) and "tag" in r and "mmlu" in r and _current_run(f):
             results.append(r)
     if not results:
         print("No results found. Run evals first.")
         return
-
-    tags = [r["tag"] for r in results]
 
     def get_score(r, path, key):
         d = r
@@ -641,51 +645,53 @@ def generate_charts():
             return None
         return d.get(key)
 
+    def he_score(r):
+        # A reasoning checkpoint's base-completion score is not its coding score: chat mode when run.
+        chat = get_score(r, ["humaneval_chat"], "pass_rate")
+        return chat if chat is not None else get_score(r, ["humaneval"], "pass_rate")
+
+    results.sort(key=lambda r: (get_score(r, ["mmlu"], "accuracy") or 0, r["tag"]))
+    tags = [r["tag"] for r in results]
     mmlu = [get_score(r, ["mmlu"], "accuracy") for r in results]
-    he = [get_score(r, ["humaneval"], "pass_rate") for r in results]
+    he = [he_score(r) for r in results]
     labbench = [get_score(r, ["labbench", "_overall"], "accuracy") for r in results]
     needle = [get_score(r, ["needle"], "score") for r in results]
 
     benchmarks = [
-        ("MMLU (%)", mmlu),
-        ("HumanEval pass@1 (%)", he),
-        ("LAB-Bench (%)", labbench),
-        ("Needle-in-Haystack (%)", needle),
+        ("MMLU, 100 questions", mmlu, "#4da3ff"),
+        ("HumanEval, 20 tasks", he, "#3ddc84"),
+        ("LAB-Bench, 175 questions", labbench, "#ffb347"),
+        ("Needle to 16K", needle, "#c792ea"),
     ]
-    benchmarks = [(t, d) for t, d in benchmarks if any(v is not None for v in d)]
-    n_bench = len(benchmarks)
-
-    fig, axes = plt.subplots(1, n_bench, figsize=(4.5 * n_bench, 5))
-    if n_bench == 1:
-        axes = [axes]
-    fig.suptitle("Quality Comparison (4-bit MLX, M4 Pro)", fontsize=14, fontweight="bold")
-
-    base_colors = ["#2196F3", "#4CAF50", "#FF9800", "#9C27B0", "#F44336",
-                   "#00BCD4", "#795548", "#607D8B", "#E91E63", "#CDDC39"]
-    # Repeat colors if we have more tags than the palette
-    colors = [base_colors[i % len(base_colors)] for i in range(len(tags))]
-    for ax, (title, data) in zip(axes, benchmarks):
+    bg, panel, fg, dim = "#0b0f17", "#151a23", "#d0d4dc", "#8a909c"
+    fig, axes = plt.subplots(1, 4, figsize=(15, 0.42 * len(tags) + 2.2), sharey=True, facecolor=bg)
+    fig.suptitle("Quality evals per model \u00b7 SGLang + MLX on an M4 Pro 64 GB", color=fg,
+                 fontsize=14, fontweight="bold")
+    ys = range(len(tags))
+    for ax, (title, data, color) in zip(axes, benchmarks):
+        ax.set_facecolor(panel)
         vals = [v * 100 if v is not None else 0 for v in data]
-        tested = [v is not None for v in data]
-        bar_colors = [colors[i] if tested[i] else "#E0E0E0" for i in range(len(tags))]
-        bars = ax.bar(range(len(tags)), vals, color=bar_colors)
-        ax.set_title(title, fontsize=11)
-        ax.set_xticks(range(len(tags)))
-        ax.set_xticklabels(tags, rotation=30, ha="right", fontsize=9)
-        ax.set_ylim(0, 110)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        for i, (bar, val) in enumerate(zip(bars, vals)):
-            if tested[i]:
-                ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 1,
-                        f"{val:.0f}%", ha="center", va="bottom", fontsize=10, fontweight="bold")
-            else:
-                ax.text(bar.get_x() + bar.get_width() / 2, 2,
-                        "N/A", ha="center", va="bottom", fontsize=9, color="#999")
-
-    plt.tight_layout()
+        ax.barh(ys, vals, color=color, height=0.7)
+        for y, v, d in zip(ys, vals, data):
+            ax.text(v + 1.5, y, f"{v:.0f}" if d is not None else "n/a", va="center", color=fg, fontsize=9)
+        ax.set_title(title, color=fg, fontsize=11)
+        ax.set_xlim(0, 112)
+        ax.set_yticks(list(ys))
+        ax.set_yticklabels(tags, color=fg, fontsize=10)
+        ax.tick_params(colors=dim, length=0)
+        ax.grid(axis="x", color="#2a303c", linewidth=0.6)
+        ax.set_axisbelow(True)
+        for sp in ax.spines.values():
+            sp.set_color("#2a303c")
+    fig.text(0.01, 0.01,
+             "Percent correct, sorted by MMLU. HumanEval is chat mode for Gemma 4 and Nemotron, base completion "
+             "elsewhere. Unanswered questions count as wrong (Flint and Nemotron reason past the\n4,096-token "
+             "answer budget on LAB-Bench). A needle of 0 or 33 on Qwen4 is a refusal with thinking off, not a "
+             "retrieval miss. Source: benchmarks/quality/<tag>.json.",
+             color=dim, fontsize=8.5, va="bottom")
+    plt.tight_layout(rect=(0, 0.07, 1, 0.97))
     outpath = RESULTS_DIR / "quality_comparison.png"
-    plt.savefig(outpath, dpi=150, bbox_inches="tight")
+    plt.savefig(outpath, dpi=130, facecolor=bg)
     print(f"Chart saved to {outpath}")
 
     print(f"\n{'Model':<20} {'MMLU':>8} {'HumanEval':>10} {'LAB-Bench':>10} {'Needle':>8}")
