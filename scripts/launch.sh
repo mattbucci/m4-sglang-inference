@@ -561,6 +561,22 @@ apply_preset() {
                 export SGLANG_MLX_QWEN4_LOOP="$QWEN4_LOOP"
                 DSPARK_DRAFT="${DSPARK_DRAFT-}"
             fi
+            # Patch 086 (=0 on the three flags restores mlx-lm's own step): a Qwen4 decode step is about 6,000
+            # primitives and is bound by MLX encoding them on the host, not by the GPU.
+            # Three kernels for the hyper-connection arithmetic, the fused MoE router and
+            # one matmul per set of same-input linears cut it to about 4,000, and a 200 MB
+            # command buffer (MLX's is 40) removes most of the commits: 16.9 to 13.7 ms a
+            # step raw, 58.6 to 69.1 tok/s served without the draft, 73.7 to 79.4 on the
+            # prompt mix with it. The kernels move the distribution as far as a change of
+            # prefill chunk size does (KL 0.011 against 0.010).
+            if [[ -z "${QWEN4_LOOP:-}" ]]; then
+                export SGLANG_MLX_FUSE_QWEN4_STEP="${SGLANG_MLX_FUSE_QWEN4_STEP:-1}"
+                export SGLANG_MLX_FUSE_MOE_ROUTER="${SGLANG_MLX_FUSE_MOE_ROUTER:-1}"
+                export SGLANG_MLX_FUSE_DECODE_LINEARS="${SGLANG_MLX_FUSE_DECODE_LINEARS:-1}"
+                # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
+                export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
+                [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER
+            fi
             MTP_HEAD="${MTP_DRAFTS:-$HOME/AI/models/mtp-drafts}/Qwen4-35B-A3B-mtp"
             if [[ -z "${QWEN4_LOOP:-}" && "$MODEL" == mlx-community/Qwen4-35B-A3B-4bit && -f "$MTP_HEAD/config.json" ]]; then
                 DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}"

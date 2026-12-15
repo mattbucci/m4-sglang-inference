@@ -404,6 +404,34 @@ def knockout_families(eng: Engine):
     return fams
 
 
+def install_fusions(model, names):
+    """The runner's opt-in step fusions (MlxModelRunner._install_decode_fusions), by name."""
+    done = {}
+    for name in names:
+        if name == "moe_router":
+            from sglang.srt.hardware_backend.mlx.moe.fused_router import patch_moe_blocks_with_fused_router
+
+            done[name] = patch_moe_blocks_with_fused_router(model)
+        elif name == "gdn_front":
+            from sglang.srt.hardware_backend.mlx.gated_delta_front import patch_gated_delta_front
+
+            done[name] = patch_gated_delta_front(model)
+        elif name == "decode_linears":
+            from sglang.srt.hardware_backend.mlx.fused_linears import patch_fused_decode_linears
+
+            from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_linear_groups
+
+            done[name] = patch_fused_decode_linears(model) + patch_qwen4_linear_groups(model)
+        elif name == "qwen4_step":
+            from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
+
+            done[name] = list(patch_qwen4_step(model))
+        else:
+            raise SystemExit(f"unknown fusion {name!r}")
+        print(f"fusion {name}: patched {done[name]}", flush=True)
+    return done
+
+
 def graph_census(eng: Engine, y):
     """Primitive counts for one lazy decode step (the step is then evaluated)."""
     nxt = eng.step_full(y)
@@ -431,6 +459,9 @@ def main():
     ap.add_argument("--chunk", type=int, default=2048, help="prefill chunk tokens")
     ap.add_argument("--cache-limit-gb", type=float, default=4.0)
     ap.add_argument("--no-knockouts", action="store_true")
+    ap.add_argument("--fuse", default="",
+                    help="comma list of the runner's opt-in step fusions to install after load: "
+                         "moe_router, gdn_front, decode_linears, qwen4_step")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 
@@ -439,6 +470,7 @@ def main():
     t0 = time.perf_counter()
     eng = Engine(model_dir)
     load_s = time.perf_counter() - t0
+    fused = install_fusions(eng.model, [f for f in a.fuse.split(",") if f.strip()])
     print(f"loaded {a.model} in {load_s:.1f}s vlm={eng.vlm} layers={len(eng.layers)} "
           f"active={mx.get_active_memory() / 2**30:.2f} GB", flush=True)
 
@@ -448,7 +480,7 @@ def main():
     result = {
         "model": a.model, "vlm": eng.vlm, "layers": len(eng.layers),
         "mlx": mx.__version__, "steps": a.steps, "warmup": a.warmup, "chunk": a.chunk,
-        "cache_limit_gb": a.cache_limit_gb, "load_s": round(load_s, 1), "depths": [],
+        "cache_limit_gb": a.cache_limit_gb, "load_s": round(load_s, 1), "fused": fused, "depths": [],
     }
 
     for depth in depths:

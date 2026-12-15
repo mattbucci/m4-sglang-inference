@@ -19,7 +19,7 @@ LAB-Bench category, 175 in all); the Nemotron-Omni row predates it.
 | Coder-30B-A3B-4bit-DWQ § | 84% | **100%** | 32.0% | 100% |
 | Qwen3.5-9B-MLX-8bit § | 81% | 80% | 42.9% | **100%** |
 | Qwen3.6-35B-A3B-4bit § | 85% | 85% | 32.6% | 100% |
-| Qwen4-35B-A3B-4bit § | 81% | 65% (95%‡) | 31.4% | 33%※ |
+| Qwen4-35B-A3B-4bit, the `qwen4` preset (MTP draft, patch 086 step folds) § | 77% | 85% | 38.3% | 100%※ |
 | Looped Qwen4-35B-A3B, T = 2 (patch 082) § | 83% | 85% | 34.9% | 0%※ |
 | Looped Qwen4-35B-A3B, T = 3 (patch 082) § | 79% | 75% | 34.9% | 0%※ |
 | Flint oQ8e § | 81%◊ | 75% | 13.7%◊ | 100% |
@@ -31,7 +31,8 @@ LAB-Bench category, 175 in all); the Nemotron-Omni row predates it.
 base-completion HE. ※ With thinking off, Qwen4 reads the repeated-filler needle and declines to repeat it as
 a prompt injection (plain at 1K and 4K, looped T = 2 and T = 3 at every length); a haystack of distinct
 sentences is found at every length by all three, and with thinking on plain Qwen4 answers at every length.
-The eval keeps a miss's reply and asks once more with reasoning on (`thinking_retry` in the JSON). Needle
+The eval keeps a miss's reply and asks once more with reasoning on (`thinking_retry` in the JSON): the
+`qwen4` preset row is 100 % through that retry at all three lengths, and the looped rows predate it. Needle
 prompts are the real lengths (about 940, 3,670 and 14,600 tokens) on every § row; the Nemotron-Omni row
 predates that and ran the 4K and 16K lengths as 2,048-token prompts. ¶ Thinking on; base-completion HumanEval is a mode a reasoning checkpoint does not follow, so the
 chat-mode score is the one to read. ◊ Run with a 4,096-token answer budget (`--mc-max-tokens 4096`): a

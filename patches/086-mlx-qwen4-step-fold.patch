@@ -1,0 +1,489 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index bf0eae450f..0451e17511 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1295,6 +1295,9 @@ class Envs:
+     # One-launch router logits and expert combine for Flint's MoE block
+     # (moe/fused_flint_block.py), bit-equal to the stock ops.
+     SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
++    # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
++    # float32 with one rounding, not bit-identical to mlx-lm's chain.
++    SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index c8c938fe20..5c0ac89d82 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -73,14 +73,17 @@ GEMMA4_MOE_STEP_MS = {
+ GEMMA4_MOE_RUN_RATES = (0.80, 0.72)
+ 
+ 
+-# Qwen4-35B-A3B with its MTP head (patch 081), qwen4 preset: ms per step by verify
+-# rows, proposals excluded (2.5 ms each with the head's feed). Row 1 is the plain
+-# pipelined step; the others are the drafting steps of the 1- and 2-draft arms
+-# (decode time over forwards) on the raw-forward slope of qwen4_mtp_probe.py
+-# (benchmarks/perf/2026-12-05/qwen4-mtp/).
++# Qwen4-35B-A3B with its MTP head (patch 081), qwen4 preset with the step folds and
++# the 200 MB command buffer of patch 086: ms per step by verify rows, proposals
++# excluded (2.5 ms each with the head's feed). Row 1 is the plain step; rows 2 to 4
++# are decode time over forwards on the six-prompt mix at one, two and three fixed
++# drafts (benchmarks/perf/2026-12-15/qwen4-step/mix_k.txt). The folds took 5 ms off
++# the plain step and 6.5 off a drafting forward, so a draft has to be right more
++# often than before to pay. At 8K the plain step is measured and the rows take the
++# 1K increments.
+ QWEN4_STEP_MS = {
+-    1024: {1: 18.7, 2: 25.5, 3: 29.0, 4: 33.0},
+-    8192: {1: 20.4, 2: 28.5, 3: 32.0, 4: 36.0},
++    1024: {1: 13.7, 2: 19.0, 3: 22.6, 4: 26.3},
++    8192: {1: 15.1, 2: 20.4, 3: 24.0, 4: 27.7},
+ }
+ QWEN4_DRAFT_MS_PER_TOKEN = 2.5
+ # Greedy acceptance by position, the probe's prose and code averaged.
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 713c775c04..bbf7e8ec11 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1378,6 +1378,13 @@ class MlxModelRunner:
+             )
+ 
+             n_patched = patch_fused_decode_linears(self.model)
++            # mlx-lm's Qwen4 has no fold of its own to hook behind: its sets are
++            # grouped member by member (qwen4_step.py).
++            from sglang.srt.hardware_backend.mlx.qwen4_step import (
++                patch_qwen4_linear_groups,
++            )
++
++            n_patched += patch_qwen4_linear_groups(self.model)
+             logger.info(
+                 f"MLX grouped decode linears enabled: hooked {n_patched} modules"
+             )
+@@ -1392,6 +1399,17 @@ class MlxModelRunner:
+             n_patched = patch_flint_moe_blocks(self.model)
+             logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
+ 
++        # Optional: Qwen4's hyper-connection arithmetic in three kernels
++        # (SGLANG_MLX_FUSE_QWEN4_STEP=1, qwen4_step.py).
++        if envs.SGLANG_MLX_FUSE_QWEN4_STEP.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
++
++            residuals, layers = patch_qwen4_step(self.model)
++            logger.info(
++                f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
++                f"and {layers} decoder layers"
++            )
++
+     def _attention_module_for_layer(self, layer_idx: int) -> Any:
+         attn = getattr(
+             self._cache_layout.layers[layer_idx],
+diff --git a/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py b/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
+index 5a9cb601fe..d162144243 100644
+--- a/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
++++ b/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
+@@ -21,9 +21,10 @@ over the routed experts and, for blocks with a shared expert, the
+ 
+ Neither kernel is bit-identical to the stock chain, which rounds to the model
+ dtype after every primitive; both are closer to the float32 result. The swap
+-is opt-in (``SGLANG_MLX_FUSE_MOE_ROUTER=1``) and covers the two block shapes
+-that share this router: mlx-vlm ``Qwen3_5MoeSparseMoeBlock`` (shared expert)
+-and mlx-lm ``Qwen3MoeSparseMoeBlock``. Anything else is left alone.
++is opt-in (``SGLANG_MLX_FUSE_MOE_ROUTER=1``) and covers the block shapes that
++share this router: mlx-vlm ``Qwen3_5MoeSparseMoeBlock`` (shared expert), mlx-lm
++``Qwen3MoeSparseMoeBlock`` and mlx-lm's Qwen4 ``SparseMoeBlock`` (shared
++expert, router logits in float32). Anything else is left alone.
+ """
+ 
+ from __future__ import annotations
+@@ -205,12 +206,28 @@ def _call_plain_block(self, x):
+     return fused_combine(self.switch_mlp(x, inds), scores)
+ 
+ 
++def _call_qwen4_block(self, x):
++    # mlx-lm qwen4_exp SparseMoeBlock: the router reads x in float32 and the
++    # scores are the softmax of the top-k logits (the renormalised top-k).
++    if self.training:
++        return self._sglang_stock_call(x)
++    inds, scores = fused_route(self.gate(x.astype(mx.float32)), self.top_k)
++    return fused_combine(
++        self.switch_mlp(x, inds), scores, self.shared_expert(x), self.shared_expert_gate(x)
++    )
++
++
+ _BLOCK_CALLS = {
+     "Qwen3_5MoeSparseMoeBlock": (
+         _call_shared_expert_block,
+         ("gate", "switch_mlp", "shared_expert", "shared_expert_gate"),
+     ),
+     "Qwen3MoeSparseMoeBlock": (_call_plain_block, ("gate", "switch_mlp")),
++    # Named by module as well: the class name alone is generic.
++    "mlx_lm.models.qwen4_exp.layers.SparseMoeBlock": (
++        _call_qwen4_block,
++        ("gate", "switch_mlp", "shared_expert", "shared_expert_gate"),
++    ),
+ }
+ _fused_classes: dict = {}
+ 
+@@ -229,6 +246,8 @@ def _eligible(block, attrs) -> bool:
+     if not all(hasattr(block, a) for a in attrs):
+         return False
+     num_experts = getattr(block, "num_experts", 0)
++    if not num_experts and "weight" in block.gate:
++        num_experts = block.gate.weight.shape[0]  # Qwen4's block keeps no count
+     top_k = getattr(block, "top_k", 0)
+     if not (0 < top_k <= num_experts <= MAX_EXPERTS):
+         return False
+@@ -248,7 +267,9 @@ def patch_moe_blocks_with_fused_router(model) -> int:
+         if cls in _fused_classes.values():
+             swapped += 1
+             continue
+-        entry = _BLOCK_CALLS.get(cls.__name__)
++        entry = _BLOCK_CALLS.get(cls.__name__) or _BLOCK_CALLS.get(
++            f"{cls.__module__}.{cls.__name__}"
++        )
+         if entry is None:
+             continue
+         call, attrs = entry
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+new file mode 100644
+index 0000000000..3537c5aa91
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+@@ -0,0 +1,337 @@
++"""Fewer launches per Qwen4 decode step: hyper-connection kernels.
++
++Qwen4 (mlx-lm ``qwen4_exp``) carries ``hc_count`` residual streams, a state
++``hc_count`` times the hidden size wide. Every layer runs two ``GatedResidual``
++modules over it, one before the mixer and one before the MoE block: normalise
++the streams, mix them down to one hidden vector through two small matmuls, and
++gate the block's output back into each stream. The weights are about 2 MB a
++module, but the arithmetic around the two matmuls is some twenty primitives,
++each its own Metal launch, 80 times a step: 3.7 ms of a 16.7 ms step that
++reads 7.8 ms of weights (``benchmarks/perf/2026-12-15/qwen4-step``).
++
++Three kernels take the arithmetic:
++
++    mix_pre    silu(down[:lowrank] / hc) and the inject gates 2 * sigmoid(down[lowrank:] / hc)
++    mix_post   mean over the streams of sigmoid(up) * normed
++    inject     hyper + x * inject, for every stream
++
++The group RMSNorm and the two quantized matmuls stay MLX's own. Each kernel
++computes in float32 and rounds once to the model dtype; the stock chain rounds
++after every primitive, so the two are not bit-identical and the kernels are
++the closer to a float32 forward.
++
++A second fold needs no new arithmetic. Three places project one input through
++several quantized linears, each its own launch: GatedDeltaNet's ``in_proj_qkv``
++/ ``z`` / ``b`` / ``a``, the attention's ``q`` / ``k`` / ``v`` projections,
++and the shared expert's two input projections next to its gate. On a decode
++row ``patch_qwen4_linear_groups`` runs each set as one quantized matmul over
++the concatenated weights (``fused_linears.fused_decode_linears``): every
++output column depends on its own weight row only, so the outputs are
++bit-identical to the separate calls. It rides ``SGLANG_MLX_FUSE_DECODE_LINEARS``.
++
++The kernel swap is opt-in (``SGLANG_MLX_FUSE_QWEN4_STEP=1``) and covers mlx-lm's
++``GatedResidual`` (with its inject gates) and ``DecoderLayer``. Both forwards
++are restated here, so the swap checks each stock forward's source against the
++text it was written from and leaves a class alone when mlx-lm has changed it.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import inspect
++import logging
++import math
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from sglang.srt.hardware_backend.mlx import fused_linears
++
++logger = logging.getLogger(__name__)
++
++_MODULE_PREFIX = "mlx_lm.models.qwen4"
++# sha256 of the stock forwards' source in the mlx-lm revisions restated below
++# (ml-explore/mlx-lm#2141 at 9e1accb).
++_STOCK_CALL_SHA = {
++    "DecoderLayer": frozenset({"68e1ad4e9f7cab871783218f4b11907e5526c8ed072ef2f5e745991be5580e2a"}),
++    "GatedResidual": frozenset({"d5fcdb783a22f32ce8cef9f4851ce8f43edd2e61e874889b0469471a1656c680"}),
++}
++
++_MIX_PRE_SRC = """
++    uint j = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    float v = float(down[row * (L_SIZE + HC_SIZE) + j]) / float(HC_SIZE);
++    float s = 1.0f / (1.0f + exp(-v));
++    if (j < L_SIZE) {
++        w[row * L_SIZE + j] = static_cast<T>(v * s);
++    } else {
++        inject[row * HC_SIZE + (j - L_SIZE)] = static_cast<T>(2.0f * s);
++    }
++"""
++
++_MIX_POST_SRC = """
++    uint d = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    uint base = row * HC_SIZE * D_SIZE + d;
++    float acc = 0;
++    for (uint c = 0; c < HC_SIZE; c++) {
++        uint i = base + c * D_SIZE;
++        acc += float(normed[i]) / (1.0f + exp(-float(up[i])));
++    }
++    mixed[row * D_SIZE + d] = static_cast<T>(acc / float(HC_SIZE));
++"""
++
++_INJECT_SRC = """
++    uint i = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    uint c = i / D_SIZE;
++    uint d = i - c * D_SIZE;
++    out[row * HC_SIZE * D_SIZE + i] = static_cast<T>(
++        float(hyper[row * HC_SIZE * D_SIZE + i])
++        + float(x[row * D_SIZE + d]) * float(gate[row * HC_SIZE + c]));
++"""
++
++# Inputs are indexed directly, never through a typed pointer: MLX binds an
++# input of fewer than eight elements in the ``constant`` address space and the
++# rest in ``device``, and a row of inject gates can be either.
++_kernels: dict = {}
++
++
++def _kernel(name: str, input_names, output_names, source: str):
++    if name not in _kernels:
++        _kernels[name] = mx.fast.metal_kernel(
++            name=name, input_names=input_names, output_names=output_names, source=source
++        )
++    return _kernels[name]
++
++
++def mix_pre(down: mx.array, lowrank: int, hc: int):
++    """``(silu(down[..., :lowrank] / hc), 2 * sigmoid(down[..., lowrank:] / hc))``."""
++    rows = math.prod(down.shape[:-1])
++    kernel = _kernel("sglang_qwen4_mix_pre", ["down"], ["w", "inject"], _MIX_PRE_SRC)
++    w, inject = kernel(
++        inputs=[down],
++        template=[("T", down.dtype), ("L_SIZE", lowrank), ("HC_SIZE", hc)],
++        grid=(lowrank + hc, rows, 1),
++        threadgroup=(min(lowrank + hc, 256), 1, 1),
++        output_shapes=[(rows, lowrank), (rows, hc)],
++        output_dtypes=[down.dtype, down.dtype],
++    )
++    lead = tuple(down.shape[:-1])
++    return w.reshape(lead + (lowrank,)), inject.reshape(lead + (hc,))
++
++
++def mix_post(up: mx.array, normed: mx.array, hc: int, d: int) -> mx.array:
++    """``(sigmoid(up) * normed)`` averaged over the ``hc`` streams."""
++    rows = math.prod(up.shape[:-1])
++    kernel = _kernel("sglang_qwen4_mix_post", ["up", "normed"], ["mixed"], _MIX_POST_SRC)
++    (mixed,) = kernel(
++        inputs=[up, normed],
++        template=[("T", normed.dtype), ("HC_SIZE", hc), ("D_SIZE", d)],
++        grid=(d, rows, 1),
++        threadgroup=(min(d, 256), 1, 1),
++        output_shapes=[(rows, d)],
++        output_dtypes=[normed.dtype],
++    )
++    return mixed.reshape(tuple(up.shape[:-1]) + (d,))
++
++
++def inject_streams(hyper: mx.array, x: mx.array, gate: mx.array) -> mx.array:
++    """``hyper + x * gate`` for every stream: mlx-lm's ``_inject``."""
++    hc, d = gate.shape[-1], x.shape[-1]
++    rows = math.prod(x.shape[:-1])
++    kernel = _kernel("sglang_qwen4_inject", ["hyper", "x", "gate"], ["out"], _INJECT_SRC)
++    (out,) = kernel(
++        inputs=[hyper, x, gate],
++        template=[("T", hyper.dtype), ("HC_SIZE", hc), ("D_SIZE", d)],
++        grid=(hc * d, rows, 1),
++        threadgroup=(min(hc * d, 256), 1, 1),
++        output_shapes=[(rows, hc * d)],
++        output_dtypes=[hyper.dtype],
++    )
++    return out.reshape(hyper.shape)
++
++
++def _residual_call(self, hyper: mx.array):
++    # mlx-lm GatedResidual with use_combine: (mixed, inject).
++    if self.training:
++        return self._sglang_stock_call(hyper)
++    normed = self.hc_norm(hyper)
++    w, inject = mix_pre(self.input_mix_weight_down(normed), self.lowrank, self.hc)
++    return mix_post(self.input_mix_weight_up(w), normed, self.hc, self.d), inject
++
++
++def _layer_call(self, h, *, mask, conv_mask, cache, ids, positions=None):
++    # mlx-lm DecoderLayer.__call__ with _inject as one launch.
++    if self.ple is not None:
++        h = h + self.ple(h, ids, cache, mask=conv_mask)
++
++    x, inject = self.attn_hyper_connection(h)
++    if self.layer_type == "linear_attention":
++        x = self.linear_attn(x, conv_mask, cache)
++    else:
++        x = self.self_attn(x, mask, cache, positions)
++    h = inject_streams(h, x, inject)
++
++    x, inject = self.mlp_hyper_connection(h)
++    return inject_streams(h, self.mlp(x), inject)
++
++
++_fused_classes: dict = {}
++
++
++def _fused_class(base: type, call) -> type:
++    if base not in _fused_classes:
++        _fused_classes[base] = type(
++            f"Fused{base.__name__}", (base,), {"__call__": call, "_sglang_stock_call": base.__call__}
++        )
++    return _fused_classes[base]
++
++
++def stock_call_sha(cls: type) -> str:
++    return hashlib.sha256(inspect.getsource(cls.__call__).encode()).hexdigest()
++
++
++def _is_qwen4(module) -> bool:
++    # Through the bases: a class swapped in by another fold lives in that fold's module.
++    return any(cls.__module__.startswith(_MODULE_PREFIX) for cls in type(module).__mro__)
++
++
++def _stock_name(module) -> str:
++    for cls in type(module).__mro__:
++        if cls.__module__.startswith(_MODULE_PREFIX):
++            return cls.__name__
++    return type(module).__name__
++
++
++def patch_qwen4_step(model) -> tuple[int, int]:
++    """Swap Qwen4's gated residuals and decoder layers for the kernel versions.
++
++    Returns ``(residuals, layers)`` swapped. Idempotent; a model that is not
++    mlx-lm's Qwen4 is left alone, and so are the layers when their stock
++    forward is not the one restated above.
++    """
++    residuals = layers = 0
++    restated: dict = {}
++
++    def is_restated(cls: type) -> bool:
++        if cls not in restated:
++            sha = stock_call_sha(cls)
++            restated[cls] = sha in _STOCK_CALL_SHA[cls.__name__]
++            if not restated[cls]:
++                logger.warning(
++                    "Qwen4 %s.__call__ is not the forward the fused version restates "
++                    "(sha256 %s): it keeps mlx-lm's",
++                    cls.__name__,
++                    sha,
++                )
++        return restated[cls]
++
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _fused_classes.values():
++            if cls.__name__ == "FusedGatedResidual":
++                residuals += 1
++            else:
++                layers += 1
++            continue
++        if not _is_qwen4(module):
++            continue
++        if cls.__name__ == "GatedResidual" and getattr(module, "use_combine", False):
++            if is_restated(cls):
++                module.__class__ = _fused_class(cls, _residual_call)
++                residuals += 1
++        elif cls.__name__ == "DecoderLayer" and is_restated(cls):
++            module.__class__ = _fused_class(cls, _layer_call)
++            layers += 1
++    return residuals, layers
++
++
++# --- linears that read one input, as one quantized matmul -------------------------
++
++# attribute paths, relative to the owning module, of each set
++_LINEAR_GROUPS = {
++    "GatedDeltaNet": (("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),),
++    "Attention": (("q_proj", "k_proj", "v_proj"),),
++    "SparseMoeBlock": (("shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"),),
++}
++
++
++class _Group:
++    """The members of one set and the outputs of the fold for the input in hand."""
++
++    __slots__ = ("linears", "x", "outs", "left")
++
++    def __init__(self, linears):
++        self.linears = linears
++        self.x = self.outs = None
++        self.left = 0
++
++
++def _grouped_call(self, x):
++    group, index = self._sglang_group
++    if group.x is not x:
++        # A new input: fold the whole set once. The fold calls a member it cannot
++        # fold, which lands back here with outs still None and takes the stock path.
++        group.x, group.outs, group.left = x, None, len(group.linears)
++        group.outs = fused_linears.fused_decode_linears(group.linears, x)
++    if group.outs is None:
++        return self._sglang_stock_call(x)
++    out = group.outs[index]
++    group.left -= 1
++    if group.left <= 0:
++        # Every member has been read: keep neither the input nor the outputs alive.
++        group.x = group.outs = None
++    return out
++
++
++_grouped_classes: dict = {}
++
++
++def _grouped_class(base: type) -> type:
++    if base not in _grouped_classes:
++        _grouped_classes[base] = type(
++            f"Grouped{base.__name__}", (base,),
++            {"__call__": _grouped_call, "_sglang_stock_call": base.__call__},
++        )
++    return _grouped_classes[base]
++
++
++def _resolve(owner, path: str):
++    for name in path.split("."):
++        owner = getattr(owner, name, None)
++        if owner is None:
++            return None
++    return owner
++
++
++def patch_qwen4_linear_groups(model) -> int:
++    """Fold Qwen4's same-input quantized linears on decode rows. Returns the
++    number of sets hooked. Idempotent; bit-identical to the separate calls.
++
++    A member returns its slice of the fold only for the very array the fold was
++    computed from, so a forward that hands the members different inputs still
++    gets each its own result.
++    """
++    hooked = 0
++    for _, module in model.named_modules():
++        if not _is_qwen4(module):
++            continue
++        sets = _LINEAR_GROUPS.get(_stock_name(module))
++        if sets is None:
++            continue
++        for paths in sets:
++            linears = [_resolve(module, p) for p in paths]
++            if any(lin is None for lin in linears):
++                continue
++            if all(type(lin) in _grouped_classes.values() for lin in linears):
++                hooked += 1
++                continue
++            if not all(type(lin) is nn.QuantizedLinear and "bias" not in lin for lin in linears):
++                continue
++            group = _Group(linears)
++            for index, lin in enumerate(linears):
++                lin.__class__ = _grouped_class(type(lin))
++                object.__setattr__(lin, "_sglang_group", (group, index))
++            hooked += 1
++    return hooked
