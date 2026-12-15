@@ -45,17 +45,26 @@ The best count grows with depth, about 170 keys a block. Patch 073 now asks for 
 Level at both depths: the 4 % loss at 130K is gone and the 2.7 % at 33K stays (192 blocks there, as in
 section 1). The serve logs show the counts in force (`SDPA block ladder: 129874 keys -> 768 blocks`).
 
-## What is not explained
+## 4. A pinned count against the same count from the ladder (`pinladder.sh`, four boots, ABBA)
 
-A count pinned before launch reads above the same count set by the ladder at 130K: 768 blocks 38.1 pinned
-and 36.7 / 36.9 from the ladder; 384 and 512 pinned 37.5 where MLX's own count gives 36.6 in four boots
-within 0.2. The pins are single boots, but the gap is ten times the boot-to-boot scatter of the unpinned
-arms. A pin is in force during prefill as well; whether that is the difference is not tested.
+The single-boot pins of section 2 read above the ladder's boots of section 3 at 130K (768 blocks: 38.1
+pinned, 36.7 / 36.9 from the ladder), and a pin is also in force during prefill. Four boots in one window,
+`MLX_SDPA_BLOCKS=768` against the ladder (which sets 768 at this depth), 129,873 prompt tokens:
+
+| Arm | Decode tok/s | Prefill tok/s |
+|---|---:|---:|
+| 768 pinned | 37.78 / 37.13 | 294.5 / 300.1 |
+| 768 from the ladder | 37.90 / 37.98 | 299.9 / 299.2 |
+
+No gap: the ladder reads level with the pin (0.5 tok/s above it, inside the pinned arm's own 0.65 spread),
+and prefill is the same. The difference between sections 2 and 3 was between measurement windows, not
+between a pin and the ladder: this window reads about 3 % above section 3's on the same ladder arm. An arm
+is compared with the arms of its own window.
 
 ## Against the published engines at 128K
 
-This stack 36.7 tok/s, Kapitsa 45.7, rec 35.2 (`docs/flint.md`). The ceiling at this depth is 47
+This stack 36.7 to 38.0 tok/s across the windows above, Kapitsa 45.7, rec 35.2 (`docs/flint.md`). The ceiling at this depth is 47
 (`docs/performance-ceiling.md`): the step takes 27.3 ms against 20.2 ms of bytes, of which about 3.5 ms is
 the fixed cost a step carries at every depth (issue #25) and the rest sits in the attention read.
 
-`driver.txt`, `pins.txt`, `validate.txt` (driver output), one JSON per boot, `logs/` (serve logs).
+`driver.txt`, `pins.txt`, `validate.txt`, `pinladder.txt` (driver output), one JSON per boot, `logs/` (serve logs).

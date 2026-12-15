@@ -132,4 +132,22 @@ No traceback in the serve log. Tripwire (`bench_regression.sh arm qwen4`, random
 71.4 / 68.2 / 65.1 tok/s at 1K / 8K / 32K with a 53.7 s first token at 32K, where the preset before read
 67.9 / 62.9 / 56.5 and 55 s.
 
+## 6. Compiled traces do not return host time (`compile_probe.py`, `compile-probe.jsonl`)
+
+A `GatedResidual` and an MoE block are pure functions of their input on a decode row, so their forward
+can run as an `mx.compile` trace: no Python per primitive. Raw MLX on the folded step, 200 MB buffer,
+200 steps an arm, arms in ABBA order, display asleep, every arm the same 200 greedy tokens:
+
+| Arm | Build the graph, ms | `mx.async_eval`, ms | Step, ms |
+|---|---:|---:|---:|
+| folds of patch 086 | 3.37 / 3.62 | 10.18 / 10.00 | 13.53 / 13.64 |
+| + compiled `GatedResidual` (80) | 2.83 / 3.11 | 10.66 / 10.25 | 13.51 / 13.36 |
+| + compiled MoE block (40) | 2.74 / 2.97 | 10.86 / 10.50 | 13.64 / 13.54 |
+| + both | 2.27 / 2.57 | 11.27 / 10.79 | 13.54 / 13.36 |
+
+What a trace saves in Python (up to 1.1 ms) comes back inside `mx.async_eval`, and the step stays at
+13.4 to 13.6 ms in every arm. The cost of a primitive is in evaluating and encoding it, not in the Python
+that names it: a compiled trace replays the same primitives. The levers left are the ones section 2 used,
+fewer primitives a step (wider kernels) and fewer command-buffer commits.
+
 `logs/` holds the serve logs; each arm's log carries its `enabled` lines.
