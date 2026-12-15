@@ -24,8 +24,13 @@
 #                    opencode it must be a key in opencode.json (default: $PRESET)
 #   OUTPUT_BUDGET    per-completion output cap handed to omp (default: 8192,
 #                    the opencode.json limit.output the archived cells ran with)
-#   OMP_THINKING     omp --thinking level (default: off; the proxy forces
-#                    enable_thinking=false anyway when NO_THINKING_PROXY=1)
+#   THINKING         off (default): the proxy forces enable_thinking=false on
+#                    every request. on: the proxy leaves thinking to the served
+#                    chat template (its other rewrites still apply), omp runs
+#                    with --thinking high and the output budget defaults to
+#                    32000, the sister rigs' policy for their omp lanes
+#   OMP_THINKING     omp --thinking level (default: off, or high with
+#                    THINKING=on; reasoning_effort is never put on the wire)
 #   INSTANCES        how many SWE-bench Lite instances to run (default: 1)
 #   TIMEOUT          per-instance opencode timeout in seconds (default: 900;
 #                    bumped from 600 on 2026-05-21 — today's qwen36 sessions
@@ -62,8 +67,9 @@
 #   PROMPT_STYLE     task prompt variant passed to run_rollouts.py --prompt-style
 #                    (default | bash); use bash with a bash-only DISABLE_TOOLS set
 #   SWEBENCH_SANDBOX=0
-#                    lift the localhost-only network seal around opencode
-#                    (run_rollouts.py wraps it in sandbox-exec by default)
+#                    lift the seal around the scaffold (run_rollouts.py wraps
+#                    it in sandbox-exec by default: this host only, and no
+#                    second copy of the code under test readable; sandbox.py)
 
 set -euo pipefail
 # Save our own dir before sourcing common.sh — it redefines SCRIPT_DIR.
@@ -82,8 +88,16 @@ activate_venv
 PRESET="${PRESET:-coder-30b}"
 SCAFFOLD="${SCAFFOLD:-omp}"
 MODEL_KEY="${MODEL_KEY:-$PRESET}"
-OUTPUT_BUDGET="${OUTPUT_BUDGET:-8192}"
-OMP_THINKING="${OMP_THINKING:-off}"
+THINKING="${THINKING:-off}"
+if [ "$THINKING" = on ]; then
+    OUTPUT_BUDGET="${OUTPUT_BUDGET:-32000}"
+    OMP_THINKING="${OMP_THINKING:-high}"
+    KEEP_THINKING=1
+else
+    OUTPUT_BUDGET="${OUTPUT_BUDGET:-8192}"
+    OMP_THINKING="${OMP_THINKING:-off}"
+    KEEP_THINKING=0
+fi
 INSTANCES="${INSTANCES:-1}"
 # Optional space-separated list of specific instance IDs (overrides INSTANCES).
 INSTANCE_IDS="${INSTANCE_IDS:-}"
@@ -121,6 +135,7 @@ echo "SWE-bench Lite smoke: $PRESET → $SCAFFOLD model sglang/$MODEL_KEY"
 echo "  instances:   $INSTANCES"
 echo "  timeout:     ${TIMEOUT}s/instance"
 echo "  context:     $CTX"
+echo "  thinking:    $THINKING (omp --thinking $OMP_THINKING, output budget $OUTPUT_BUDGET)"
 echo "  extra args:  $EXTRA_LAUNCH"
 echo "  out:         $OUT"
 echo "============================================================"
@@ -196,6 +211,7 @@ if [ "$NO_THINKING_PROXY" = "1" ]; then
     PORT="$PROXY_PORT" UPSTREAM="$upstream_url" \
         BACKFILL_BASH_DESCRIPTION="$BACKFILL_BASH_DESCRIPTION" BACKFILL_INTENT="$BACKFILL_INTENT" \
         REMAP_INTENT="$REMAP_INTENT" INTENT_LAST="$INTENT_LAST" SAMPLING_DEFAULTS="$SAMPLING_DEFAULTS" \
+        KEEP_THINKING="$KEEP_THINKING" \
         nohup python3 "$SWE_SCRIPT_DIR/no_thinking_proxy.py" > "$OUT/proxy.log" 2>&1 &
     PROXY_PID=$!
     disown

@@ -63,6 +63,11 @@ REMAP_INTENT = BACKFILL_INTENT and os.environ.get("REMAP_INTENT", "0") == "1"
 # order is what the model sees in the prompt. A request-side fix, so no
 # response rewrite for the model to copy into later calls.
 INTENT_LAST = os.environ.get("INTENT_LAST", "0") == "1"
+# KEEP_THINKING=1: do not force enable_thinking=false; the served chat
+# template's default applies (the sister rigs' policy: every scaffold runs the
+# model at its template's thinking default, nothing about it on the wire). The
+# other rewrites still apply.
+KEEP_THINKING = os.environ.get("KEEP_THINKING", "0") == "1"
 TRAILING_KEYS = ("i", "description", "intent", "explanation", "reason", "summary")
 OMP_PAYLOAD_KEY = {"edit": "input", "bash": "command", "eval": "code", "grep": "pattern", "read": "path"}
 INTENT_MAX = 200
@@ -281,19 +286,21 @@ def _intent_last(params):
 
 
 def _inject_no_thinking(body_bytes: bytes) -> bytes:
-    """Add chat_template_kwargs.enable_thinking=false to a JSON body; with
-    INTENT_LAST, also move the metadata keys last in every tool schema."""
+    """Add chat_template_kwargs.enable_thinking=false to a JSON body (not with
+    KEEP_THINKING); with INTENT_LAST, also move the metadata keys last in
+    every tool schema."""
     try:
         payload = json.loads(body_bytes)
     except Exception:
         return body_bytes
     if not isinstance(payload, dict):
         return body_bytes
-    ctk = payload.setdefault("chat_template_kwargs", {})
-    if not isinstance(ctk, dict):
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
-    else:
-        ctk["enable_thinking"] = False
+    if not KEEP_THINKING:
+        ctk = payload.setdefault("chat_template_kwargs", {})
+        if not isinstance(ctk, dict):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        else:
+            ctk["enable_thinking"] = False
     for key, value in SAMPLING_DEFAULTS.items():
         payload.setdefault(key, value)
     if INTENT_LAST:
@@ -374,7 +381,10 @@ def main() -> int:
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", forward)
     print(f"no_thinking_proxy: listening on http://127.0.0.1:{PORT} -> {UPSTREAM}", file=sys.stderr)
-    print(f"  injects chat_template_kwargs={{\"enable_thinking\": false}} on POST /v1/chat/completions", file=sys.stderr)
+    if KEEP_THINKING:
+        print("  leaves thinking to the served chat template (KEEP_THINKING=1)", file=sys.stderr)
+    else:
+        print(f"  injects chat_template_kwargs={{\"enable_thinking\": false}} on POST /v1/chat/completions", file=sys.stderr)
     if BACKFILL_BASH_DESCRIPTION:
         print("  backfills the bash tool's required `description` argument on tool calls that omit it", file=sys.stderr)
     if BACKFILL_INTENT:
