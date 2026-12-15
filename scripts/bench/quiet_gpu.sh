@@ -1,0 +1,33 @@
+# Source me: keep the desktop off the GPU while an arm is timed.
+#
+#   quiet_begin    sleep the display and keep it asleep (a keeper re-sleeps it every 30 s)
+#   quiet_end      stop the keeper (the display wakes on the next key press)
+#   quiet_state    one line: display asleep or not, seconds since the last input, GPU busy %
+#
+# The window server composites on the same GPU the model runs on. With a video playing on a 4.6K
+# display it holds 36 % of the device with no model loaded, and decode reads 8 to 14 % low; with the
+# display asleep it holds 0 %. Sleeping the display changes nothing else and input wakes it.
+_QUIET_KEEPER_PID=""
+
+display_asleep() { system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Display Asleep: Yes"; }
+
+quiet_state() {
+    local idle busy asleep=no
+    display_asleep && asleep=yes
+    idle=$(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {printf "%d", $NF/1000000000; exit}')
+    busy=$(ioreg -r -d 1 -c IOAccelerator 2>/dev/null | sed -n 's/.*"Device Utilization %"=\([0-9]*\).*/\1/p' | head -1)
+    echo "display asleep: $asleep; input idle ${idle:-?} s; GPU busy ${busy:-?} %"
+}
+
+quiet_begin() {
+    [ -n "$_QUIET_KEEPER_PID" ] && return 0
+    pmset displaysleepnow
+    ( while true; do sleep 30; display_asleep || pmset displaysleepnow; done ) > /dev/null 2>&1 &
+    _QUIET_KEEPER_PID=$!
+    sleep 5
+}
+
+quiet_end() {
+    [ -n "$_QUIET_KEEPER_PID" ] && kill "$_QUIET_KEEPER_PID" 2>/dev/null
+    _QUIET_KEEPER_PID=""
+}

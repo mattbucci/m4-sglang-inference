@@ -2,11 +2,11 @@
 # Quality-table rerun after three eval fixes (issues #54, #53, #23, #24): the needle haystack covers each
 # length, chat-mode HumanEval keeps the first line's indent, and reasoning checkpoints get a 4,096-token
 # answer budget (--mc-max-tokens). Each spec serves its preset on PORT and runs eval_and_chart.py; sections
-# whose cache check still passes are reused.   bash sweep.sh <arm.sh> [spec ...]
+# whose cache check still passes are reused.   bash sweep.sh [spec ...]
 set -u
-source "$1"; shift
 export PORT="${PORT:-23340}"
 cd "$(dirname "$0")/../../../.." && REPO=$PWD
+source scripts/bench/serve_arm.sh
 OUT=$REPO/benchmarks/perf/2026-12-06/quality-rerun; LOGS=$OUT/logs; mkdir -p "$LOGS"
 SUM=$OUT/summary.txt
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate sglang-100
@@ -30,19 +30,13 @@ SPECS=(
   "flint|flint|Flint-oQ8e|--mc-max-tokens 4096|"
 )
 
-orphans() {
-    local p; p=$(pgrep -f "sglang::scheduler|sglang::detokenizer" 2>/dev/null | tr '\n' ' ')
-    [ -n "$p" ] && { kill -9 $p 2>/dev/null; sleep 3; }
-}
-
 run_spec() {
     local name preset tag flags envs
     IFS='|' read -r name preset tag flags envs <<< "$1"
     echo "=== $name ($preset${envs:+, $envs}) $(date +%H:%M)" | tee -a "$SUM"
-    orphans
     # shellcheck disable=SC2086
-    if ! serve_arm "$preset" "$LOGS/$name-serve.log" $envs; then
-        echo "  BOOT FAILED" | tee -a "$SUM"; serve_stop; orphans; return
+    if ! serve_arm "$preset" "$LOGS/$name-serve.log" PORT="$PORT" $envs; then
+        echo "  BOOT FAILED" | tee -a "$SUM"; serve_stop; return
     fi
     # shellcheck disable=SC2086
     PYTHONUNBUFFERED=1 python scripts/eval/eval_and_chart.py --run --port "$PORT" --workers 1 --mmlu-samples 100 \
@@ -60,7 +54,7 @@ print(f"  labbench {l.get('correct')}/{l.get('total')} (no answer {l.get('no_ans
 print("  needle", [(x["context"], x.get("prompt_tokens"), x["found"]) for x in n.get("results", [])], n.get("haystack"))
 PY
     echo "  tracebacks: $(grep -c Traceback "$LOGS/$name-serve.log")  dead: $(grep -c 'server_dead\|Server appears dead' "$LOGS/$name-quality.log")" | tee -a "$SUM"
-    serve_stop; orphans
+    serve_stop
 }
 
 echo "# $(date '+%Y-%m-%d %H:%M') sglang $(python -c 'import sglang;print(sglang.__version__)') port $PORT" >> "$SUM"

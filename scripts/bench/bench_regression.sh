@@ -39,6 +39,10 @@
 #     SGLANG_MLX_CACHE_LIMIT_GB=2 --disable-radix-cache --kv-cache turboquant.
 #   - oom_guard.sh must be running for any arm/bench (32K point). Refuses to
 #     start without it.
+#   - The display sleeps for the timed part (scripts/bench/quiet_gpu.sh): the
+#     window server composites on the same GPU, and with a video on screen a
+#     preset reads 8 to 14 % low, which is past the threshold. QUIET=0 leaves
+#     the display alone; a baseline records the state it was armed in.
 #   - BASELINE=save is a DELIBERATE act (after a receipted WIN or verified
 #     flip). Save merges per-preset AND per-depth: a flagged rerun can't drop
 #     a previously-armed point.
@@ -60,9 +64,15 @@ SAVE_BASELINE="${BASELINE:-}"
 DEPTHS="1024,8192,32768"
 STACK_TAG="${STACK_TAG:-sglang-v1.0.0}"
 
-# One preset per distinct M4 arch path: MoE (coder-30b), MoE-DWQ (qwen3-moe),
-# dense Mistral3+VL (devstral), MoE+DeltaNet hybrid+VL (qwen36).
-TRIPWIRE_PRESETS=(coder-30b qwen3-moe devstral qwen36)
+# `arm` with no preset: the presets in current use (their weights stay on
+# disk). The older presets are armed by name; `arm` downloads what is missing.
+TRIPWIRE_PRESETS=(qwen4 qwen36 qwen36-27b gemma4 gemma4-31b inkling2 flint nemotron-30b)
+source "$SCRIPT_DIR/quiet_gpu.sh"
+quiet_on() {
+    [ "${QUIET:-1}" = 0 ] && return 0
+    quiet_begin
+    trap quiet_end EXIT
+}
 
 mkdir -p "$RUNS_DIR"
 
@@ -84,6 +94,8 @@ wait_health() {
 
 run_instrument() {
     local preset="$1" out_json="$2"
+    QUIET_STATE="$(quiet_state)"; export QUIET_STATE
+    echo "  $QUIET_STATE"
     SGLANG_USE_MLX=1 python3 "$PYBENCH" --port "$PORT" --name "$preset" \
         --context-list "$DEPTHS" --skip-concurrency --skip-charts \
         --output "$out_json"
@@ -132,6 +144,7 @@ if save:
     # Presets are re-armed one at a time, so each records its own stack and date.
     base["_stack"] = run.get("sglang_version", os.environ.get("STACK_TAG", ""))
     base["_saved"] = time.strftime("%Y-%m-%d")
+    base["_desktop"] = os.environ.get("QUIET_STATE", "")
     baselines["_meta"] = {
         "schema": 2,
         "instrument": "scripts/bench/bench_all_unified.py --context-list",
@@ -196,6 +209,7 @@ if [ "$MODE" = "arm" ]; then
     shift
     if [ $# -gt 0 ]; then PRESETS=("$@"); else PRESETS=("${TRIPWIRE_PRESETS[@]}"); fi
     require_oom_guard
+    quiet_on
     FAILED=0
     for preset in "${PRESETS[@]}"; do
         echo ""
@@ -235,6 +249,7 @@ if [ "$SERVED" != "$PRESET" ]; then
 fi
 RUN_JSON="$RUNS_DIR/${PRESET}-$(date +%Y%m%dT%H%M%S).json"
 RECALL_FAIL=0
+quiet_on
 echo "=== $PRESET (live bench @ $DEPTHS) ==="
 run_instrument "$PRESET" "$RUN_JSON"
 

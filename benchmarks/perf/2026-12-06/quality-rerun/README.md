@@ -1,6 +1,6 @@
 # Quality-table rerun after three eval fixes (issues #54, #53, #23, #24)
 
-`sweep.sh <arm.sh> [spec ...]` serves each preset on port 23340 and runs `eval_and_chart.py`; sections whose
+`sweep.sh [spec ...]` serves each preset on port 23340 and runs `eval_and_chart.py`; sections whose
 cache check still passes are reused. `summary.txt` is the run log.
 
 | Fix | Effect |

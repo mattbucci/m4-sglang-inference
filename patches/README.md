@@ -314,3 +314,27 @@ Tracked as [GitHub issues](https://github.com/mattbucci/m4-sglang-inference/issu
 cd components/sglang && git checkout v1.0.0
 for p in ../../patches/0[0-9][0-9]-*.patch; do git apply "$p"; done   # 75 patches, all clean
 ```
+
+`scripts/setup.sh` does this on a fresh checkout. `scripts/test_patch_gates.sh` is the check: every patch
+applies on the pristine tag, the result is byte-identical to the live tree, no patch applies twice, and
+upstream's model-free MLX unit tests pass.
+
+## Changing a patch
+
+`components/sglang` holds the tag plus every patch as uncommitted edits, so a `git stash`, `checkout` or
+`reset` there destroys the stack. Edit in the replay, a second work tree with one commit per patch:
+
+```bash
+scripts/patch_replay.sh init                  # ~/.cache/m4-sglang/replay: 75 commits on v1.0.0
+cd "$(scripts/patch_replay.sh path)"
+# change a patch: edit, git commit --fixup <its commit>, then
+GIT_SEQUENCE_EDITOR=: git rebase -q -i --autosquash v1.0.0
+# add a patch: one commit whose subject is the file name, NNN-short-name
+cd - && scripts/patch_replay.sh export        # rewrite patches/NNN-*.patch from the commits
+scripts/patch_replay.sh sync                  # copy the replay's sources over the live tree
+scripts/test_patch_gates.sh                   # all four gates
+```
+
+`scripts/patch_replay.sh verify` checks that the commits reproduce `patches/` byte for byte. A baseline
+arm (the stack without a patch) runs from a pristine-plus-patches work tree on `PYTHONPATH`, never from a
+reverted live tree.
