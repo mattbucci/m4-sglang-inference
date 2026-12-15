@@ -67,20 +67,40 @@ def _jsonl(path):
         return [json.loads(line) for line in fh if line.strip()]
 
 
+def local_scores(run):
+    """instance -> score row of a run, or None when it was never scored. A run
+    scored again with the current `score_local.py` keeps that under `rescore/`
+    beside the `scores.jsonl` written when it ran, and the newer one counts:
+    the scorer once could not build 8 of the 26 environments."""
+    for name in ("rescore/scores.jsonl", "scores.jsonl"):
+        path = os.path.join(HERE, run, name)
+        # `rescore/scorer.txt` is written when a rescoring has finished.
+        if os.path.exists(path) and (name == "scores.jsonl" or os.path.exists(os.path.join(HERE, run, "rescore/scorer.txt"))):
+            return {s["instance_id"]: s for s in _jsonl(path)}
+    return None
+
+
+def runs_of(cells):
+    """Every run directory the cells read, sealed reruns included."""
+    out = []
+    for cell in cells:
+        for run in [cell.get("run")] + cell.get("sealed_reruns", []):
+            if run and run not in out:
+                out.append(run)
+    return out
+
+
 def summarize(cell):
     preds_path = cell.get("predictions") or os.path.join(cell["run"], "predictions.jsonl")
     preds = {p["instance_id"]: p for p in _jsonl(os.path.join(HERE, preds_path))}
-    scores_path = os.path.join(HERE, cell.get("run", ""), "scores.jsonl")
-    scores = None
-    if cell.get("run") and os.path.exists(scores_path):
-        scores = {s["instance_id"]: s for s in _jsonl(scores_path)}
+    scores = local_scores(cell["run"]) if cell.get("run") else None
     # A session that read a second copy of the code under test (audit_rollouts.py,
     # class copy) was rolled out again under the copy seal: the rerun's prediction
     # and local score replace the session's own.
     rerun, same_patch = [], []
     for rr in cell.get("sealed_reruns", []):
         rdir = os.path.join(HERE, rr)
-        rscores = {s["instance_id"]: s for s in _jsonl(os.path.join(rdir, "scores.jsonl"))}
+        rscores = local_scores(rr) or {}
         for p in _jsonl(os.path.join(rdir, "predictions.jsonl")):
             iid = p["instance_id"]
             rerun.append(iid)
@@ -97,6 +117,14 @@ def summarize(cell):
            "source": "evals/swebench/" + (cell.get("run") or cell["predictions"])}
     if "local_source" in cell:
         out["local_source"] = "evals/swebench/" + cell["local_source"]
+    # Sessions that had the instance's test environment: recorded on the prediction rows, or for
+    # a cell run before that field, counted from a rollout log that is known to be right (before
+    # the environments moved out of /tmp the log reported venvs the cleaner had since stripped).
+    if preds and all("test_env" in p for p in preds.values()):
+        out["test_envs"] = sum(1 for p in preds.values() if p["test_env"])
+    elif cell.get("env_from_log"):
+        with open(os.path.join(HERE, cell["run"], "rollout.log"), errors="replace") as fh:
+            out["test_envs"] = sum(1 for line in fh if "env: venv ready" in line)
     if scores is not None:
         out["resolved_local"] = sum(1 for s in scores.values() if s.get("resolved"))
     if rerun:
@@ -118,7 +146,8 @@ def summarize(cell):
 
 def markdown(rows):
     """The cells as a markdown table (evals/swebench/README.md)."""
-    lines = ["| Cell | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |", "|---|:-:|:-:|:-:|--:|---|"]
+    lines = ["| Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |",
+             "|---|:-:|:-:|:-:|:-:|--:|---|"]
     for r in rows:
         n = r["total_predictions"]
         local = "·" if r["resolved_local"] is None else f"{r['resolved_local']}/{n}"
@@ -128,7 +157,8 @@ def markdown(rows):
             note = f" ({len(r['sealed_reruns']['instances'])} rerun sealed)"
         wall = f"{r['wall_min']} min" if r.get("wall_min") else "·"
         src = r["source"].replace("evals/swebench/", "")
-        lines.append(f"| {r['label']} | {r['non_empty']}/{n} | {local}{note} | {docker} | {wall} | `{src}` |")
+        envs = "·" if r.get("test_envs") is None else f"{r['test_envs']}/{n}"
+        lines.append(f"| {r['label']} | {envs} | {r['non_empty']}/{n} | {local}{note} | {docker} | {wall} | `{src}` |")
     return "\n".join(lines)
 
 
@@ -150,7 +180,12 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="write nothing; exit 1 when a summary on disk or the README table differs from what "
                          "the runs give")
+    ap.add_argument("--list-runs", action="store_true",
+                    help="print the run directories the cells read (to score them again) and exit")
     a = ap.parse_args()
+    if a.list_runs:
+        print("\n".join(runs_of(CELLS)))
+        return
     rows, stale = [], []
     for order, cell in enumerate(CELLS):
         row = summarize(cell)

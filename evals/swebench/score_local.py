@@ -1,34 +1,42 @@
 #!/usr/bin/env python3
 """Local SWE-bench scorer — no Docker. Uses the official `swebench` Python
 package for test_spec parsing (per-repo test_cmd, install commands, test
-directives) but runs everything in a per-instance venv on the host.
+directives) and runs everything in the per-instance environment `eval_env.py`
+builds on the host (the one a rollout session gets).
 
 For each prediction:
   1. Clone repo at <base_commit> (shared bare mirror)
-  2. Apply the dataset's `test_patch` (the GOLD test diff that adds the new
+  2. Run the spec's `pre_install` (the Docker test bed has its edits when a
+     patch is applied)
+  3. Apply the dataset's `test_patch` (the GOLD test diff that adds the new
      FAIL_TO_PASS tests)
-  3. Apply the prediction's `model_patch`
-  4. Create a fresh venv, install repo + test deps using swebench's per-repo
-     install command (`MAP_REPO_VERSION_TO_SPECS[repo][version]['install']`)
-  5. Run the per-repo `test_cmd` on `get_test_directives(instance)`. Parse
+  4. Apply the prediction's `model_patch`
+  5. Install the pinned packages and the patched checkout
+     (`MAP_REPO_VERSION_TO_SPECS[repo][version]`)
+  6. Run the per-repo `test_cmd` on `get_test_directives(instance)`. Parse
      PASSED/FAILED markers from the output.
-  6. Score: FAIL_TO_PASS all PASS  AND  PASS_TO_PASS all PASS.
+  7. Score: FAIL_TO_PASS all PASS  AND  PASS_TO_PASS all PASS. When only
+     pass-to-pass failures keep a patch from resolving, the same tests run
+     once more without the model patch: a test that fails there too fails on
+     this host whatever the patch (network, macOS against the Linux image)
+     and is not counted (`p2p_host_failing` on the row; --no-baseline).
 
 Usage:
     python evals/swebench/score_local.py \\
-        --predictions evals/swebench/runs/coder-reap-25b-lite/predictions.jsonl \\
-        --out evals/swebench/runs/coder-reap-25b-lite/scores.jsonl
+        --predictions evals/swebench/runs/<cell>/predictions.jsonl \\
+        --out evals/swebench/runs/<cell>/scores.jsonl
 
 Mirrors and venvs default to ~/.cache/m4-swebench: macOS's periodic cleaner
 empties old files under /tmp, which leaves bare mirrors without HEAD (every
 instance CLONE FAIL) and venvs without pyvenv.cfg (INSTALL FAIL). A damaged
-mirror or venv is rebuilt, and a run where more environments fail to build
-than the known 7-8 (astropy x6, matplotlib, scikit-learn) exits non-zero.
+mirror or venv is rebuilt, and a run where an environment fails to build
+exits non-zero: its count is not a score.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,9 +44,15 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import eval_env  # noqa: E402
+
 CACHE_ROOT = Path.home() / ".cache" / "m4-swebench"
-# Environments the local scorer cannot build: astropy x6, matplotlib, scikit-learn.
-KNOWN_ENV_FAILURES = 8
+# A model patch that touches one of these needs the install run again before its tests.
+COMPILED_SUFFIXES = (".pyx", ".pxd", ".pxi", ".c", ".h", ".cpp", ".hpp", ".tp")
+# Environments the host is known not to build: none of the 26 scorecard instances
+# (`build_envs.py` checks). Raise --max-env-failures for an instance set that has some.
+KNOWN_ENV_FAILURES = 0
 
 
 def parse_args():
@@ -54,6 +68,8 @@ def parse_args():
     p.add_argument("--instance-ids", nargs="*", default=None)
     p.add_argument("--timeout", type=int, default=900,
                    help="Per-instance test timeout (seconds)")
+    p.add_argument("--no-baseline", action="store_true",
+                   help="Charge every failing pass-to-pass test to the patch (no run without it)")
     p.add_argument("--skip-existing", action="store_true",
                    help="Skip instances already in scores.jsonl")
     return p.parse_args()
@@ -144,75 +160,6 @@ def apply_patch(repo_dir: Path, patch: str, name: str,
     return r.returncode == 0, f"rc={r.returncode}\n{r.stdout}\n{r.stderr}"
 
 
-def make_venv(venv_root: Path, instance_id: str, python_ver: str) -> Path:
-    """Create a uv-managed venv with the SWE-bench-specified Python (or close).
-
-    Python 3.6 is EOL and unavailable from uv — bump to 3.8 (Django 3.0 / 3.1
-    targets, which dominate the 3.6 bucket, work cleanly on 3.8).
-    """
-    if python_ver == "3.6":
-        python_ver = "3.8"
-    venv = venv_root / instance_id
-    if (venv / "bin" / "python").exists() and (venv / "pyvenv.cfg").is_file():
-        return venv
-    venv.parent.mkdir(parents=True, exist_ok=True)
-    if venv.exists():
-        shutil.rmtree(venv, ignore_errors=True)
-    sh(["uv", "venv", "--python", python_ver, str(venv)], check=True, timeout=300)
-    return venv
-
-
-def install_deps(venv: Path, repo_dir: Path, spec: dict, log: Path) -> bool:
-    """Run swebench's pre_install + pinned pip_packages + install_cmd in the venv.
-
-    Skips apt/system-level pre_install commands (the host doesn't have them).
-    """
-    import os as _os
-    # PIP_NO_BUILD_ISOLATION=1 forces the venv's Python (and our pinned numpy
-    # etc.) to be used during sdist builds. Without this, pip spawns a fresh
-    # build env with the host Python — our 3.9 venv compiles with 3.12 numpy
-    # headers and the C extensions blow up on PyObject*/PyArrayObject*
-    # pointer-type errors.
-    env = {**_os.environ, "VIRTUAL_ENV": str(venv),
-           "PATH": f"{venv}/bin:" + _os.environ.get("PATH", ""),
-           "PIP_NO_BUILD_ISOLATION": "1"}
-
-    def _log(msg):
-        log.write_text((log.read_text() if log.exists() else "") + msg + "\n")
-
-    # pre_install (sed edits to pyproject.toml etc.)
-    for cmd in spec.get("pre_install", []) or []:
-        if cmd.startswith("apt-get") or cmd.startswith("sudo") or cmd.startswith("locale-gen"):
-            _log(f"# SKIP system: {cmd}")
-            continue
-        r = sh(["bash", "-c", cmd], cwd=repo_dir, env=env, timeout=120)
-        _log(f"# pre_install: {cmd}\nrc={r.returncode}\n{r.stdout}\n{r.stderr}")
-
-    # Bootstrap pip/wheel/setuptools (via uv pip — fast)
-    r = sh(["uv", "pip", "install", "--python", str(venv / "bin" / "python"),
-            "--quiet", "-U", "pip", "wheel", "setuptools"], timeout=120)
-    _log(f"# bootstrap rc={r.returncode}\n{r.stdout}\n{r.stderr}")
-
-    # Pinned dependencies (pip_packages — list of "name==ver")
-    pkgs = spec.get("pip_packages", []) or []
-    if pkgs:
-        r = sh(["uv", "pip", "install", "--python", str(venv / "bin" / "python"), "--quiet"] + pkgs, timeout=300)
-        _log(f"# pip_packages rc={r.returncode}\n{r.stdout}\n{r.stderr}")
-        if r.returncode != 0:
-            return False
-
-    # Main install command (e.g. "python -m pip install -e .[test] --verbose")
-    install_cmd = spec.get("install", "pip install -e .")
-    r = sh(["bash", "-c", install_cmd], cwd=repo_dir, env=env, timeout=900)
-    _log(f"# install: {install_cmd}\nrc={r.returncode}\n{r.stdout}\n{r.stderr}")
-    if r.returncode != 0:
-        return False
-
-    # Some test_cmds (django runtests) need the package importable; double-check pytest exists
-    sh(["uv", "pip", "install", "--python", str(venv / "bin" / "python"), "--quiet", "pytest"], timeout=120)
-    return True
-
-
 def _parse_django_smart(out: str) -> dict[str, str]:
     """Django runtests --verbosity 2 output. Handles multi-line cases:
         test_x (mod.cls)
@@ -298,7 +245,8 @@ def run_tests(venv: Path, repo_dir: Path, test_cmd: str, directives: list[str],
               test_ids: list[str], instance: dict, log: Path, timeout: int) -> dict[str, str]:
     if not test_ids:
         return {}
-    env = {**__import__("os").environ, "PATH": f"{venv}/bin:" + __import__("os").environ.get("PATH", "")}
+    extra = eval_env.session_env(venv)
+    env = {**os.environ, **extra, "PATH": extra["PATH"] + ":" + os.environ.get("PATH", "")}
     full_cmd = f"{test_cmd} " + " ".join(directives)
     log.write_text(f"# {full_cmd}\n")
     try:
@@ -365,7 +313,16 @@ def main():
                     fp.write(json.dumps(row) + "\n"); fp.flush()
                     continue
 
-                # 2. Apply test_patch (gold tests)
+                # 2. The spec's pre_install edits, before the patches: the Docker test bed
+                # has them when a patch is applied, and a patch written on a checkout
+                # that has them (run_rollouts.py commits them) is a diff against that state.
+                spec = MAP_REPO_VERSION_TO_SPECS[inst["repo"]][inst["version"]]
+                venv = eval_env.make_venv(venvdir, iid, eval_env.python_request(inst["repo"], spec))
+                ilog = log_dir / f"{iid}.install.log"
+                ilog.unlink(missing_ok=True)
+                eval_env.pre_install(venv, repo_dir, spec, ilog)
+
+                # 3. Apply test_patch (gold tests)
                 tlog = log_dir / f"{iid}.test_patch.log"
                 ok_t, msg_t = apply_patch(repo_dir, inst["test_patch"], "test")
                 tlog.write_text(msg_t)
@@ -375,7 +332,7 @@ def main():
                     fp.write(json.dumps(row) + "\n"); fp.flush()
                     continue
 
-                # 3. Apply model_patch (strip test-file edits — SWE-bench
+                # 4. Apply model_patch (strip test-file edits — SWE-bench
                 # convention forbids the model from editing tests)
                 mlog = log_dir / f"{iid}.model_patch.log"
                 ok_m, msg_m = apply_patch(repo_dir, pred["model_patch"], "model",
@@ -387,18 +344,14 @@ def main():
                     fp.write(json.dumps(row) + "\n"); fp.flush()
                     continue
 
-                # 4. Install deps via swebench's per-repo spec (uv-managed venv with pinned Python)
-                spec = MAP_REPO_VERSION_TO_SPECS[inst["repo"]][inst["version"]]
-                python_ver = spec.get("python", "3.11")
-                venv = make_venv(venvdir, iid, python_ver)
-                ilog = log_dir / f"{iid}.install.log"
-                if not install_deps(venv, repo_dir, spec, ilog):
+                # 5. Install the pinned dependencies and the patched checkout (eval_env.py)
+                if not eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False):
                     print(f"  INSTALL FAIL", flush=True)
                     row.update({"resolved": False, "error": "install_fail"})
                     fp.write(json.dumps(row) + "\n"); fp.flush()
                     continue
 
-                # 5. Run tests using per-repo test_cmd
+                # 6. Run tests using per-repo test_cmd
                 test_cmd = spec["test_cmd"]
                 # SWE-bench's specs use the legacy tox 3.x `--current-env`
                 # flag (from the `tox-current-env` plugin). In tox 4.x that
@@ -436,6 +389,24 @@ def main():
                 p2p_pass = sum(1 for s in p2p_status.values() if s == "PASSED")
                 f2p_ok = f2p_pass == len(f2p) and len(f2p) > 0
                 p2p_ok = p2p_pass == len(p2p) if p2p else True
+
+                # A pass-to-pass test can fail on this host with no patch at all (it needs
+                # the network, or macOS differs from the Linux image the list was made on).
+                # When such failures are all that stands between a patch and a resolve, take
+                # the model patch back out and run the same tests: a test that does not pass
+                # there either is not charged to the patch.
+                host_failing = []
+                if f2p_ok and not p2p_ok and not args.no_baseline:
+                    failing = [t for t, st in p2p_status.items() if st != "PASSED"]
+                    r = sh(["git", "apply", "-R", str(repo_dir / ".model.patch")], cwd=repo_dir)
+                    if r.returncode == 0:
+                        touched = re.findall(r"^diff --git a/\S+ b/(\S+)", (repo_dir / ".model.patch").read_text(), re.M)
+                        if any(t.endswith(COMPILED_SUFFIXES) for t in touched):
+                            eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False)
+                        base = run_tests(venv, repo_dir, test_cmd, directives, failing, inst,
+                                         log_dir / f"{iid}.baseline.log", args.timeout)
+                        host_failing = [t for t in failing if base.get(t) != "PASSED"]
+                        p2p_ok = len(host_failing) == len(failing)
                 resolved = bool(f2p_ok and p2p_ok)
 
                 row.update({
@@ -445,9 +416,12 @@ def main():
                     "p2p_passed": p2p_pass, "p2p_total": len(p2p),
                     "score_seconds": round(time.time() - t0, 1),
                 })
+                if host_failing:
+                    row["p2p_host_failing"] = host_failing
                 fp.write(json.dumps(row) + "\n"); fp.flush()
                 tag = "✓" if resolved else "✗"
-                print(f"  {tag} resolved={resolved}  f2p={f2p_pass}/{len(f2p)}  p2p={p2p_pass}/{len(p2p)}  ({row['score_seconds']}s)", flush=True)
+                note = f" ({len(host_failing)} fail without the patch too)" if host_failing else ""
+                print(f"  {tag} resolved={resolved}  f2p={f2p_pass}/{len(f2p)}  p2p={p2p_pass}/{len(p2p)}{note}  ({row['score_seconds']}s)", flush=True)
 
             except Exception as e:
                 import traceback
@@ -464,8 +438,8 @@ def main():
     env_failures = sum(1 for r in results if r.get("error") in ("clone_fail", "install_fail"))
     if env_failures > args.max_env_failures:
         print(f"!!! {env_failures} environments failed to build (clone or install), more than the "
-              f"known {args.max_env_failures}: the count above is not a score. Check the mirrors under "
-              f"{args.workdir}/.mirrors and the venvs under {args.venvdir}.", flush=True)
+              f"{args.max_env_failures} allowed: the count above is not a score. Check the mirrors under "
+              f"{args.workdir}/.mirrors, the venvs under {args.venvdir} and the install logs.", flush=True)
         return 2
     return 0
 

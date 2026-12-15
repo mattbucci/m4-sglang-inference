@@ -32,6 +32,8 @@
 #   OMP_THINKING     omp --thinking level (default: off, or high with
 #                    THINKING=on; reasoning_effort is never put on the wire)
 #   INSTANCES        how many SWE-bench Lite instances to run (default: 1)
+#   INSTANCE_IDS     specific instance ids, space-separated (overrides
+#                    INSTANCES); `scorecard` is the 26 of a cell
 #   TIMEOUT          per-instance opencode timeout in seconds (default: 900;
 #                    bumped from 600 on 2026-05-21 — today's qwen36 sessions
 #                    average ~30 tool calls per instance vs ~6-10 in May 18,
@@ -100,7 +102,11 @@ else
 fi
 INSTANCES="${INSTANCES:-1}"
 # Optional space-separated list of specific instance IDs (overrides INSTANCES).
+# INSTANCE_IDS=scorecard is the 26 instances of a cell (scorecard_instances.txt).
 INSTANCE_IDS="${INSTANCE_IDS:-}"
+if [ "$INSTANCE_IDS" = "scorecard" ]; then
+    INSTANCE_IDS="$(tr '\n' ' ' < "$SWE_SCRIPT_DIR/scorecard_instances.txt")"
+fi
 TIMEOUT="${TIMEOUT:-900}"
 CTX="${CTX:-131072}"
 PORT=23334

@@ -41,6 +41,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import eval_env  # noqa: E402
 import sandbox  # noqa: E402
 
 # Checkouts, mirrors and environments of rollouts. Not /tmp: its periodic cleaner
@@ -512,14 +513,34 @@ def run_opencode(model: str, repo_dir: Path, prompt: str, timeout: int, log_path
         return 124, stdout or "", stderr or ""
 
 
-def capture_diff(repo_dir: Path) -> str:
-    # Stage everything modified, untracked, deleted; capture diff against HEAD.
-    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    res = subprocess.run(
-        ["git", "diff", "--cached"], cwd=repo_dir, capture_output=True, text=True, check=True
-    )
-    return res.stdout
+def head_commit(repo_dir: Path) -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def capture_diff(repo_dir: Path, start: str = "HEAD") -> tuple[str, list[str]]:
+    """Everything the session changed (modified, untracked, deleted) as a diff
+    against `start`, the commit the session began on, and the binary files
+    left out of it.
+
+    Against HEAD, a session that commits its own work leaves an empty patch.
+    A binary file (a `.doctrees/environment.pickle` from a sphinx build the
+    session ran, a `.pyc`) shows in a text diff as a `Binary files differ`
+    stub that no `git apply` accepts, and the whole patch is then rejected,
+    source changes included."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, text=True, check=True).stdout
+
+    git("add", "-A")
+    binary = []
+    for rec in git("diff", "--cached", "--numstat", "--no-renames", "-z", start).split("\0"):
+        added, _, rest = rec.partition("\t")
+        deleted, _, path = rest.partition("\t")
+        if added == "-" and deleted == "-" and path:
+            binary.append(path)
+    if not binary:
+        return git("diff", "--cached", start), []
+    return git("diff", "--cached", start, "--", ".", *[f":(exclude,literal){p}" for p in binary]), binary
 
 
 def main():
@@ -661,23 +682,29 @@ def main():
                 # but the prompt warns the model that tests aren't available.
                 venv = None
                 if not args.no_venv:
-                    from eval_env import make_venv, install_deps
                     from swebench.harness.constants import MAP_REPO_VERSION_TO_SPECS
                     spec = MAP_REPO_VERSION_TO_SPECS.get(row["repo"], {}).get(row["version"])
                     if spec:
                         env_log = out / "logs" / f"{iid}.env.log"
                         try:
-                            v = make_venv(Path(args.venvdir), iid, spec.get("python", "3.11"))
-                            if install_deps(v, inst_dir, spec, env_log):
+                            v = eval_env.make_venv(Path(args.venvdir), iid, eval_env.python_request(row["repo"], spec))
+                            if eval_env.install_deps(v, inst_dir, spec, env_log):
                                 venv = v
-                                print(f"  env: venv ready ({spec.get('python', '3.11')}, {len(spec.get('pip_packages', []))} pkgs)", flush=True)
+                                print(f"  env: venv ready ({eval_env.python_request(row['repo'], spec)}, {len(spec.get('pip_packages', []))} pkgs)", flush=True)
                             else:
                                 print(f"  env: install FAILED — falling back to no-venv prompt", flush=True)
                         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
                             # A stalled package index is an environment failure, not a rollout
                             # failure: the instance still runs, on the no-venv prompt.
                             print(f"  env: venv setup crashed: {type(e).__name__}: {str(e)[:160]} — falling back", flush=True)
+                        # What the setup changed in the checkout is the session's starting
+                        # point, not part of its patch (built or not: pre_install ran).
+                        setup = eval_env.commit_setup(inst_dir)
+                        if setup["committed"] or setup["ignored"]:
+                            print(f"  env: setup committed {len(setup['committed'])} file(s), "
+                                  f"ignores {len(setup['ignored'])} path(s)", flush=True)
 
+                start = head_commit(inst_dir)
                 if venv:
                     template = PROMPT_TEMPLATE
                 elif args.prompt_style == "bash":
@@ -701,12 +728,10 @@ def main():
                     profile = sandbox.write_profile(
                         out / "sandbox" / f"{iid}.sb", instance_id=iid, checkout=inst_dir,
                         workdir=workdir, venv=venv, venvdir=args.venvdir, keep=keep)
-                extra_env = {}
-                if venv:
-                    extra_env = {
-                        "VIRTUAL_ENV": str(venv),
-                        "PATH": f"{venv}/bin",
-                    }
+                extra_env = eval_env.session_env(venv) if venv else {}
+                # The session's own clock: checkout and environment build (up to four
+                # minutes for a Python 3.6 astropy under Rosetta) are counted apart.
+                t_session = time.time()
                 if args.scaffold == "omp":
                     rc, _stdout, _stderr = run_omp(served, inst_dir, prompt, args.timeout, log_path,
                                                    omp_agent_dir, out / "sessions" / iid, omp_tools,
@@ -716,7 +741,7 @@ def main():
                     rc, _stdout, _stderr = run_opencode(args.model, inst_dir, prompt, args.timeout,
                                                         log_path, extra_env=extra_env,
                                                         server_url=args.server_url, sandbox_profile=profile)
-                diff = capture_diff(inst_dir)
+                diff, binary = capture_diff(inst_dir, start)
                 (out / "predictions" / f"{iid}.diff").write_text(diff)
 
                 entry = {
@@ -724,15 +749,23 @@ def main():
                     "model_name_or_path": args.model,
                     "model_patch": diff,
                     "rollout_returncode": rc,
-                    "rollout_seconds": round(time.time() - t0, 1),
+                    "rollout_seconds": round(time.time() - t_session, 1),
+                    "setup_seconds": round(t_session - t0, 1),
                     "scaffold": scaffold_pin,
                     "sandbox": sandbox.SEAL if profile else None,
+                    # Whether the session had the instance's test environment.
+                    "test_env": bool(venv),
                 }
+                if binary:
+                    # Binary files the session left in the checkout: not part of the patch.
+                    entry["binary_files_dropped"] = binary
+                    print(f"  patch: {len(binary)} binary file(s) left out ({', '.join(binary[:3])})", flush=True)
                 fp.write(json.dumps(entry) + "\n")
                 fp.flush()
 
                 non_empty = "yes" if diff.strip() else "EMPTY"
-                print(f"  done rc={rc} elapsed={entry['rollout_seconds']}s diff={non_empty} ({len(diff)}B)", flush=True)
+                print(f"  done rc={rc} elapsed={entry['rollout_seconds']}s setup={entry['setup_seconds']}s "
+                      f"diff={non_empty} ({len(diff)}B)", flush=True)
 
                 if diff.strip():
                     empty_streak = 0

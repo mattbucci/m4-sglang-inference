@@ -18,12 +18,18 @@ import re
 
 
 def load(run):
-    preds = {}
+    preds, seconds, capped = {}, {}, set()
     with open(os.path.join(run, "predictions.jsonl")) as fh:
         for line in fh:
             if line.strip():
                 row = json.loads(line)
-                preds[row["instance_id"]] = (row.get("model_patch") or "").strip()
+                name = row["instance_id"]
+                preds[name] = (row.get("model_patch") or "").strip()
+                # run_rollouts.py records the session's wall time and exit status on the row.
+                if row.get("rollout_seconds") is not None:
+                    seconds[name] = float(row["rollout_seconds"])
+                if row.get("rollout_returncode") == 124:
+                    capped.add(name)
     scores = {}
     path = os.path.join(run, "scores.jsonl")
     if os.path.exists(path):
@@ -32,9 +38,9 @@ def load(run):
                 if line.strip():
                     row = json.loads(line)
                     scores[row["instance_id"]] = row
-    seconds, capped = {}, set()
+    # Rows written before those fields existed: the driver log beside the run.
     log = run.rstrip("/") + ".driver.log"
-    if os.path.exists(log):
+    if not seconds and os.path.exists(log):
         with open(log) as fh:
             for name, rc, sec in re.findall(r"\[\d+/\d+\] (\S+).*?done rc=(\d+) elapsed=([\d.]+)s", fh.read(), flags=re.S):
                 seconds[name] = float(sec)

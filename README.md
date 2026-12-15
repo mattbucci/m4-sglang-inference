@@ -90,11 +90,12 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `nemotron-30b` | omp | 16/26 | local 1/26 | 123 min |
 | `flint` (oQ8e, bash-only) | omp | 5/26 | local 0/26 | 13 h |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | local 5/26 | 441 min |
-| `qwen4` (MTP head) | omp | 21/26 | local 4/26; **Docker 7/26** | 226 min |
+| `qwen4` (MTP head) | omp | 21/26 | local 7/26; **Docker 7/26** | 226 min |
 | `qwen36` | opencode | 26/26 | local 5/26; **Docker 9/26 = 34.6 %** (21 scored) | 87 min |
 
-Local counts sit within one or two instances of each other, and the scorer cannot build 7–8 of
-the 26 environments, so they are a floor; Qwen3.8-27B takes six times qwen36's wall (1800 s cap).
+The local scorer matches Docker on all 26 instances of the `qwen4` cell; the other local
+counts predate 8 of its environments and are a floor. Qwen3.8-27B takes six times qwen36's
+wall (1800 s cap).
 One scaffold lane, omp 18.12.2 (the 3090's pin); harness variants are within noise, so the
 opencode cells stay comparable. Docker scores come from the 3090 rig's harness. Sealed
 harness, per-cell notes and the model ranking: [docs/agentic.md](docs/agentic.md).

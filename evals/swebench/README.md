@@ -106,7 +106,7 @@ writing one, and the archive shows three of them being used:
   roots except the session's own, the mirrors, the scorer's trees, the
   dataset cache, the uv and pip caches and the archived runs and exports of
   this rig and its sisters. `test_sandbox_profile.py` runs the profile
-  (46 checks, no model); a sealed row carries
+  (53 checks, no model); a sealed row carries
   `"sandbox": "localhost-only, no second copies"`.
 - **Future history in the checkout.** A plain clone of the mirror carried
   every branch and tag: 50,492 commits reachable on astropy where the base
@@ -132,13 +132,14 @@ python3 evals/swebench/audit_rollouts.py --only copy  # one class
 python3 evals/swebench/test_sandbox_profile.py        # the seal itself
 ```
 
-Archive audit (165 sessions): 8 sessions with a hit, all from before the seal. Two reached the
-internet (the Qwen3.8 `webfetch` session and the Flint `pip download`
-session), both 0-byte patches. Six ran a history-reading git command
-(`git log --all --grep`, `git branch -a`, `git show <sha>`): in every case
-the output shown to the model was pre-base history or unrelated later
-commit subjects, never the fix's diff (`--verbose` lists them). No scored
-prediction in `exports/` came out of a session that saw the fix.
+Archive audit: a call returned content in 29 sessions, all from before the
+channel was sealed. One reached the web (the Qwen3.8 `webfetch` session) and
+one the package index (the Flint `pip download` session), both 0-byte patches.
+Six ran a history-reading git command (`git log --all --grep`,
+`git branch -a`, `git show <sha>`): the output shown to the model was
+pre-base history or unrelated later commit subjects, never the fix's diff
+(`--verbose` lists them). 21 read a second copy; the three of those that
+resolve locally were rolled out again under the copy seal.
 
 The two smokes whose sessions had reached the internet were repeated under
 the seal: Qwen3.8-27B community 3/3, each patch the upstream change
@@ -156,34 +157,39 @@ and this table (`--update-readme` rewrites it, `--check` fails when a summary
 or this table no longer matches the runs):
 
 <!-- cells:begin -->
-| Cell | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
-|---|:-:|:-:|:-:|--:|---|
-| qwen36, omp | 26/26 | 4/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
-| coder-30b, omp | 25/26 | 1/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
-| Qwen3.8-27B, omp | 24/26 | 5/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
-| qwen3-moe, omp | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
-| nemotron-30b, omp | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
-| qwen36, opencode | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
-| qwen36, opencode (Docker-scored export) | 21/26 | · | 9/26 | · | `exports/qwen36-predictions.jsonl` |
-| Qwopus3.8-27B-Coder-Flash, opencode | 23/26 | · | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
-| Qwopus3.8-27B-Coder-Flash, omp | 23/26 | 4/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
-| Qwen3.8-27B, opencode | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
-| Flint oQ8e, omp bash-only | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
-| Inkling-2-Mini, omp | 19/26 | 5/26 | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD, omp | 20/26 | 6/26 (1 rerun sealed) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD-Hidden, omp | 20/26 | 6/26 | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
-| Qwen4-35B-A3B, omp | 21/26 | 4/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
+| Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
+|---|:-:|:-:|:-:|:-:|--:|---|
+| qwen36, omp | · | 26/26 | 4/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
+| coder-30b, omp | · | 25/26 | 1/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
+| Qwen3.8-27B, omp | · | 24/26 | 5/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
+| qwen3-moe, omp | · | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
+| nemotron-30b, omp | · | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
+| qwen36, opencode | · | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
+| qwen36, opencode (Docker-scored export) | · | 21/26 | · | 9/26 | · | `exports/qwen36-predictions.jsonl` |
+| Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | · | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
+| Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 4/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
+| Qwen3.8-27B, opencode | · | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
+| Flint oQ8e, omp bash-only | · | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
+| Inkling-2-Mini, omp | · | 19/26 | 5/26 | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD, omp | · | 20/26 | 6/26 (1 rerun sealed) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 6/26 | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
+| Qwen4-35B-A3B, omp | · | 21/26 | 7/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 <!-- cells:end -->
 
 How to read it:
 
 - **Non-empty** is engagement: the session ended with a diff. It is not a
   pass rate.
-- **Local scorer** (`score_local.py`: a per-instance venv and native pytest)
-  cannot build 7 to 8 of the 26 environments (astropy x6, matplotlib,
-  scikit-learn), so its count is a floor. It strips test-file hunks from a
-  model patch before applying it, as the official harness does, and rewrites
+- **Test envs** is how many sessions had the instance's test environment
+  (see Environments below). Without one a session runs on a prompt that says
+  the tests cannot be run. A `·` is a cell from before the count was
+  reliable: its environments sat in `/tmp`, where most had been stripped.
+- **Local scorer** (`score_local.py`: native pytest in the same environment
+  the rollout builds) strips test-file hunks from a model patch before
+  applying it, as the official harness does, and rewrites
   `tox --current-env` to tox 4's `--runner current-env` with `-rA` (sphinx).
+  It is not the official number: the interpreter and platform differ from
+  the Docker images.
 - **Docker** is the official harness, run by the 3090 rig on the exports
   under `exports/` (this host has no Docker); summaries come back as
   `exports/*-docker-summary.json`.
@@ -211,19 +217,26 @@ bash evals/swebench/perinst.sh \
     psf__requests-1963 \
     pydata__xarray-3364
 
-# 4. A 26-instance cell (the ids are in any cell's run README)
-PRESET=qwen4 TIMEOUT=900 INSTANCE_IDS="<the 26>" OUT=evals/swebench/runs/<cell> bash evals/swebench/smoke.sh
+# 4. A 26-instance cell: check that every environment builds, then roll out
+python evals/swebench/build_envs.py          # no model; one row per instance, exit 1 on a failure
+PRESET=qwen4 TIMEOUT=900 INSTANCE_IDS=scorecard \
+    OUT=evals/swebench/runs/<cell> bash evals/swebench/smoke.sh
 #    THINKING=on leaves thinking to the served chat template (default: forced off)
 
-# 5. Refresh the cell summaries and the table above
-python evals/swebench/aggregate_bakeoff.py --update-readme
-
-# 6. Score predictions locally (no Docker)
+# 5. Score predictions locally (no Docker)
 python evals/swebench/score_local.py \
-    --predictions evals/swebench/runs/<your-run>/predictions.jsonl \
-    --out evals/swebench/runs/<your-run>/scores.jsonl
+    --predictions evals/swebench/runs/<cell>/predictions.jsonl \
+    --out evals/swebench/runs/<cell>/scores.jsonl
 # mirrors and venvs live under ~/.cache/m4-swebench (macOS empties old files in /tmp);
-# more than 8 environment build failures exits 2 instead of reporting a score
+# an environment that fails to build exits 2 instead of reporting a score
+
+# 6. Read the cell: what the sessions did, the leak audit, a paired comparison
+python evals/swebench/session_stats.py evals/swebench/runs/<cell> --instances
+python evals/swebench/audit_rollouts.py --runs evals/swebench/runs/<cell>
+python evals/swebench/compare_cells.py evals/swebench/runs/<baseline> evals/swebench/runs/<cell>
+
+# 7. Add the cell to CELLS in aggregate_bakeoff.py, then refresh the summaries and the table above
+python evals/swebench/aggregate_bakeoff.py --update-readme
 ```
 
 ## Workflow
@@ -237,13 +250,14 @@ python evals/swebench/score_local.py \
    `omp --model sglang/<served> --yolo --no-title -p`, task on stdin;
    opencode: `opencode run --model sglang/<key>`) with the problem
    statement + tool-call directive prompt.
-3. `eval_env.py` builds a per-instance venv from the repo's pinned deps
-   so the model can `pytest`/`import` during the rollout. 7 to 8 of the 26
-   cannot be built on this host (astropy x6, matplotlib, scikit-learn: old
-   Pythons and native deps); those sessions get a "no-venv" prompt and
-   reason from source alone. A venv without `pyvenv.cfg` is rebuilt and
-   never installed through: it runs as the base interpreter.
-4. Final `git diff` from the worktree is captured as the prediction.
+3. `eval_env.py` builds the instance's environment from swebench's spec
+   (see Environments) so the model can `pytest`/`import` during the
+   rollout, and commits what the setup changed in the checkout. When the
+   build fails the session gets a "no-venv" prompt and reasons from source
+   alone.
+4. Everything the session changed since that starting commit (`git add -A`,
+   diffed against it, so work the session committed itself is included) is
+   captured as the prediction.
 5. `smoke.sh` tears down the proxy (restoring the opencode config when
    that scaffold ran) and kills the server.
 
@@ -272,6 +286,45 @@ Two harness behaviours that matter on the MLX backend:
   the user's site-packages, and cells differed in how many sessions had a
   working environment (21 of 26 without one in two cells, 5 in another).
 
+## Environments
+
+The specs in swebench's `MAP_REPO_VERSION_TO_SPECS` are written for the
+Docker harness: Linux, GNU userland, conda. `eval_env.py` runs them on this
+host, for the rollout and the local scorer alike, and all 26 scorecard
+instances build (`build_envs.py`):
+
+- **Interpreter.** `uv venv --managed-python --python X`. Without
+  `--managed-python` uv takes Xcode's Python 3.9 when it finds it: a
+  universal build that compiles every C extension twice and whose user site
+  is the host user's. A venv on a host interpreter, or without
+  `pyvenv.cfg` (it runs as the base interpreter), is rebuilt.
+- **Python 3.6.** uv has none and there is no arm64 build. A 3.6 spec with
+  pinned packages (astropy 1.3, scikit-learn 0.20 to 0.22: numpy 1.16,
+  cython 0.27, scipy 1.5 have no wheel for anything newer) gets an x86_64
+  conda environment that runs under Rosetta, installed into with its own
+  pip, with `cython<3` where the spec leaves Cython unpinned (the Docker
+  image's conda supplies 0.29 there). Unpinned 3.6 specs (django 3.0 to
+  3.2) run on an arm64 Python 3.8.
+- **`pre_install`.** `sed -i 's/../../' file` runs as `sed -i '' ...` (BSD
+  sed takes the backup suffix as its own argument). These commands pin a
+  build requirement (astropy: `setuptools==68.0.0`) or a dependency (every
+  sphinx spec); when they fail the install fails or builds against other
+  versions. `apt-get` and `locale-gen` are skipped.
+- **Compiler.** `CFLAGS` turns three diagnostics back into warnings
+  (a current Apple clang makes them errors; the sources date from 2017 to
+  2023) and defines `fdopen` to itself, which keeps a zlib bundled before
+  1.2.12 from redefining it against the SDK. matplotlib links Homebrew's
+  FreeType (`MPLSETUPCFG`, `system_freetype`) in place of the 2.6.1 it
+  bundles. A session inherits both, so an extension it rebuilds compiles.
+- **Starting point.** After the install, tracked files the setup edited
+  (`pyproject.toml`, `setup.py`, `tox.ini`) are committed and untracked
+  files the build left go to `.git/info/exclude`, as the Docker image
+  commits its setup. A patch carrying the setup's edit does not apply to the
+  Docker test bed, where the edit is already made.
+
+A prediction row records `"test_env": true` when its session had the
+environment.
+
 ## Layout
 
 ```
@@ -280,7 +333,9 @@ evals/swebench/
 ├── smoke.sh                 # one preset: serve, proxy, rollout, teardown
 ├── run_rollouts.py          # scaffold driver (omp default, opencode) + SWE-bench loader
 ├── sandbox.py               # the per-instance seatbelt profile (network, second copies)
-├── eval_env.py              # per-instance venv builder
+├── eval_env.py              # per-instance environment builder (rollout and scorer)
+├── build_envs.py            # builds each instance's environment, no model (preflight)
+├── scorecard_instances.txt  # the 26 instances of a cell
 ├── no_thinking_proxy.py     # proxy on 23335: thinking off (or left alone), tool-schema reorder
 ├── vendor_omp.sh            # installs the sha-pinned omp binary into bin/ (gitignored)
 ├── opencode.json            # opencode provider config, the archived lane only
@@ -288,14 +343,15 @@ evals/swebench/
 ├── audit_rollouts.py        # leak-channel audit of archived sessions
 ├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above
 ├── compare_cells.py         # paired comparison of two cells
+├── session_stats.py         # what a cell's sessions did: turns, tool calls, test runs, loops
 ├── aggregate.py             # per-model totals over every archived run (engagement only)
 ├── perinst.sh, bakeoff.sh   # fresh server per instance; one instance across presets
-├── test_*.py                # sandbox profile, proxy rewrites, summary consistency (no model)
+├── test_*.py                # sandbox profile, proxy rewrites, environments, summaries, stats (no model)
 ├── exports/                 # predictions handed to the 3090 rig, Docker summaries back
 └── runs/                    # archived rollout artifacts
     └── <model>-<tag>-<date>/
         ├── README.md        # command, settings, result
-        ├── predictions.jsonl    # one row per instance: patch, scaffold pin, sandbox seal
+        ├── predictions.jsonl    # one row per instance: patch, scaffold pin, sandbox seal, test_env
         ├── predictions/<inst>.diff
         ├── scores.jsonl     # score_local.py
         ├── sandbox/<inst>.sb    # the profile the session ran under
