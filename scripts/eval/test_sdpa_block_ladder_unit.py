@@ -47,9 +47,15 @@ check(all(blocks_for(a) <= blocks_for(b) for a, b in zip(deep, deep[1:])), "the 
 check(sdpa_blocks.is_narrow(128, 32, 4) and not sdpa_blocks.is_narrow(256, 16, 2)
       and not sdpa_blocks.is_narrow(128, 16, 4) and not sdpa_blocks.is_narrow(512, 32, 4),
       "narrow: 8 or more query heads per KV head of width 128 or less")
-got = {n: blocks_for(n, narrow=True) for n in (1024, 16_384, 32_767, 32_768, 98_304, 196_608, 196_609, 262_144)}
-check(got == {1024: 0, 16_384: 0, 32_767: 0, 32_768: 192, 98_304: 192, 196_608: 192, 196_609: 384, 262_144: 384},
-      f"narrow: MLX's ladder below 32,768 keys, then 192 blocks, 384 past 196,608 ({got})")
+got = {n: blocks_for(n, narrow=True) for n in (1024, 16_384, 32_767, 32_768, 64_993, 129_873, 174_080, 196_608, 196_609, 262_144)}
+check(got == {1024: 0, 16_384: 0, 32_767: 0, 32_768: 192, 64_993: 384, 129_873: 768, 174_080: 1024, 196_608: 1024,
+              196_609: 0, 262_144: 0},
+      f"narrow: MLX's ladder below 32,768 keys and past 196,608; between, about 170 keys a block ({got})")
+narrow_depths = list(range(32_768, 196_609, 4096))
+check(all(blocks_for(n, narrow=True) % 64 == 0 and 192 <= blocks_for(n, narrow=True) <= 1024 for n in narrow_depths),
+      "narrow: every count is a multiple of 64 between 192 and MLX's 1,024")
+check(all(blocks_for(a, narrow=True) <= blocks_for(b, narrow=True) for a, b in zip(narrow_depths, narrow_depths[1:])),
+      "narrow: the count never falls as the context grows")
 check(SdpaBlockLadder(True, narrow=True).apply(1) == 0, "narrow holder, shallow: MLX's own ladder")
 
 # --- the holder ---------------------------------------------------------------
