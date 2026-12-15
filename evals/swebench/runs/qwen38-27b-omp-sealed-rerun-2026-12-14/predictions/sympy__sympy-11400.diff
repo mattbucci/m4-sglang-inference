@@ -1,0 +1,35 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..7da1e6982 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -251,6 +251,30 @@ def _print_For(self, expr):
+     def _print_sign(self, func):
+         return '((({0}) > 0) - (({0}) < 0))'.format(self._print(func.args[0]))
+ 
++    def _print_sinc(self, expr):
++        from sympy import Ne, Piecewise
++        x = expr.args[0]
++        p = Piecewise((sin(x)/x, Ne(x, 0)), (1, True))
++        return self._print(p)
++
++    def _print_Relational(self, expr):
++        from sympy import Eq
++        PREC = precedence(expr)
++        charmap = {
++            "==": ' == ',
++            "!=": ' != ',
++        }
++        if isinstance(expr, Eq):
++            if expr.lhs == expr.rhs:
++                return '1'
++            return self._print_not_supported(expr)
++        rel_op = charmap.get(expr.rel_op, None)
++        if rel_op is None:
++            return self._print_not_supported(expr)
++        return '(%s%s%s)' % (self.parenthesize(expr.lhs, PREC),
++                                rel_op,
++                                self.parenthesize(expr.rhs, PREC))
++
+     def indent_code(self, code):
+         """Accepts a string of code or a list of code lines"""
+ 

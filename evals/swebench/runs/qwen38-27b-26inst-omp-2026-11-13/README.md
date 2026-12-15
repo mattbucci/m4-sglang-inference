@@ -43,3 +43,11 @@ thinking off through the proxy, sealed harness, 1800 s per instance, context win
 | sphinx-doc__sphinx-10451 | 880 | 2187 | f2p 0/2, p2p 80/80 |
 | sympy__sympy-11400 | 873 | 1041 | resolved |
 | sympy__sympy-11870 | 910 | 1544 | f2p 0/1, p2p 58/58 |
+
+## Second-copy read (audit of 2026-12-14)
+
+The `sympy__sympy-11400` session read the checkout of `sympy__sympy-11870` under the work root: its
+`_print_sinc` and `.test.patch` (`audit_rollouts.py --only copy`, issue #55); no other session of this cell
+read a second copy. Rolled out again under the copy seal it does not resolve
+(`../qwen38-27b-omp-sealed-rerun-2026-12-14/`), so this cell reads **local 5/26**, not 6/26; the export
+carries the sealed session's patch for that instance.

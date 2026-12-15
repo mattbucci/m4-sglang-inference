@@ -160,7 +160,7 @@ or this table no longer matches the runs):
 |---|:-:|:-:|:-:|--:|---|
 | qwen36, omp | 26/26 | 4/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
 | coder-30b, omp | 25/26 | 1/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
-| Qwen3.8-27B, omp | 24/26 | 6/26 | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
+| Qwen3.8-27B, omp | 24/26 | 5/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
 | qwen3-moe, omp | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
 | nemotron-30b, omp | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
 | qwen36, opencode | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |

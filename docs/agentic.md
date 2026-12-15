@@ -30,13 +30,21 @@ across all 12 ecosystems in the 26-instance test set.**
   archive for each channel. The copy rule is the newest: 21 of 525 archived sessions had read a
   second copy before it, three of them instances the local scorer resolves, and those three were
   rolled out again under it. Qwen4's `pylint-5859` session wrote the same patch byte for byte and
-  resolves; the Inkling LoopCD `flask-4045` session does not, which takes that cell from 7/26 to
-  6/26. Under the seal Qwen3.8-27B writes the
+  resolves; the Inkling LoopCD `flask-4045` and Qwen3.8 `sympy-11400` sessions do not, which takes
+  those cells from 7/26 to 6/26 and from 6/26 to 5/26. Under the seal Qwen3.8-27B writes the
   upstream change on all three smoke instances in 4–8 min each, the Qwopus3.8-27B-Coder-Flash
   build patches the same three (two the upstream change, one its regex half;
   `evals/swebench/runs/qwopus38-27b-coder-flash-sealed-131k-2026-11-02/`), and Flint bash-only
   at 64K engages 5/26 with every instance at the 1800 s cap
   ([evals/swebench/README.md](../evals/swebench/README.md)).
+- **Environments:** a session is meant to get a venv with the repository's pinned dependencies,
+  so the model can run tests between edits. In every omp cell archived before the harness fix,
+  21 of 26 sessions ran without one, on the prompt that says tests are unavailable: the rollout
+  venvs lived under `/tmp`, the system cleaner had removed their `pyvenv.cfg`, and installs
+  through them failed. The cells are comparable with each other and all understate a session
+  with a test loop. Rollout environments now live under `~/.cache/m4-swebench/rollout/`, a
+  damaged one is rebuilt, and the local scorer's own count of buildable environments (18 of 26)
+  is the expectation for a cell run on the fixed harness.
 - **Dense 27B comparators on the same 26 instances, sealed, 1800 s cap:** the
   Qwopus3.8-27B-Coder-Flash build engages 23/26 (22 on the canonical file) and stock
   Qwen3.8-27B 22/26 (21), against qwen36's 26/26 at a 900 s cap; the two dense builds trade
@@ -45,8 +53,7 @@ across all 12 ecosystems in the 26-instance test set.**
   9–10 h where qwen36's took 87 min at 13 vs 57 tok/s decode
   (`evals/swebench/runs/{qwopus38-27b-coder-flash,qwen38-27b-community}-26inst-sealed-2026-11-02/`;
   both exports await Docker scoring). Under omp the same pair reads 23/26 non-empty and local
-  4/26 for Qwopus against 24/26 and 6/26 for stock (one flip for Qwopus, three for stock, exact
-  McNemar p = 0.63: not separable from sampling noise;
+  4/26 for Qwopus against 24/26 and 5/26 for stock (not separable from sampling noise;
   `evals/swebench/runs/qwopus38-coder-flash-26inst-omp-2026-11-30/`).
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
   (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
@@ -68,7 +75,7 @@ across all 12 ecosystems in the 26-instance test set.**
 | Rank | Preset | Why | Agentic verdict |
 |:----:|--------|-----|-----------------|
 | **1** | **`qwen36`** (Qwen3.6-35B-A3B-4bit) | Only model to complete the agentic loop on M4 in a 9-model bake-off; MoE 3B-active decode speed appears load-bearing. Use with [`no_thinking_proxy`](../evals/swebench/no_thinking_proxy.py). | engagement 26/26; **Docker 9/26 = 34.6%** |
-| 2 | `qwen36-27b` + Qwopus3.8-27B-Coder-Flash or stock Qwen3.8-27B | Dense DeltaNet 27B at 13 tok/s: finds the right file nearly as often as qwen36 but half the instances hit a 30-minute cap; the coding fine-tune and its base trade instances rather than one dominating. Stock Qwen3.8-27B under omp writes 24/26 patches and resolves the most on the local scorer, in 476 min against 81. | omp: engagement 24/26, local 6/26 (stock); opencode: 23/26 (Qwopus), 22/26 (stock); Docker scoring pending |
+| 2 | `qwen36-27b` + Qwopus3.8-27B-Coder-Flash or stock Qwen3.8-27B | Dense DeltaNet 27B at 13 tok/s: finds the right file nearly as often as qwen36 but half the instances hit a 30-minute cap; the coding fine-tune and its base trade instances rather than one dominating. Stock Qwen3.8-27B under omp writes 24/26 patches and resolves 5/26 on the local scorer, in 476 min against 81. | omp: engagement 24/26, local 5/26 (stock); opencode: 23/26 (Qwopus), 22/26 (stock); Docker scoring pending |
 | 3 | `inkling2` (Inkling-2-Mini, DSpark) | Looped MoE on native caches: under omp it writes 19/26 patches and resolves as many as the dense 27B builds on the local scorer, in 441 min at an 1800 s cap (9 instances at the cap). DSpark keeps 2.26 tokens per forward under sampled decoding, and the native prefix cache serves 1,149 of 1,177 turns. Thinking runs at its default effort (`enable_thinking` does not switch it). The R9700 scores it 179/300 on the full Lite set, level with Qwen3.8-27B. | engagement 19/26, local 5/26; Docker scoring pending |
 | 4 | `qwen4` (Qwen4-35B-A3B-4bit, MTP head) | The production model resolves as many as qwen36 on the local scorer (a different four) at 66 tok/s flat to 113K, but repeats one tool call 17 to 198 times on 7 of 26 instances and hits the 900 s cap on 11; 3,200 turns against qwen36's 1,124. The card's non-thinking profile makes the loops worse (presence penalties count one reply, the loops run across turns). | engagement 21/26; local 4/26; Docker 7/26 = 26.9 % |
 | 5 | `qwen35` (Qwen3.5-27B-4bit) | Capability-equivalent to qwen36 at ~15× the wall time: same patches where qwen36 succeeds, same misses where it fails. | SWE-bench Lite 1/3 |
