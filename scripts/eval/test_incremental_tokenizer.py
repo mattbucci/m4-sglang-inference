@@ -57,9 +57,12 @@ def main():
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     hay = prose()
-    results = []; fails = 0
+    results = []; fails = 0; skipped = 0
     for name in a.presets.split(","):
         path = snapshot(PRESETS[name])
+        if not os.path.isfile(os.path.join(path, "tokenizer.json")):
+            # A preset whose checkpoint is not in the cache is not a failure of the tokenizer path.
+            print(f"{name}: not in the Hugging Face cache, skipped"); skipped += 1; continue
         try:
             tok = AutoTokenizer.from_pretrained(path)
         except Exception as e:  # noqa: BLE001
@@ -122,7 +125,9 @@ def main():
         results.append(row); fails += 1 if mism else 0
     if a.out:
         json.dump({"timestamp": time.strftime("%Y-%m-%d %H:%M"), "results": results}, open(a.out, "w"), indent=1); print("wrote", a.out)
-    print("RESULT:", "FAIL" if fails else "PASS"); return 1 if fails else 0
+    if not results and not fails:
+        print("SKIP: no preset's tokenizer is in the Hugging Face cache"); return 0
+    print("RESULT:", "FAIL" if fails else "PASS", f"({len(results)} presets, {skipped} not cached)"); return 1 if fails else 0
 
 
 if __name__ == "__main__":

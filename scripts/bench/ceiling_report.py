@@ -102,12 +102,24 @@ COSTS_CACHE = os.path.join(fleet.BENCH_DIR, "checkpoint-costs.json")
 
 
 def hub_headers(repo):
-    """(config, tensor headers) of a Hub checkpoint without its weights."""
+    """(config, tensor headers) of a Hub checkpoint without its weights. The two
+    small files the Hub client fetches are removed again: a cache folder that
+    holds a config and no weights reads as a cached checkpoint to tools that
+    scan the cache."""
+    import shutil
+
     from huggingface_hub import get_safetensors_metadata, hf_hub_download
 
-    with open(hf_hub_download(repo, "config.json")) as fh:
-        cfg = json.load(fh)
-    meta = get_safetensors_metadata(repo)
+    repo_dir = os.path.join(HUB, "models--" + repo.replace("/", "--"))
+    had = os.path.isdir(repo_dir)
+    try:
+        with open(hf_hub_download(repo, "config.json")) as fh:
+            cfg = json.load(fh)
+        meta = get_safetensors_metadata(repo)
+    finally:
+        if not had and os.path.isdir(repo_dir) and not glob.glob(
+                os.path.join(repo_dir, "snapshots", "*", "*.safetensors")):
+            shutil.rmtree(repo_dir, ignore_errors=True)
     tensors = {name: {"dtype": info.dtype, "shape": list(info.shape)}
                for file in meta.files_metadata.values() for name, info in file.tensors.items()}
     return cfg, tensors

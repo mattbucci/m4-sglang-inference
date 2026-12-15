@@ -65,6 +65,13 @@ jobs:
           python scripts/eval/test_swa_snapshot_unit.py
           python scripts/eval/test_pool_backed_cache_unit.py
           python scripts/eval/test_release_finished_request_unit.py
+      - name: Harness tests (no model)
+        # The SWE-bench sandbox profile under sandbox-exec, the proxy's request rewrites, the
+        # cell summaries against their runs, the quality eval's answer extraction.
+        run: |
+          source scripts/common.sh
+          activate_venv
+          bash scripts/eval/run_unit_tests.sh sandbox_profile proxy_rewrites bakeoff_summaries eval_extraction
       - name: MLX device probe
         run: |
           source scripts/common.sh
