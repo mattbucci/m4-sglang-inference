@@ -7,8 +7,11 @@ count from scores.jsonl (score_local.py), the official Docker count from the
 summary the 3090 rig exported. A count a run has no receipt for stays null and
 the chart draws no bar for it.
 
-  python3 evals/swebench/aggregate_bakeoff.py     # writes benchmarks/quality/bakeoff-*.json
+  python3 evals/swebench/aggregate_bakeoff.py             # writes benchmarks/quality/bakeoff-*.json
+  python3 evals/swebench/aggregate_bakeoff.py --update-readme  # and rewrites the table of evals/swebench/README.md
+  python3 evals/swebench/aggregate_bakeoff.py --check     # the summaries on disk match the runs
 """
+import argparse
 import json
 import os
 
@@ -18,7 +21,8 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 
 # key, chart label, preset, scaffold, run dir (or predictions export), extras.
 # local_resolved is given where the score is recorded in another cell's README
-# instead of a scores.jsonl; docker is a summary under exports/.
+# instead of a scores.jsonl; docker is a summary under exports/; sealed_reruns
+# are run dirs whose instances replace the cell's own (see summarize).
 CELLS = [
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
@@ -29,7 +33,7 @@ CELLS = [
     {"key": "qwen3-moe-omp", "label": "qwen3-moe, omp", "preset": "qwen3-moe", "scaffold": "omp",
      "run": "runs/qwen3-moe-26inst-omp-2026-11-13", "wall_min": 58},
     {"key": "nemotron-30b-omp", "label": "nemotron-30b, omp", "preset": "nemotron-30b", "scaffold": "omp",
-     "run": "runs/nemotron-30b-26inst-omp-2026-11-13", "wall_min": 126},
+     "run": "runs/nemotron-30b-intent-last-omp-26inst-2026-12-06", "wall_min": 123},
     {"key": "qwen36-opencode", "label": "qwen36, opencode", "preset": "qwen36", "scaffold": "opencode",
      "run": "runs/qwen36-26inst-p023-2026-10-31", "wall_min": 87, "local_resolved": 5,
      "local_source": "runs/qwen36-26inst-omp-2026-11-08/README.md"},
@@ -38,6 +42,8 @@ CELLS = [
      "docker": "exports/qwen36-docker-summary.json"},
     {"key": "qwopus38-opencode", "label": "Qwopus3.8-27B-Coder-Flash, opencode", "preset": "qwen36-27b",
      "scaffold": "opencode", "run": "runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02"},
+    {"key": "qwopus38-omp", "label": "Qwopus3.8-27B-Coder-Flash, omp", "preset": "qwen36-27b", "scaffold": "omp",
+     "run": "runs/qwopus38-coder-flash-26inst-omp-2026-11-30", "wall_min": 384},
     {"key": "qwen38-opencode", "label": "Qwen3.8-27B, opencode", "preset": "qwen36-27b", "scaffold": "opencode",
      "run": "runs/qwen38-27b-community-26inst-sealed-2026-11-02"},
     {"key": "flint-omp", "label": "Flint oQ8e, omp bash-only", "preset": "flint", "scaffold": "omp",
@@ -49,7 +55,7 @@ CELLS = [
     {"key": "inkling2-loopcd-hidden-omp", "label": "Inkling-2-Mini + LoopCD-Hidden, omp", "preset": "inkling2",
      "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479},
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
-     "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226},
+     "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json"},
 ]
 
 
@@ -60,36 +66,113 @@ def _jsonl(path):
 
 def summarize(cell):
     preds_path = cell.get("predictions") or os.path.join(cell["run"], "predictions.jsonl")
-    preds = _jsonl(os.path.join(HERE, preds_path))
+    preds = {p["instance_id"]: p for p in _jsonl(os.path.join(HERE, preds_path))}
+    scores_path = os.path.join(HERE, cell.get("run", ""), "scores.jsonl")
+    scores = None
+    if cell.get("run") and os.path.exists(scores_path):
+        scores = {s["instance_id"]: s for s in _jsonl(scores_path)}
+    # A session that read a second copy of the code under test (audit_rollouts.py,
+    # class copy) was rolled out again under the copy seal: the rerun's prediction
+    # and local score replace the session's own.
+    rerun = []
+    for rr in cell.get("sealed_reruns", []):
+        rdir = os.path.join(HERE, rr)
+        rscores = {s["instance_id"]: s for s in _jsonl(os.path.join(rdir, "scores.jsonl"))}
+        for p in _jsonl(os.path.join(rdir, "predictions.jsonl")):
+            iid = p["instance_id"]
+            rerun.append(iid)
+            preds[iid] = p
+            if scores is not None:
+                scores[iid] = rscores.get(iid, {"instance_id": iid, "resolved": False})
     out = {"key": cell["key"], "label": cell["label"], "preset": cell["preset"], "scaffold": cell["scaffold"],
            "total_predictions": len(preds),
-           "non_empty": sum(1 for p in preds if (p.get("model_patch") or "").strip()),
+           "non_empty": sum(1 for p in preds.values() if (p.get("model_patch") or "").strip()),
            "resolved_local": cell.get("local_resolved"), "resolved_docker": None,
            "wall_min": cell.get("wall_min"),
            "source": "evals/swebench/" + (cell.get("run") or cell["predictions"])}
     if "local_source" in cell:
         out["local_source"] = "evals/swebench/" + cell["local_source"]
-    scores = os.path.join(HERE, cell.get("run", ""), "scores.jsonl")
-    if cell.get("run") and os.path.exists(scores):
-        out["resolved_local"] = sum(1 for s in _jsonl(scores) if s.get("resolved"))
+    if scores is not None:
+        out["resolved_local"] = sum(1 for s in scores.values() if s.get("resolved"))
+    if rerun:
+        out["sealed_reruns"] = {"instances": rerun,
+                                "sources": ["evals/swebench/" + rr for rr in cell["sealed_reruns"]]}
     if "docker" in cell:
         with open(os.path.join(HERE, cell["docker"])) as fh:
-            out["resolved_docker"] = json.load(fh)["resolved"]
+            summary = json.load(fh)
+        # The Docker verdict of a rerun instance belongs to the session that read the copy.
+        dropped = [i for i in rerun if (summary.get("per_instance") or {}).get(i) == "resolved"]
+        out["resolved_docker"] = summary["resolved"] - len(dropped)
         out["docker_source"] = "evals/swebench/" + cell["docker"]
+        if dropped:
+            out["docker_excluded"] = dropped
     return out
 
 
+def markdown(rows):
+    """The cells as a markdown table (evals/swebench/README.md)."""
+    lines = ["| Cell | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |", "|---|:-:|:-:|:-:|--:|---|"]
+    for r in rows:
+        n = r["total_predictions"]
+        local = "·" if r["resolved_local"] is None else f"{r['resolved_local']}/{n}"
+        docker = "·" if r["resolved_docker"] is None else f"{r['resolved_docker']}/{n}"
+        note = ""
+        if r.get("sealed_reruns"):
+            note = f" ({len(r['sealed_reruns']['instances'])} rerun sealed)"
+        wall = f"{r['wall_min']} min" if r.get("wall_min") else "·"
+        src = r["source"].replace("evals/swebench/", "")
+        lines.append(f"| {r['label']} | {r['non_empty']}/{n} | {local}{note} | {docker} | {wall} | `{src}` |")
+    return "\n".join(lines)
+
+
+README = os.path.join(HERE, "README.md")
+BEGIN, END = "<!-- cells:begin -->", "<!-- cells:end -->"
+
+
+def readme_with(table):
+    text = open(README).read()
+    i, j = text.index(BEGIN) + len(BEGIN), text.index(END)
+    return text[:i] + "\n" + table + "\n" + text[j:]
+
+
 def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--markdown", action="store_true", help="also print the cells as a markdown table")
+    ap.add_argument("--update-readme", action="store_true",
+                    help="also rewrite the cells table of evals/swebench/README.md")
+    ap.add_argument("--check", action="store_true",
+                    help="write nothing; exit 1 when a summary on disk or the README table differs from what "
+                         "the runs give")
+    a = ap.parse_args()
+    rows, stale = [], []
     for order, cell in enumerate(CELLS):
         row = summarize(cell)
         row["order"] = order
+        rows.append(row)
         path = os.path.join(OUT, f"bakeoff-{cell['key']}.json")
+        text = json.dumps(row, indent=2) + "\n"
+        if a.check:
+            if not os.path.exists(path) or open(path).read() != text:
+                stale.append(os.path.basename(path))
+            continue
         with open(path, "w") as fh:
-            json.dump(row, fh, indent=2)
-            fh.write("\n")
+            fh.write(text)
         print(f"{row['label']}: non-empty {row['non_empty']}/{row['total_predictions']}, "
               f"local {row['resolved_local']}, docker {row['resolved_docker']}")
+    if a.markdown:
+        print(markdown(rows))
+    want = readme_with(markdown(rows))
+    if a.update_readme and not a.check:
+        with open(README, "w") as fh:
+            fh.write(want)
+        print("README.md: cells table written")
+    if a.check:
+        if open(README).read() != want:
+            stale.append("README.md cells table")
+        print("bakeoff summaries: " + ("stale: " + ", ".join(stale) if stale else f"{len(rows)} match their runs"))
+        return 1 if stale else 0
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
