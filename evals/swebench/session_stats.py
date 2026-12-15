@@ -12,6 +12,10 @@ and the rollout log:
   ctx        the largest prompt a turn was sent, in tokens
   tests      bash calls that run a test runner (pytest, runtests.py, tox, unittest)
   repeat     how often the session's most repeated tool call was made
+  cycle      turns in the session's longest stretch of calls that repeat with
+             a period of 1 to 4 turns (`git diff`, `sed -n`, `git diff`, ...);
+             omp interrupts five identical calls in a row (`redirects` in
+             --json counts those), which a longer period never trips
 
     python3 evals/swebench/session_stats.py runs/<cell> [runs/<cell> ...]
     python3 evals/swebench/session_stats.py runs/<cell> --instances   # one row per session
@@ -48,12 +52,32 @@ def call_key(name, args) -> str:
     return f"{name} {json.dumps(args, sort_keys=True)}"
 
 
+MAX_PERIOD = 4
+REDIRECT = "tool-call-loop-redirect"
+
+
+def longest_cycle(turns: list[str]) -> tuple[int, int]:
+    """(turns, period) of the longest stretch in which every turn's calls equal
+    those `period` turns earlier, for the shortest such period up to MAX_PERIOD.
+    A stretch counts from its second lap: one repeat of a call is not a loop."""
+    best = (0, 0)
+    for period in range(1, MAX_PERIOD + 1):
+        run = 0
+        for i in range(period, len(turns)):
+            run = run + 1 if turns[i] and turns[i] == turns[i - period] else 0
+            if run >= period and run + period > best[0]:
+                best = (run + period, period)
+    return best
+
+
 def session(path: Path) -> dict:
     """Counts for one session file."""
     turns = out = thinking_turns = ctx = tests = 0
     tools, bash, calls = collections.Counter(), collections.Counter(), collections.Counter()
-    stop = None
+    stop, redirects, per_turn = None, 0, []
     for line in path.open(errors="replace"):
+        if REDIRECT in line and line.startswith('{"type":"custom_message"'):
+            redirects += 1
         if '"assistant"' not in line:
             continue
         try:
@@ -69,6 +93,8 @@ def session(path: Path) -> dict:
         stop = m.get("stopReason")
         blocks = [b for b in (m.get("content") or []) if isinstance(b, dict)]
         thinking_turns += any(b.get("type") == "thinking" and (b.get("thinking") or "").strip() for b in blocks)
+        per_turn.append("|".join(sorted(call_key(b.get("name") or "?", b.get("arguments") or {})
+                                        for b in blocks if b.get("type") == "toolCall")))
         for b in blocks:
             if b.get("type") != "toolCall":
                 continue
@@ -79,8 +105,10 @@ def session(path: Path) -> dict:
                 cmd = command_of(args)
                 tests += bool(TEST_RUN.search(cmd))
                 bash[next((k for k, rx in BASH_KIND if rx.search(cmd)), "other")] += 1
+    cycle, period = longest_cycle(per_turn)
     return {"turns": turns, "out": out, "thinking_turns": thinking_turns, "ctx": ctx, "tests": tests,
-            "tools": dict(tools), "bash": dict(bash), "repeat": max(calls.values(), default=0), "stop": stop}
+            "tools": dict(tools), "bash": dict(bash), "repeat": max(calls.values(), default=0), "stop": stop,
+            "cycle": cycle, "period": period, "redirects": redirects}
 
 
 def rollout_log(run: Path) -> dict:
@@ -91,7 +119,7 @@ def rollout_log(run: Path) -> dict:
             m = re.match(r"\[\d+/\d+\] (\S+)", line)
             if m:
                 cur = rows.setdefault(m.group(1), {})
-            elif cur is not None and "env:" in line:
+            elif cur is not None and "env:" in line and "setup committed" not in line:
                 cur["env"] = "venv ready" in line
             elif cur is not None and (m := re.search(r"done rc=(-?\d+) elapsed=([\d.]+)s", line)):
                 cur["rc"], cur["seconds"] = int(m.group(1)), float(m.group(2))
@@ -149,6 +177,9 @@ def totals(rows: dict) -> dict:
         "ran_tests": sum(1 for s in rows.values() if s["tests"]),
         "test_runs": sum(s["tests"] for s in rows.values()),
         "repeat_17": sum(1 for s in rows.values() if s["repeat"] >= 17),
+        "cycle_10": sum(1 for s in rows.values() if s["cycle"] >= 10),
+        "cycle_turns": sum(s["cycle"] for s in rows.values() if s["cycle"] >= 10),
+        "redirects": sum(s["redirects"] for s in rows.values()),
         "tools": dict(tools.most_common()),
         "bash": dict(bash.most_common()),
     }
@@ -166,24 +197,26 @@ def main():
         print()
         return
     print("| Cell | sessions | env built | ended on their own | at the cap | turns | output tok / turn | turns with "
-          "reasoning | median s | sessions that ran tests | test runs | sessions with a call repeated 17+ times |")
-    print("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
+          "reasoning | median s | sessions that ran tests | test runs | sessions with a call repeated 17+ times | "
+          "sessions with a cycle of 10+ turns | turns in those cycles | omp loop interrupts |")
+    print("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
     for r, rows in cells.items():
         t = totals(rows)
         print(f"| `{Path(r).name}` | {t['sessions']} | {t['env']} | {t['own_end']} | {t['cap']} | {t['turns']} | "
               f"{t['out_per_turn']} | {t['thinking_share']:.0%} | {t['median_s']} | {t['ran_tests']} | "
-              f"{t['test_runs']} | {t['repeat_17']} |")
+              f"{t['test_runs']} | {t['repeat_17']} | {t['cycle_10']} | {t['cycle_turns']} | {t['redirects']} |")
     for r, rows in cells.items():
         t = totals(rows)
         print(f"\n`{Path(r).name}` tool calls: " + ", ".join(f"`{k}` {v}" for k, v in t["tools"].items()))
         print("bash calls by first command: " + ", ".join(f"{k} {v}" for k, v in t["bash"].items()))
         if a.instances:
-            print("\n| Instance | env | end | s | turns | out tok | ctx | tests | repeat |")
-            print("|---|:-:|:-:|--:|--:|--:|--:|--:|--:|")
+            print("\n| Instance | env | end | s | turns | out tok | ctx | tests | repeat | cycle (period) |")
+            print("|---|:-:|:-:|--:|--:|--:|--:|--:|--:|--:|")
             for name, s in rows.items():
                 env = {True: "yes", False: "no"}.get(s.get("env"), "?")
                 print(f"| `{name}` | {env} | {s['end']} | {s.get('seconds', 0):.0f} | {s['turns']} | {s['out']} | "
-                      f"{s['ctx']} | {s['tests']} | {s['repeat']} |")
+                      f"{s['ctx']} | {s['tests']} | {s['repeat']} | "
+                      + (f"{s['cycle']} ({s['period']}) |" if s["cycle"] else "· |"))
 
 
 if __name__ == "__main__":

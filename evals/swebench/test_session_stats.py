@@ -72,6 +72,32 @@ try:
         json.dumps({"instance_id": "repo__b-2", "test_env": True, "rollout_returncode": 0, "rollout_seconds": 50}) + "\n")
     sb = st.cell(run)["repo__b-2"]
     check("row fields override the log", sb["env"] is True and sb["rc"] == 0 and sb["seconds"] == 50.0, sb)
+
+    # Loops. omp interrupts five identical calls in a row; a cycle of two calls never trips it.
+    check("no cycle in a session that moves on", sa["cycle"] <= 3 and sa["redirects"] == 0, sa)
+    c = run / "sessions" / "repo__c-3"
+    c.mkdir(parents=True)
+    rows = [assistant([call("read", path="x.py")])]
+    for n in range(20):
+        rows.append(assistant([call("bash", command="git diff", i="Final diff")]))
+        rows.append(assistant([call("bash", command="sed -n '35,35p' x.py", i=f"line {n}")]))
+    rows.append({"type": "custom_message", "customType": "tool-call-loop-redirect", "content": "<system-interrupt>"})
+    rows += [assistant([call("bash", command="ls")]) for _ in range(5)]
+    (c / "s.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    (run / "rollout.log").write_text(
+        "[1/1] repo__c-3  repo=r/c  base=abc\n  env: venv ready (3.9, 2 pkgs)\n"
+        "  env: setup committed 1 file(s), ignores 0 path(s)\n")
+    sc = st.cell(run)["repo__c-3"]
+    check("a two-call cycle is counted in turns, with its period", (sc["cycle"], sc["period"]) == (40, 2), sc)
+    check("omp's interrupts are counted", sc["redirects"] == 1, sc["redirects"])
+    check("the setup-commit line does not unset the environment", sc["env"] is True, sc)
+    check("longest_cycle: period 1", st.longest_cycle(["a"] * 6 + ["b"]) == (6, 1))
+    check("longest_cycle: period 3", st.longest_cycle(list("xabcabcabcy")) == (9, 3))
+    check("longest_cycle: one repeat of a pair is not a loop", st.longest_cycle(list("abab"))[0] == 4
+          and st.longest_cycle(list("abac"))[0] == 0, st.longest_cycle(list("abac")))
+    check("longest_cycle: turns without a call do not match", st.longest_cycle(["", "", "", ""]) == (0, 0))
+    t = st.totals(st.cell(run))
+    check("totals count the looping session", (t["cycle_10"], t["cycle_turns"], t["redirects"]) == (1, 40, 1), t)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 
