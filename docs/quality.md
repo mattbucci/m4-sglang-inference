@@ -51,9 +51,9 @@ SWE-bench smoke 3/3 byte-identical, decode within 2.4% on the 3.6 build
 (`benchmarks/quality/fidelity/`). The same converter builds `Jackrong/Qwopus3.8-27B-Coder-Flash` (a Qwen3.8-27B coding fine-tune
 with no other MLX release), published as `mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit`
 (recipe `benchmarks/quality/qwopus38-coder-flash-quant-recipe-2026-11-02.json`, scan clean,
-validator 3/3, probe trio STRONG, sealed SWE-bench smoke 3/3). The two Qwen builds stay opt-in local builds:
-`MODEL=~/AI/models/Qwen3.6-35B-A3B-4bit-inhouse scripts/launch.sh qwen36` and
-`MODEL=~/AI/models/Qwen3.8-27B-4bit-inhouse scripts/launch.sh qwen36-27b`.
+validator 3/3, probe trio STRONG, sealed SWE-bench smoke 3/3). The two Qwen builds are opt-in
+and not published: the converter writes them (15 to 19 GB each, from the base weights) and
+`MODEL=<output dir> scripts/launch.sh qwen36` or `qwen36-27b` serves them.
 
 ## Checkpoint audits
 

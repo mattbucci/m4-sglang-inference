@@ -130,7 +130,7 @@ Checkpoint audits and the in-house 4-bit builds:
 
 | Preset | Model | Notes |
 |--------|-------|-------|
-| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | agentic + vision; `MODEL=~/AI/models/Qwen3.6-35B-A3B-4bit-inhouse` for the in-house build |
+| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | agentic + vision; `MODEL=<dir>` serves an in-house build (docs/quality.md) |
 | `coder-30b` [OK] | Qwen3-Coder-30B-A3B-DWQ MoE | fastest decode, direct chat-completion codegen |
 | `qwen3-moe` [OK] | Qwen3-30B-A3B-DWQ MoE | |
 | `qwen3-32b` [OK] | Qwen3-32B-DWQ dense | 32K ceiling (dense attention) |

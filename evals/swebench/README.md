@@ -23,7 +23,8 @@ README's quality table don't predict agentic capability on this hardware
 ```
 SWE-bench Lite (princeton-nlp/SWE-bench_Lite)
   └── run_rollouts.py (HF dataset loader + ancestor-only checkout + scaffold driver)
-      └── sandbox-exec localhost-only.sb (no network past this host)
+      └── sandbox-exec <run>/sandbox/<instance>.sb (sandbox.py: no network past this host,
+          no second copy of the code under test readable)
           └── omp 18.12.2 --yolo --no-title -p --thinking off
               (tools read bash edit eval glob grep wait todo write; task/web_search off;
                provider from <run>/omp-agent/models.yml, session jsonl in <run>/sessions/)
@@ -71,11 +72,10 @@ produces a 0-byte diff (reasoning is invisible). With the proxy, qwen36
 makes 6 tool calls including 1 `edit` and produces a 506-byte patch
 that targets the canonical bug location.
 
-## Sealed harness: the answer cannot be downloaded
+## Sealed harness: the answer cannot be downloaded or found on the host
 
-Three channels would let a session obtain the upstream fix instead of
-writing one, and the archive shows two of them being used (neither session
-produced a patch):
+Four channels would let a session obtain the upstream fix instead of
+writing one, and the archive shows three of them being used:
 
 - **Web tools.** opencode's `webfetch` pulled the post-fix
   `astropy/modeling/separable.py` from three later release tags during a
@@ -86,11 +86,28 @@ produced a patch):
 - **Package index / git over the network.** A Flint session on
   `astropy-14182` ran `pip download astropy==6.0`, unpacked the wheel and
   read the fixed `rst.py` and its tests. `run_rollouts.py` runs the scaffold under
-  a seatbelt profile (`localhost-only.sb`: `deny network-outbound` except
-  `localhost`), inherited by every process its bash tool spawns, so curl,
+  a seatbelt profile (`sandbox.py` writes one per instance: `deny network-outbound`
+  except `localhost`), inherited by every process its bash tool spawns, so curl,
   pip, git and DNS fail; the model's server and the proxy are on 127.0.0.1.
   `SWEBENCH_SANDBOX=0` lifts it (Linux hosts: no seal, use a network
   namespace).
+- **Second copies on the host.** A rollout here is a process on the host, not
+  a container, and a stuck agent searches the filesystem (`find / -name
+  ccode.py`). It finds the serving environment's own `site-packages/sympy`,
+  `matplotlib`, `flask` or `_pytest` (years newer, with the fix), the work
+  tree of another instance of the same repository (a later base commit), and
+  the local scorer's work trees, which hold `.model.patch` and `.test.patch`.
+  23 of 525 archived sessions in 11 runs read one (the 3090 rig found the
+  same class inside the official images: its issue 49); three of those are
+  locally resolved instances, and a session like that is rolled out again
+  under the seal before its cell is read (`docs/agentic.md`). The same profile now denies reads of every
+  `site-packages/<package under test>`, conda `pkgs/<package>-*`, pip's
+  vendored `requests` on `psf/requests` instances, the work and environment
+  roots except the session's own, the mirrors, the scorer's trees, the
+  dataset cache, the uv and pip caches and the archived runs and exports of
+  this rig and its sisters. `test_sandbox_profile.py` runs the profile
+  (46 checks, no model); a sealed row carries
+  `"sandbox": "localhost-only, no second copies"`.
 - **Future history in the checkout.** A plain clone of the mirror carried
   every branch and tag: 50,492 commits reachable on astropy where the base
   commit reaches 32,966, the fix merge among them (`git log --all`,
@@ -103,12 +120,16 @@ produced a patch):
 
 `audit_rollouts.py` scans every archived session (opencode event logs and
 omp session rows; omp's `web_search`/`github` calls, a `read` of a URL and
-`eval` code that fetches count as web/network) for the three channels and
-prints the patch size the session produced:
+`eval` code that fetches count as web/network) for the channels and
+prints the patch size the session produced. Its `copy` class is a tool call
+that names a second copy; `search` is a file search rooted outside the
+checkout, reported but not counted as a leak:
 
 ```
-python3 evals/swebench/audit_rollouts.py            # all runs/*
-python3 evals/swebench/audit_rollouts.py --verbose  # with the matching commands
+python3 evals/swebench/audit_rollouts.py              # all runs/*
+python3 evals/swebench/audit_rollouts.py --verbose    # with the matching commands
+python3 evals/swebench/audit_rollouts.py --only copy  # one class
+python3 evals/swebench/test_sandbox_profile.py        # the seal itself
 ```
 
 Archive audit (165 sessions): 8 sessions with a hit, all from before the seal. Two reached the
@@ -126,190 +147,60 @@ that had fetched the post-fix file now writes that fix from source), and
 Flint oQ8e bash-only 64K 1/3 with zero runaway turns in 265 responses
 (`runs/flint-oQ8e-bashonly-64k-sealed-2026-11-01/`).
 
-## Current leaderboard (auto-generated)
+## Cells
 
-Run `python evals/swebench/aggregate.py --markdown` to refresh:
+One cell is the same 26 SWE-bench Lite instances (12 repositories), one attempt
+each, on one preset. `aggregate_bakeoff.py` reads every cell's own files and
+writes `benchmarks/quality/bakeoff-*.json`, the data behind the README chart
+and this table (`--update-readme` rewrites it, `--check` fails when a summary
+or this table no longer matches the runs):
 
-| Model | Rollouts | Patches | Rate | Mean wall | Ecosystems |
-|-------|:--------:|:-------:|:----:|:---------:|------------|
-| `qwen36` | 21 | 18 | **18/21** | 288 s | astropy, django, matplotlib, **pylint, scikit-learn, sphinx**, sympy |
-| `qwen35` | 3 | 1 | **1/3** | 1404 s | astropy, django |
-| `coder-30b` | 3 | 0 | **0/3** | 34 s | astropy |
-| `gemma4-31b` | 2 | 0 | **0/2** | 606 s | astropy |
+<!-- cells:begin -->
+| Cell | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
+|---|:-:|:-:|:-:|--:|---|
+| qwen36, omp | 26/26 | 4/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
+| coder-30b, omp | 25/26 | 1/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
+| Qwen3.8-27B, omp | 24/26 | 6/26 | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
+| qwen3-moe, omp | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
+| nemotron-30b, omp | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
+| qwen36, opencode | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
+| qwen36, opencode (Docker-scored export) | 21/26 | · | 9/26 | · | `exports/qwen36-predictions.jsonl` |
+| Qwopus3.8-27B-Coder-Flash, opencode | 23/26 | · | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
+| Qwopus3.8-27B-Coder-Flash, omp | 23/26 | 4/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
+| Qwen3.8-27B, opencode | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
+| Flint oQ8e, omp bash-only | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
+| Inkling-2-Mini, omp | 19/26 | 5/26 | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD, omp | 20/26 | 7/26 | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD-Hidden, omp | 20/26 | 6/26 | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
+| Qwen4-35B-A3B, omp | 21/26 | 4/26 | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
+<!-- cells:end -->
 
-**Real rate (post-proxy, excluding pre-proxy diagnostics): qwen36 is 16/17 = 94%.**
-The 3 non-patch qwen36 rollouts breakdown:
+How to read it:
 
-- 2 pre-proxy diagnostics (`qwen36-thinking`, `qwen36-no-reasoning-parser`) —
-  not failures of the model, failures of the integration. Closed by adding the
-  proxy.
-- 1 actual rollout failure (`qwen36-scale/django__django-11019`) — model
-  produced 0 bytes in 45 s. The rest of `qwen36-scale` was 6/7 with patches up
-  to 1714 B. **2026-05-18 follow-up**: re-tried with qwen35 at TIMEOUT=1800
-  (`qwen35-django11019-1800s-2026-05-18/`) — same outcome (0 bytes), different
-  failure mode (timeout after 1803 s with 4 tool calls). Gold patch is a
-  4929-byte algorithmic rewrite of `Media.merge` from binary to N-way using
-  topological sort + new `OrderedSet` import. **This instance is out of the
-  envelope of both 27B-class MLX models** — not a tuning miss.
+- **Non-empty** is engagement: the session ended with a diff. It is not a
+  pass rate.
+- **Local scorer** (`score_local.py`: a per-instance venv and native pytest)
+  cannot build 7 to 8 of the 26 environments (astropy x6, matplotlib,
+  scikit-learn), so its count is a floor. It strips test-file hunks from a
+  model patch before applying it, as the official harness does, and rewrites
+  `tox --current-env` to tox 4's `--runner current-env` with `-rA` (sphinx).
+- **Docker** is the official harness, run by the 3090 rig on the exports
+  under `exports/` (this host has no Docker); summaries come back as
+  `exports/*-docker-summary.json`.
+- Two cells decoded by sampling differ by chance: `compare_cells.py` pairs
+  two runs per instance and gives the McNemar p-value over the flips.
+- A session that read a second copy of the code under test (see the sealed
+  harness above) is rolled out again under the copy seal and the rerun
+  replaces it in its cell (`sealed_reruns` in the summary).
 
-**qwen35 1/3** is more nuanced than originally framed:
-
-- `qwen35-1800s-2026-05-18/` (astropy__astropy-12907, TIMEOUT=1800): SUCCESS
-  with the same 506-byte patch as qwen36, but at 1810 s wall (15× slower).
-- `4pick-scorecard-2026-05-18/` (astropy__astropy-12907, TIMEOUT=600): FAIL
-  — model still mid-loop when timeout fired.
-- `qwen35-django11019-1800s-2026-05-18/` (django-11019, TIMEOUT=1800): FAIL
-  — same algorithmic-class instance qwen36 missed.
-
-**Refined recommendation**: qwen35 is **capability-equivalent to qwen36, not
-higher-capability**. The static-MMLU-90 advantage (per the hardened audit;
-qwen36 is MMLU 80) does NOT convert to agentic-coding capability beyond what
-qwen36 already has. qwen35 = slower wall + same ceiling. Use qwen36 for
-agentic coding; qwen35 only when DeltaNet 27B-dense is required for non-
-agentic reasons.
-
-**coder-30b 0/3** is the structural failure: even with the stronger prompt
-(`coder-30b-stronger-prompt-2026-05-18`), coder-30b emits 0 tool calls and 0
-bytes. Coder-30B's chat template doesn't engage the agentic loop. Not fixable
-upstream of the model.
-
-**gemma4-31b 0/2** is the model-side gap: even with `tool_call: true` in
-opencode.json, gemma4-31b emits 0 tokens under the tool-prompts opencode
-generates. Distinct from the no-think problem — this is the model itself.
-
-**The complete int4 agentic verdict (2026-05-18 bakeoff,
-[`int4-bakeoff-2026-05-18/`](runs/int4-bakeoff-2026-05-18/)):**
-
-| Model | Verdict | Failure mode |
-|---|---|---|
-| `qwen36` (Qwen3.6-35B-A3B-4bit MoE+DeltaNet+VL) | ✓ **WORKS** | — |
-| `qwen35` (Qwen3.5-27B-4bit DeltaNet+VL) | ✓ Works @ TIMEOUT=1800 | 15× slower wall |
-| `qwen36-27b` (Qwen3.6-27B Dense+DeltaNet+VL) | ✗ | TIMEOUT, model couldn't converge |
-| `qwen3-32b` (Qwen3-32B-DWQ Dense) | ✗ | TIMEOUT, model couldn't converge |
-| `qwen3-moe` (Qwen3-30B-A3B-DWQ) | ✗ | Emits CORRUPTED tool-call tags (`<\|name>read>...</read>` half-tokens + malformed JSON) — special-token mis-mapping from MLX-DWQ conversion, not a parser issue |
-| `coder-30b` (Qwen3-Coder-30B-A3B-DWQ) | ✗ | 1 glob then asks user — chat template gives up |
-| `devstral` (Mistral-arch 24B) | ✗ | Preflight canary blocked by Mistral template strictness |
-| `gemma4-31b` (gemma-4-31b-it-mxfp4) | ✗ | 0 tokens emitted under tool prompts |
-| `nemotron-30b` (Nemotron-3-Nano-30B-A3B) | ✗ | TIMEOUT, model couldn't converge |
-| `nemotron-omni` (NemotronH+VLM 30B-A3B) | ✗ | MLX bug patched 2026-05-19 (partial-cache fallback in `decode_batch_start`); model now decodes cleanly but emits only 23 output tokens then signals stop — chat-template gap, same class as coder-30b |
-| `gemma4` (26B-A4B MoE) @ TIMEOUT=1800 | **⚠ Doesn't reproduce** | MLX backend patched 2026-05-19 (patch 020). On v0.5.11, 5-instance characterization showed 1/5 RESOLVED (pylint-5859). **On v0.5.12 retest of pylint-5859: NOT resolved** — same instance, same model, same TIMEOUT, model made 64 tool calls (vs 48 prior) but never an `edit` call; produced 180B reproduction-only patch instead of the prior 1003B canonical fix (`gemma4-pylint-v0512-FAILS-2026-05-20/`). Verdict: the one prior success was a non-reproducible single-trajectory coincidence. Upstream gemma fixes since v0.5.11 (PR #24696, #24048, #25286, #25284, #23976, #24436, #25006, #25547) all target server-GPU code paths irrelevant to MLX. Don't recommend for any agentic work on M4. |
-| `qwen35-9b-8bit` (Qwen3.5 9B 8-bit) | ✗ | Engages (13 tool calls) but **can't synthesize an edit** — 9B capacity ceiling |
-
-**Only qwen36 + qwen35 work.** Both use Qwen3-Coder tool-call parser +
-DeltaNet+VL architecture; neither factor alone is enough (qwen36-27b is
-Dense+DeltaNet+VL+Coder-parser but couldn't converge). The MoE-3B-active
-decode speed of qwen36 appears to be what keeps the agent loop alive at
-M4's decode rates.
-
-**FP8 retry verdict (negative)**: most failures aren't quantization-sensitive
-— gemma4-31b emits 0 tokens (chat-template gap), qwen3-moe emits unparseable
-tags (template/parser mismatch), the rest TIMEOUT during legitimate decode
-(more precision won't reduce wall time). Not worth 32GB downloads.
-
-**Cross-ecosystem coverage (qwen36, post-proxy, unique-instance, on the
-hardened harness):**
-
-| Ecosystem | Verified | Notes |
-|---|---|---|
-| astropy | 6/6 | 12907 (×5 dup runs all hit), 14182, 14365, 14995, 6938, 7746 |
-| django | 4/5 | miss = 11019 (algorithmic rewrite, see ceiling note) |
-| matplotlib | 1/1 | 18869 |
-| sympy | 1/1 | 11400 |
-| pylint | 1/1 | 5859 |
-| scikit-learn | 1/1 | 10297 |
-| sphinx | 1/1 | 10325 |
-| seaborn | 1/1 | 2848 (verified pre-jetsam — see `qwen36-seaborn-verified-pre-jetsam`) |
-| requests | 1/1 | 1963 (`qwen36-perinst-missing-ecosystems`) |
-| xarray | 1/1 | 3364 (timeout but worktree captured a 1178B patch) |
-| pytest | 1/1 | 11143 |
-| flask | 0/1 | 4045 (real model ceiling — model gave up after 5 tool calls) |
-| **TOTAL** | **19/21 = 90.5%** | **12 ecosystems** |
-
-**Method note:** the cross-ecosystem result was unlocked by running each
-instance in its own freshly-booted server via
-[`evals/swebench/perinst.sh`](perinst.sh). Multi-instance single-server
-sweeps at CTX=131K on this M4 hit recurring macOS jetsam — see
-`qwen36-missing-ecosystems-JETSAM-2026-05-18/` and
-`qwen36-missing-retry-JETSAM-2026-05-18/`. The hardened `run_rollouts.py`
-(per-instance preflight, landed 2026-05-18) cleanly aborts on jetsam
-detection so contaminated 0-byte rows don't get misread as model
-failures. For sweeps beyond a single instance, ALWAYS use the
-per-instance restart pattern:
-
-```bash
-bash evals/swebench/perinst.sh pallets__flask-4045 psf__requests-1963 ...
-```
-
-The script handles fresh-server boot per instance, OS memory reclaim
-pause, predictions merging, and optional score_local pass.
-
-**Model ceiling characterization:** the 2 misses (django-11019, flask-4045)
-share a signature — both require **adding behavior** (validation logic /
-algorithmic rewrite) rather than **correcting visible behavior**. qwen36
-can fix bugs it can see but struggles to invent missing logic that isn't
-surfaced by failing tests. Plausibly ~5-10% of SWE-bench Lite falls into
-this class.
-
-**Real resolved rate (M4-local scoring, 2026-05-18, N=26):**
-patch-engagement is not the same as resolved. The full qwen36
-prediction set scored on M4 via `score_local.py` (per-instance venv +
-native pytest, no Docker) returned **5/26 = 19.2% resolved overall,
-5/13 = 38.5% resolved on the M4-scorable subset**. Note this is the
-sample-bias-corrected number — the original 21-instance scorecard
-(45.5%) had favorable picks; the 5-instance widening sweep returned
-2/5 patch-engagement and 0/5 resolved, refining the numbers down ~10pp.
-Detailed breakdown in
-[`runs/qwen36-score-local-2026-05-18/`](runs/qwen36-score-local-2026-05-18/)
-and [`runs/qwen36-widening-N5-2026-05-18/`](runs/qwen36-widening-N5-2026-05-18/).
-
-Score categories:
-
-| Category | Count | Meaning |
-|---|:---:|---|
-| RESOLVED | 5 | F2P all pass + no P2P regressions |
-| CLOSE | 3 | Partial F2P, no P2P regressions |
-| WRONG LOCATION | 3 | No F2P, no P2P regressions (patch in wrong place) |
-| BROKEN P2P | 4 | Patch caused regressions in existing tests |
-| MODEL PATCH FAIL | 5 | Empty patch (model gave up) — flask, django-11019, sphinx-10451, requests-2148, sympy-11870 |
-| INSTALL FAIL | 8 | M4 can't build the venv (old Python / native deps); needs 3090 Docker |
-| Total (N=26) | 28 | (some instances span CLOSE + BROKEN P2P) |
-
-The 90.5% patch-engagement → 45% resolved gap is the model's "writing
-in the style of" behavior: patches are in the right file, syntactically
-valid, often regression-free, but miss the semantic requirement in ~55%
-of testable cases. The 5 resolved instances (django-10914, django-11001,
-django-11039, pylint-5859, sphinx-10325) are in repos with heavy qwen36
-training exposure; the misses skew toward niche libraries (xarray,
-seaborn).
-
-**score_local.py fixes (2026-05-18):**
-
-1. **Test-file strip**: `apply_patch` now strips test-file diff blocks
-   from model patches before applying (matches SWE-bench's official
-   Docker harness convention). Without it, `django-10914` failed to
-   apply because the model correctly pre-empted the gold test_patch's
-   edit and `git apply` choked on the overlap. **+1 resolved**.
-
-2. **tox 4.x + pytest `-rA`**: SWE-bench specs use `tox --current-env`
-   (legacy tox 3.x). In tox 4.x that fallback creates `.tox/py39/`
-   without pytest, so all tests fail with "No module named pytest."
-   Score_local now rewrites to `tox --runner current-env`. Also injects
-   `-rA` after the tox `--` separator so pytest emits parseable
-   `PASSED test_name` lines instead of dot-style summary. Only sphinx
-   uses tox in the SWE-bench specs. **+1 resolved**.
-
-Combined effect: 3 → 5 resolved (+67%). The 45.5% rate is significantly
-above the 14-30% typical band — exceptionally strong for the model class.
-
-For the full picture on the 8 INSTALL FAIL instances (astropy×6,
-matplotlib, scikit-learn), ship `exports/qwen36-predictions.jsonl` to
-the 3090 stack's `score_docker.py`.
+Per-cell notes and the model ranking: [docs/agentic.md](../../docs/agentic.md).
+Each run directory's README records its command, server settings and result.
 
 ## Quickstart
 
 ```bash
-# 1. Run a single instance (defaults: qwen36, instance 1, proxy on)
-bash evals/swebench/smoke.sh
+# 1. Run a single instance (first instance of the dataset, proxy on)
+PRESET=qwen36 bash evals/swebench/smoke.sh
 
 # 2. Run a specific instance
 INSTANCE_IDS="django__django-10914" bash evals/swebench/smoke.sh
@@ -320,13 +211,14 @@ bash evals/swebench/perinst.sh \
     psf__requests-1963 \
     pydata__xarray-3364
 
-# 4. Compare across the 4 README picks
-bash evals/swebench/bakeoff.sh
+# 4. A 26-instance cell (the ids are in any cell's run README)
+PRESET=qwen4 TIMEOUT=900 INSTANCE_IDS="<the 26>" OUT=evals/swebench/runs/<cell> bash evals/swebench/smoke.sh
+#    THINKING=on leaves thinking to the served chat template (default: forced off)
 
-# 5. Refresh the leaderboard from all archived runs
-python evals/swebench/aggregate.py --markdown
+# 5. Refresh the cell summaries and the table above
+python evals/swebench/aggregate_bakeoff.py --update-readme
 
-# 6. Score predictions locally (no Docker) — see "Real resolved rate" below
+# 6. Score predictions locally (no Docker)
 python evals/swebench/score_local.py \
     --predictions evals/swebench/runs/<your-run>/predictions.jsonl \
     --out evals/swebench/runs/<your-run>/scores.jsonl
@@ -379,40 +271,35 @@ Two harness behaviours that matter on the MLX backend:
 
 ```
 evals/swebench/
-├── README.md                       # this file
-├── vendor_omp.sh                   # installs the sha-pinned omp binary into bin/ (gitignored)
-├── opencode.json                   # opencode provider config (sglang/* keys → 23334), the opencode lane only
-├── no_thinking_proxy.py            # aiohttp+httpx proxy on 23335 (enable_thinking=false)
-├── run_rollouts.py                 # scaffold driver (omp default, opencode) + SWE-bench loader
-├── eval_env.py                     # per-instance venv builder
-├── score_local.py                  # local-venv scoring (when Docker unavailable)
-├── smoke.sh                        # single-preset orchestrator
-├── bakeoff.sh                      # multi-preset comparison
-├── perinst.sh                      # per-instance fresh-server sweep (jetsam-immune)
-├── aggregate.py                    # leaderboard aggregator
-└── runs/                           # archived rollout artifacts
+├── README.md                # this file
+├── smoke.sh                 # one preset: serve, proxy, rollout, teardown
+├── run_rollouts.py          # scaffold driver (omp default, opencode) + SWE-bench loader
+├── sandbox.py               # the per-instance seatbelt profile (network, second copies)
+├── eval_env.py              # per-instance venv builder
+├── no_thinking_proxy.py     # proxy on 23335: thinking off (or left alone), tool-schema reorder
+├── vendor_omp.sh            # installs the sha-pinned omp binary into bin/ (gitignored)
+├── opencode.json            # opencode provider config, the archived lane only
+├── score_local.py           # local-venv scoring
+├── audit_rollouts.py        # leak-channel audit of archived sessions
+├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above
+├── compare_cells.py         # paired comparison of two cells
+├── aggregate.py             # per-model totals over every archived run (engagement only)
+├── perinst.sh, bakeoff.sh   # fresh server per instance; one instance across presets
+├── test_*.py                # sandbox profile, proxy rewrites, summary consistency (no model)
+├── exports/                 # predictions handed to the 3090 rig, Docker summaries back
+└── runs/                    # archived rollout artifacts
     └── <model>-<tag>-<date>/
-        ├── README.md               # per-run interpretation
-        ├── predictions.jsonl       # one row per instance, `scaffold` names the pin
+        ├── README.md        # command, settings, result
+        ├── predictions.jsonl    # one row per instance: patch, scaffold pin, sandbox seal
         ├── predictions/<inst>.diff
-        ├── logs/<inst>.log         # scaffold event stream
-        └── sessions/<inst>/*.jsonl # omp session store (pi row format)
+        ├── scores.jsonl     # score_local.py
+        ├── sandbox/<inst>.sb    # the profile the session ran under
+        ├── logs/<inst>.log  # scaffold event stream (gitignored)
+        └── sessions/<inst>/*.jsonl  # omp session store (pi row format)
 ```
-
-## Validation gap
-
-The patches **look** plausible (target canonical issue locations, hit
-the upstream-fix lines, multi-file when needed). We can NOT yet
-confirm they pass SWE-bench's Docker test harness because we don't run
-Docker on M4. The strict validation path is to push our
-`predictions.jsonl` to the 3090 stack's `evals/swebench/score_docker.py`
-and run the official harness there. Until that lands the leaderboard
-above measures **patch-engagement rate**, not pass-rate.
 
 ## Related
 
-- `feedback_m4_loop_goal.md` (auto-memory) — the agentic-coding goal
-- `project_eval_jetsam_artifact.md` (auto-memory) — eval-harness
-  robustness pattern that informed the proxy work
-- 3090 stack: `~/AI/2x-3090-GA102-300-A1-sglang-inference/evals/swebench/`
-  — the original opencode harness ported here
+- [docs/agentic.md](../../docs/agentic.md): the agentic recommendation, per-cell notes, the sealed harness.
+- The 3090 rig's harness (`evals/swebench/` in its repository): the Docker
+  scorer, the scaffold bake-off and the copy mask for the official images.
