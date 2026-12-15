@@ -170,9 +170,9 @@ or this table no longer matches the runs):
 | Qwen3.8-27B, opencode | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
 | Flint oQ8e, omp bash-only | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
 | Inkling-2-Mini, omp | 19/26 | 5/26 | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD, omp | 20/26 | 7/26 | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD, omp | 20/26 | 6/26 (1 rerun sealed) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
 | Inkling-2-Mini + LoopCD-Hidden, omp | 20/26 | 6/26 | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
-| Qwen4-35B-A3B, omp | 21/26 | 4/26 | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
+| Qwen4-35B-A3B, omp | 21/26 | 4/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 <!-- cells:end -->
 
 How to read it:

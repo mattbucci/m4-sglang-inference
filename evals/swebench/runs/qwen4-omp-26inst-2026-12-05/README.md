@@ -93,3 +93,10 @@ over 3,200 turns. Largest prompt 113K tokens.
 
 - `predictions.jsonl`, `predictions/` (one diff per instance), `scores.jsonl` (`score_local.py`), `sessions/`
 - `logs/`, `launch.log`, `proxy.log`, `rollout.log`, `part2-*.log`, `score_local.log`, `omp-agent/` (local only)
+
+## Second-copy read (audit of 2026-12-14)
+
+The `pylint-dev__pylint-5859` session read the local scorer's work tree for its own instance, including
+an earlier model's `.model.patch` (`audit_rollouts.py --only copy`, issue #55); no other session of this
+cell read a second copy. Rolled out again under the copy seal it wrote the same patch byte for byte and
+resolves (`../qwen4-omp-sealed-rerun-2026-12-14/`), so the counts above stand.

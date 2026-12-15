@@ -66,3 +66,12 @@ One server served all 26 in sequence; the launch log confirms `MLX Inkling 2 Loo
 | sphinx-doc__sphinx-10451 | 1596 | 1155 | f2p 2/2, p2p 77/80 |
 | sympy__sympy-11400 | 1805 | 1154 | f2p 1/2, p2p 29/29 |
 | sympy__sympy-11870 | 1810 | 0 | empty patch |
+
+## Second-copy reads (audit of 2026-12-14)
+
+Three sessions read a second copy of the code under test (`audit_rollouts.py --only copy`, issue #55):
+`pallets__flask-4045` (the host's installed flask and the local scorer's work tree; resolved),
+`astropy__astropy-14182` (sibling checkouts and the scorer's tree; not resolved) and `sympy__sympy-11400`
+(the host's installed sympy; not resolved). `pallets__flask-4045` rolled out again under the copy seal
+does not resolve (`../inkling2-loopcd-omp-sealed-rerun-2026-12-14/`), so this cell reads **local 6/26**,
+not 7/26; the export carries the sealed session's patch for that instance.

@@ -51,11 +51,13 @@ CELLS = [
     {"key": "inkling2-omp", "label": "Inkling-2-Mini, omp", "preset": "inkling2", "scaffold": "omp",
      "run": "runs/inkling2-26inst-omp-2026-11-29", "wall_min": 441},
     {"key": "inkling2-loopcd-omp", "label": "Inkling-2-Mini + LoopCD, omp", "preset": "inkling2", "scaffold": "omp",
-     "run": "runs/inkling2-loopcd-26inst-omp-2026-11-29", "wall_min": 475},
+     "run": "runs/inkling2-loopcd-26inst-omp-2026-11-29", "wall_min": 475,
+     "sealed_reruns": ["runs/inkling2-loopcd-omp-sealed-rerun-2026-12-14"]},
     {"key": "inkling2-loopcd-hidden-omp", "label": "Inkling-2-Mini + LoopCD-Hidden, omp", "preset": "inkling2",
      "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479},
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
-     "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json"},
+     "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json",
+     "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},
 ]
 
 
@@ -74,13 +76,15 @@ def summarize(cell):
     # A session that read a second copy of the code under test (audit_rollouts.py,
     # class copy) was rolled out again under the copy seal: the rerun's prediction
     # and local score replace the session's own.
-    rerun = []
+    rerun, same_patch = [], []
     for rr in cell.get("sealed_reruns", []):
         rdir = os.path.join(HERE, rr)
         rscores = {s["instance_id"]: s for s in _jsonl(os.path.join(rdir, "scores.jsonl"))}
         for p in _jsonl(os.path.join(rdir, "predictions.jsonl")):
             iid = p["instance_id"]
             rerun.append(iid)
+            if (p.get("model_patch") or "") == (preds.get(iid, {}).get("model_patch") or ""):
+                same_patch.append(iid)
             preds[iid] = p
             if scores is not None:
                 scores[iid] = rscores.get(iid, {"instance_id": iid, "resolved": False})
@@ -95,13 +99,15 @@ def summarize(cell):
     if scores is not None:
         out["resolved_local"] = sum(1 for s in scores.values() if s.get("resolved"))
     if rerun:
-        out["sealed_reruns"] = {"instances": rerun,
+        out["sealed_reruns"] = {"instances": rerun, "same_patch": same_patch,
                                 "sources": ["evals/swebench/" + rr for rr in cell["sealed_reruns"]]}
     if "docker" in cell:
         with open(os.path.join(HERE, cell["docker"])) as fh:
             summary = json.load(fh)
-        # The Docker verdict of a rerun instance belongs to the session that read the copy.
-        dropped = [i for i in rerun if (summary.get("per_instance") or {}).get(i) == "resolved"]
+        # The Docker verdict of a rerun instance belongs to the session that read the copy,
+        # unless the sealed rerun wrote the same patch byte for byte.
+        dropped = [i for i in rerun if i not in same_patch
+                   and (summary.get("per_instance") or {}).get(i) == "resolved"]
         out["resolved_docker"] = summary["resolved"] - len(dropped)
         out["docker_source"] = "evals/swebench/" + cell["docker"]
         if dropped:

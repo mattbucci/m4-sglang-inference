@@ -22,10 +22,16 @@ across all 12 ecosystems in the 26-instance test set.**
   the fused-decode defaults (`evals/swebench/runs/qwen36-omp-final-26inst-2026-11-12/`): 26/26,
   local scorer 4/26, 81 min, served decode 72 tok/s pooled over 1124 turns. opencode
   stays selectable (`SCAFFOLD=opencode`) to reproduce the archived cells, which ran on it.
-- **Sealed harness:** web tools off, the scaffold and its bash children under a localhost-only
-  network sandbox, ancestor-only checkout (no branch, tag or commit past the base commit);
-  `evals/swebench/audit_rollouts.py` scans the archive for leak channels, and no scored
-  prediction came from a session that saw the fix. Under the seal Qwen3.8-27B writes the
+- **Sealed harness:** web tools off, an ancestor-only checkout (no branch, tag or commit past the
+  base commit), and the scaffold and its bash children under a sandbox profile that reaches only
+  this host and cannot read a second copy of the code under test: the serving environment's own
+  `site-packages`, another instance's checkout, the local scorer's work trees, the dataset cache,
+  archived predictions (`evals/swebench/sandbox.py`). `evals/swebench/audit_rollouts.py` scans the
+  archive for each channel. The copy rule is the newest: 21 of 525 archived sessions had read a
+  second copy before it, three of them instances the local scorer resolves, and those three were
+  rolled out again under it. Qwen4's `pylint-5859` session wrote the same patch byte for byte and
+  resolves; the Inkling LoopCD `flask-4045` session does not, which takes that cell from 7/26 to
+  6/26. Under the seal Qwen3.8-27B writes the
   upstream change on all three smoke instances in 4–8 min each, the Qwopus3.8-27B-Coder-Flash
   build patches the same three (two the upstream change, one its regex half;
   `evals/swebench/runs/qwopus38-27b-coder-flash-sealed-131k-2026-11-02/`), and Flint bash-only
