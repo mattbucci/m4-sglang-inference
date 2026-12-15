@@ -10,6 +10,7 @@ the chart draws no bar for it.
   python3 evals/swebench/aggregate_bakeoff.py             # writes benchmarks/quality/bakeoff-*.json
   python3 evals/swebench/aggregate_bakeoff.py --update-readme  # and rewrites the table of evals/swebench/README.md
   python3 evals/swebench/aggregate_bakeoff.py --check     # the summaries on disk match the runs
+  python3 evals/swebench/aggregate_bakeoff.py --audit     # no resolved count rests on a session that read the answer
 """
 import argparse
 import json
@@ -23,7 +24,9 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 # local_resolved is given where the score is recorded in another cell's README
 # instead of a scores.jsonl; scores is a local score file for a cell that is a
 # predictions export; docker is a summary under exports/; sealed_reruns are
-# run dirs whose instances replace the cell's own (see summarize).
+# run dirs whose instances replace the cell's own (see summarize); leaked are
+# instances whose session read the upstream fix and has no sealed rerun: they
+# do not count as resolved (`--audit` finds them from the archived sessions).
 CELLS = [
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
@@ -128,8 +131,12 @@ def summarize(cell):
     elif cell.get("env_from_log"):
         with open(os.path.join(HERE, cell["run"], "rollout.log"), errors="replace") as fh:
             out["test_envs"] = sum(1 for line in fh if "env: venv ready" in line)
+    leaked = [i for i in cell.get("leaked", []) if i not in rerun]
     if scores is not None:
-        out["resolved_local"] = sum(1 for s in scores.values() if s.get("resolved"))
+        out["resolved_local"] = sum(1 for i, s in scores.items() if s.get("resolved") and i not in leaked)
+    if leaked:
+        out["leaked"] = {"instances": leaked,
+                         "resolved_not_counted": sorted(i for i in leaked if (scores or {}).get(i, {}).get("resolved"))}
     if rerun:
         out["sealed_reruns"] = {"instances": rerun, "same_patch": same_patch,
                                 "sources": ["evals/swebench/" + rr for rr in cell["sealed_reruns"]]}
@@ -138,13 +145,42 @@ def summarize(cell):
             summary = json.load(fh)
         # The Docker verdict of a rerun instance belongs to the session that read the copy,
         # unless the sealed rerun wrote the same patch byte for byte.
-        dropped = [i for i in rerun if i not in same_patch
-                   and (summary.get("per_instance") or {}).get(i) == "resolved"]
+        dropped = [i for i in [r for r in rerun if r not in same_patch] + leaked
+                   if (summary.get("per_instance") or {}).get(i) == "resolved"]
         out["resolved_docker"] = summary["resolved"] - len(dropped)
         out["docker_source"] = "evals/swebench/" + cell["docker"]
         if dropped:
             out["docker_excluded"] = dropped
     return out
+
+
+LEAK_CLASSES = ("web", "network", "history", "copy")
+
+
+def audit_cells(cells):
+    """Resolved instances whose session got content back from a leak channel
+    (audit_rollouts.py) and that the cell neither reran under the seal nor
+    lists as leaked. Needs the archived sessions: opencode cells keep theirs
+    in `logs/`, which git does not carry, so this runs on the rig, not in CI.
+    A history call that returned content is a lead, not a verdict: the output
+    may be the base commit or an unrelated later subject line (`--verbose`)."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, HERE)
+    import audit_rollouts
+    open_cases = []
+    for cell in cells:
+        if not cell.get("run"):
+            continue
+        scores = local_scores(cell["run"]) or {}
+        handled = set(cell.get("leaked", [])) | set(cell.get("cleared", []))
+        for rr in cell.get("sealed_reruns", []):
+            handled |= {p["instance_id"] for p in _jsonl(os.path.join(HERE, rr, "predictions.jsonl"))}
+        for inst, hits, _ in audit_rollouts.audit(Path(HERE) / cell["run"]):
+            got = {c: audit_rollouts.returned(hits[c]) for c in LEAK_CLASSES if audit_rollouts.returned(hits[c])}
+            if got and scores.get(inst, {}).get("resolved") and inst not in handled:
+                open_cases.append((cell["key"], inst, got))
+    return open_cases
 
 
 def markdown(rows):
@@ -158,6 +194,8 @@ def markdown(rows):
         note = ""
         if r.get("sealed_reruns"):
             note = f" ({len(r['sealed_reruns']['instances'])} rerun sealed)"
+        if (r.get("leaked") or {}).get("resolved_not_counted"):
+            note += f" ({len(r['leaked']['resolved_not_counted'])} read the fix, not counted)"
         wall = f"{r['wall_min']} min" if r.get("wall_min") else "·"
         src = r["source"].replace("evals/swebench/", "")
         envs = "·" if r.get("test_envs") is None else f"{r['test_envs']}/{n}"
@@ -185,10 +223,23 @@ def main():
                          "the runs give")
     ap.add_argument("--list-runs", action="store_true",
                     help="print the run directories the cells read (to score them again) and exit")
+    ap.add_argument("--audit", action="store_true",
+                    help="cross the leak audit with the scores: exit 1 when a resolved instance comes from a "
+                         "session that got content back from a leak channel and is neither rerun sealed nor "
+                         "listed as leaked or cleared")
     a = ap.parse_args()
     if a.list_runs:
         print("\n".join(runs_of(CELLS)))
         return
+    if a.audit:
+        cases = audit_cells(CELLS)
+        for key, inst, got in cases:
+            print(f"{key}: {inst} resolves and its session got content back: "
+                  + ", ".join(f"{c} x{n}" for c, n in got.items()))
+        print(f"leak audit against the scores: {len(cases)} open" if cases
+              else "leak audit against the scores: every resolved instance is from a clean session, a sealed rerun, "
+                   "or listed")
+        return 1 if cases else 0
     rows, stale = [], []
     for order, cell in enumerate(CELLS):
         row = summarize(cell)

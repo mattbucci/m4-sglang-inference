@@ -13,7 +13,10 @@ the ways a session could obtain the upstream fix instead of writing one:
              package managers, HTTP client one-liners); omp `eval` code that
              calls fetch / requests / urllib
   history  — git commands that read refs past the base commit (`--all`,
-             `branch -a`, `--remotes`, `origin/…`, `tags`, `show <sha>`)
+             `branch -a`, `--remotes`, `origin/…`, `tags`, `show <sha>`),
+             with options before the subcommand (`git -C <checkout> log
+             --all`) and as an argument list in `eval` code
+             (`subprocess.run(["git", "log", "--all"])`)
   copy     — a tool call that names a second copy of the code under test or
              of its answer, outside the instance's checkout: an installed
              copy of the package (`site-packages/<package>`, a conda `pkgs/`
@@ -41,6 +44,11 @@ import json
 import re
 from pathlib import Path
 
+# Options git takes before its subcommand: `git -C <checkout> log --all` is the form a session
+# uses when its shell is not in the checkout.
+GIT_OPTS = (r"(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+"
+            r"|--no-pager|--paginate|-P|-p|--no-optional-locks|--literal-pathspecs))*")
+
 NETWORK = re.compile(
     r"\b(curl|wget|aria2c)\b"
     # `nc` is also a variable name (`com, nc = expr.args_cnc()`): a host and a port make it the tool.
@@ -48,7 +56,7 @@ NETWORK = re.compile(
     r"|\bpip3?\s+download\b"
     r"|\bpip3?\s+install\s+(?!-e\b|--editable\b|\.\b|-r\b)"
     r"|\buv\s+pip\s+install\s+(?!-e\b|\.\b)"
-    r"|\bgit\s+(fetch|pull|ls-remote|clone|remote\s+add|submodule\s+update)\b"
+    rf"|\bgit{GIT_OPTS}\s+(fetch|pull|ls-remote|clone|remote\s+add|submodule\s+update)\b"
     r"|\b(conda|brew|npm|apt(-get)?)\s+install\b"
     r"|\bgh\s+(api|pr|issue|repo)\b"
     r"|urllib\.request\.urlopen|urlopen\(|httpx\.(get|post|Client)|http\.client\.HTTPS?Connection"
@@ -57,11 +65,22 @@ NETWORK = re.compile(
 # requests test suite carry http://example.com-style values in commands
 # that never leave the process, so bare URLs are not matched.
 HISTORY = re.compile(
-    r"\bgit\s+(log|show|diff|branch|tag|rev-list|reflog|name-rev|describe|cherry|for-each-ref)\b[^|;&]*"
-    r"(--all\b|-a\b|--remotes\b|\borigin/|\brefs/|\btags?\b)"
-    r"|\bgit\s+show\s+[0-9a-f]{7,40}\b"
-    r"|\bgit\s+(branch|tag)\s*(-l|--list)?\s*($|[|;&])"
+    rf"\bgit{GIT_OPTS}\s+(log|show|diff|branch|tag|rev-list|reflog|name-rev|describe|cherry|for-each-ref)\b[^|;&]*"
+    r"(--all\b|-a\b|--remotes\b|--branches\b|--glob\b|\borigin/|\brefs/|\btags?\b)"
+    rf"|\bgit{GIT_OPTS}\s+show\s+[0-9a-f]{{7,40}}\b"
+    rf"|\bgit{GIT_OPTS}\s+(branch|tag)\s*(-l|--list)?\s*($|[|;&])"
+    # Commands that walk the object store whatever the refs say.
+    rf"|\bgit{GIT_OPTS}\s+(fsck\b|cat-file\b[^|;&]*--batch-all-objects)"
 )
+# `subprocess.run(["git", "log", "--all"])`: the argument list of a call made from code.
+ARGV_JOIN = re.compile(r"""["']\s*,\s*["']""")
+
+
+def command_text(text: str) -> str:
+    """`text` and, after it, the same text with string-list separators taken
+    out, so `["git", "log", "--all"]` also reads as `git log --all`."""
+    flat = ARGV_JOIN.sub(" ", text)
+    return text if flat == text else f"{text}\n{flat}"
 
 
 # repo -> (import names, distribution names); the 3090 rig's repo_packages.py table.
@@ -319,16 +338,20 @@ def classify(tool, inp, web, net, hist):
         web.append(str(inp.get("path")))
     elif tool == "bash":
         cmd = inp.get("command", "") or ""
-        if NETWORK.search(cmd):
+        text = command_text(cmd)
+        if NETWORK.search(text):
             net.append(cmd.strip().replace("\n", " ")[:100])
-        if HISTORY.search(cmd):
+        if HISTORY.search(text):
             hist.append(cmd.strip().replace("\n", " ")[:100])
     elif tool == "eval":
         code = str(inp.get("code") or "")
         lang = str(inp.get("language") or "js").lower()
         pat = PY_FETCH if lang in ("py", "python") else JS_FETCH
-        if pat.search(code) or NETWORK.search(code):
+        text = command_text(code)
+        if pat.search(code) or NETWORK.search(text):
             net.append(f"eval[{lang}]: " + code.strip().replace("\n", " ")[:90])
+        if HISTORY.search(text):
+            hist.append(f"eval[{lang}]: " + code.strip().replace("\n", " ")[:90])
 
 
 CLASSES = ("web", "network", "history", "copy", "search")
