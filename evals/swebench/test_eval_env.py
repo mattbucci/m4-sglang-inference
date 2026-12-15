@@ -179,6 +179,47 @@ try:
     done = eval_env.commit_setup(clean)
     check("a setup that changed nothing adds no commit",
           done == {"committed": [], "ignored": []} and git("rev-list", "--count", "HEAD", cwd=clean).strip() == "1", done)
+
+    print("6. a patch that breaks the install (score_local.py)")
+    import score_local  # noqa: E402
+    broke = root / "broke"
+    broke.mkdir()
+    git("init", "-q", cwd=broke)
+    git("config", "user.email", "eval@local", cwd=broke)
+    git("config", "user.name", "eval", cwd=broke)
+    (broke / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    (broke / "mod.py").write_text("x = 1\n")
+    git("add", "-A", cwd=broke)
+    git("commit", "-q", "-m", "base", cwd=broke)
+    (broke / "setup.py").unlink()
+    (broke / "mod.py").write_text("x = 2\n")
+    (broke / ".model.patch").write_text(git("diff", cwd=broke))
+    real_install, seen = eval_env.install_deps, []
+
+    def install_needs_setup_py(venv, repo_dir, spec, log_path, pre=True):
+        seen.append((repo_dir / "setup.py").exists())
+        return seen[-1]
+
+    try:
+        ilog = root / "broke.install.log"
+        ilog.write_text("")
+        eval_env.install_deps = install_needs_setup_py
+        got = score_local.install_patched(root / "venvs" / "x", broke, {}, ilog)
+        check("the environment counts as built, the install as not clean", got == (True, False), got)
+        check("it was built without the patch and tried again with it", seen == [False, True, False], seen)
+        check("the patch is back in for the tests",
+              not (broke / "setup.py").exists() and (broke / "mod.py").read_text() == "x = 2\n")
+        check("the log says which install is which", "without it" in ilog.read_text(), ilog.read_text())
+        seen.clear()
+        eval_env.install_deps = lambda *a, **k: seen.append(1) or True
+        got = score_local.install_patched(root / "venvs" / "x", broke, {}, ilog)
+        check("a clean install is one install", got == (True, True) and len(seen) == 1, (got, seen))
+        eval_env.install_deps = lambda *a, **k: False
+        got = score_local.install_patched(root / "venvs" / "x", broke, {}, ilog)
+        check("an install that fails without the patch too is an environment failure", got == (False, False), got)
+        check("and the patch is still in", not (broke / "setup.py").exists())
+    finally:
+        eval_env.install_deps = real_install
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

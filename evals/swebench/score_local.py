@@ -12,7 +12,10 @@ For each prediction:
      FAIL_TO_PASS tests)
   4. Apply the prediction's `model_patch`
   5. Install the pinned packages and the patched checkout
-     (`MAP_REPO_VERSION_TO_SPECS[repo][version]`)
+     (`MAP_REPO_VERSION_TO_SPECS[repo][version]`). A patch that breaks the
+     install (a syntax error `setup.py` imports, `setup.py` deleted) is not an
+     environment failure: the environment is built without the patch and the
+     tests run with it, as in the Docker harness (`patch_breaks_install`).
   6. Run the per-repo `test_cmd` on `get_test_directives(instance)`. Parse
      PASSED/FAILED markers from the output.
   7. Score: FAIL_TO_PASS all PASS  AND  PASS_TO_PASS all PASS. When only
@@ -158,6 +161,31 @@ def apply_patch(repo_dir: Path, patch: str, name: str,
     pfile.write_text(patch)
     r = sh(["git", "apply", "--allow-empty", "-v", str(pfile)], cwd=repo_dir)
     return r.returncode == 0, f"rc={r.returncode}\n{r.stdout}\n{r.stderr}"
+
+
+def install_patched(venv: Path, repo_dir: Path, spec: dict, ilog: Path) -> tuple[bool, bool]:
+    """Install the checkout with the model patch in it: (environment built, install ran clean).
+
+    A patch can break the install itself: a syntax error in a module `setup.py` imports, or
+    `setup.py` deleted. The Docker harness builds the environment before the patch and runs the
+    tests whatever the install after it says. The same here: when the install fails, take the
+    patch out, install, put it back and install once more without reading the result. Only an
+    install that fails without the patch is an environment failure."""
+    if eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False):
+        return True, True
+    patch = repo_dir / ".model.patch"
+    if sh(["git", "apply", "-R", str(patch)], cwd=repo_dir).returncode != 0:
+        return False, False
+    with ilog.open("a") as f:
+        f.write("\n# the install failed with the model patch; the same install without it:\n")
+    built = eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False)
+    reapplied = sh(["git", "apply", str(patch)], cwd=repo_dir).returncode == 0
+    if not (built and reapplied):
+        return False, False
+    with ilog.open("a") as f:
+        f.write("\n# and once more with the patch back in (result not read):\n")
+    eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False)
+    return True, False
 
 
 def _parse_django_smart(out: str) -> dict[str, str]:
@@ -345,11 +373,15 @@ def main():
                     continue
 
                 # 5. Install the pinned dependencies and the patched checkout (eval_env.py)
-                if not eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False):
+                env_ok, install_clean = install_patched(venv, repo_dir, spec, ilog)
+                if not env_ok:
                     print(f"  INSTALL FAIL", flush=True)
                     row.update({"resolved": False, "error": "install_fail"})
                     fp.write(json.dumps(row) + "\n"); fp.flush()
                     continue
+                if not install_clean:
+                    print("  the install fails with the patch and builds without it: tests run on that build", flush=True)
+                    row["patch_breaks_install"] = True
 
                 # 6. Run tests using per-repo test_cmd
                 test_cmd = spec["test_cmd"]
