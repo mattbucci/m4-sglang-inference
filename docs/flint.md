@@ -138,8 +138,8 @@ Turn 2 of a 13.4K-token conversation starts in 0.6 s instead of 19 s
   32.8K with the radix cache off.
 - **Agentic cell:** SWE-bench Lite, the 26-instance scorecard set on the omp harness,
   bash-only, sealed, 64K with the radix cache, 1800 s per instance: **5/26 non-empty
-  patches, 0/26 resolved** on the local scorer (three apply and fail their tests, two are
-  on astropy instances the box cannot build), every instance at the cap, 13 h wall
+  patches, 0/26 resolved** on the local scorer (all five apply and fail their target
+  tests), every instance at the cap, 13 h wall
   (`evals/swebench/runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08/`); qwen36
   on the same harness engages 26/26 in 99 min. Flint never ends its turn under omp and on
   14 of the 21 empties never attempts an edit, reading the code in `sed`/`grep` windows
