@@ -14,3 +14,10 @@ SGLang v1.0.0 with the patch series through 085, omp 18.12.2, thinking off throu
 - The session made no call that names a second copy (`audit_rollouts.py`: copy 0, search 0).
 
 The cell's counts stand: local 4/26, and the Docker verdict of the identical patch applies (7/26).
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **1/1** resolved (`pylint-5859`).
+`scores.jsonl` is the scorer as it was when the run was made: 1/1.

@@ -85,3 +85,10 @@ build. qwen36 on the same harness: 26/26 non-empty in 99 min.
 - `scores.jsonl` — `score_local.py` verdicts; `score_local.log` (local only)
 - `sessions/<inst>/*.jsonl` — omp's pi-row session store (archived)
 - `logs/`, `launch.log`, `proxy.log`, `rollout.log`, `omp-agent/` (local only)
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **0/26** resolved (none).
+`scores.jsonl` is the scorer as it was when the run was made: 0/26.

@@ -66,3 +66,10 @@ score (model name `sglang/qwopus38-27b-coder-flash`).
 - `predictions.jsonl`, `predictions/<inst>.diff`
 - `logs/<inst>.log` — opencode JSON event stream (local only)
 - `launch.log`, `proxy.log`, `rollout.log` (local only)
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **8/26** resolved (`astropy-12907`, `astropy-14995`, `django-10914`, `django-11001`, `django-11039`, `pylint-5859`, `pytest-11143`, `scikit-learn-10297`).
+The run had no local score before.

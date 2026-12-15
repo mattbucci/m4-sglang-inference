@@ -15,3 +15,10 @@ proxy. As in the first session the instance had no environment (the no-venv prom
 - No call names a second copy, searches outside the checkout or reaches for the network.
 
 The cell reads **local 5/26** with this session in place of the first one.
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **0/1** resolved (none).
+`scores.jsonl` is the scorer as it was when the run was made: 0/1.

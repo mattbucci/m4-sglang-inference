@@ -53,3 +53,10 @@ calls name tools from another scaffold, and its patches come from shell edits.
 | sphinx-doc__sphinx-10451 | 388 | 8950 | not resolved |
 | sympy__sympy-11400 | 370 | 15494 | not resolved |
 | sympy__sympy-11870 | 412 | 0 | empty patch |
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **3/26** resolved (`django-11039`, `pytest-11143`, `scikit-learn-10297`).
+`scores.jsonl` is the scorer as it was when the run was made: 1/26.

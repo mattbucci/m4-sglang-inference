@@ -100,3 +100,10 @@ The `pylint-dev__pylint-5859` session read the local scorer's work tree for its 
 an earlier model's `.model.patch` (`audit_rollouts.py --only copy`, issue #55); no other session of this
 cell read a second copy. Rolled out again under the copy seal it wrote the same patch byte for byte and
 resolves (`../qwen4-omp-sealed-rerun-2026-12-14/`), so the counts above stand.
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **7/26** resolved (`django-10914`, `django-11039`, `pylint-5859`, `pytest-11143`, `pytest-11148`, `scikit-learn-10297`, `sphinx-10325`).
+`scores.jsonl` is the scorer as it was when the run was made: 4/26.

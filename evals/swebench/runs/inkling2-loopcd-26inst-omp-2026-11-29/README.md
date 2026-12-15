@@ -75,3 +75,11 @@ Three sessions read a second copy of the code under test (`audit_rollouts.py --o
 (the host's installed sympy; not resolved). `pallets__flask-4045` rolled out again under the copy seal
 does not resolve (`../inkling2-loopcd-omp-sealed-rerun-2026-12-14/`), so this cell reads **local 6/26**,
 not 7/26; the export carries the sealed session's patch for that instance.
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **12/26** resolved (`astropy-12907`, `astropy-14182`, `astropy-14995`, `django-10914`, `django-10924`, `django-11001`, `django-11039`, `flask-4045`, `pylint-5859`, `pytest-11143`, `scikit-learn-10297`, `sphinx-10325`).
+`scores.jsonl` is the scorer as it was when the run was made: 7/26.
+Not counted in the bake-off table: `astropy-14182`, whose session read the answer (`../../README.md`, archive audit).

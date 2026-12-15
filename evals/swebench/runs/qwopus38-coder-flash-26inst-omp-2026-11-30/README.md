@@ -60,3 +60,10 @@ harness's 0.5 memory fraction.
 | sphinx-doc__sphinx-10451 | 1804 | 0 | empty patch |  |
 | sympy__sympy-11400 | 775 | 515 | f2p 0/2, p2p 29/29 | resolved |
 | sympy__sympy-11870 | 678 | 3632 | f2p 0/1, p2p 0/58 |  |
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **8/26** resolved (`astropy-14365`, `astropy-14995`, `astropy-6938`, `django-10914`, `django-10924`, `django-11039`, `scikit-learn-10297`, `sphinx-10325`).
+`scores.jsonl` is the scorer as it was when the run was made: 4/26.

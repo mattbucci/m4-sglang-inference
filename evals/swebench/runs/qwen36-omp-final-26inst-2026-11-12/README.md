@@ -70,3 +70,10 @@ Pooled over every turn: 233,760 output tokens in 3254 s of decode wall (71.8 tok
 
 - `predictions.jsonl`, `predictions/<inst>.diff`, `scores.jsonl`, `sessions/<inst>/*.jsonl`
 - `logs/`, `launch.log`, `proxy.log`, `rollout.log`, `score_local.log`, `omp-agent/` (local only)
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **10/26** resolved (`astropy-12907`, `astropy-14995`, `astropy-6938`, `django-10914`, `django-11001`, `django-11039`, `pylint-5859`, `pytest-11143`, `pytest-11148`, `scikit-learn-10297`).
+`scores.jsonl` is the scorer as it was when the run was made: 4/26.

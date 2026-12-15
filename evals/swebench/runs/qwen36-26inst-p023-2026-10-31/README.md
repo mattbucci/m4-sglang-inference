@@ -51,3 +51,11 @@ file to score; the Docker column below is the previous stack's scoring.
 
 - `predictions.jsonl`, `predictions/<inst>.diff`, `logs/<inst>.log`
 - `launch.log`, `proxy.log`, `rollout.log`, `smoke.run.log`
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **9/26** resolved (`astropy-12907`, `django-10914`, `django-10924`, `django-11039`, `pylint-5859`, `pytest-11143`, `pytest-11148`, `scikit-learn-10297`, `sphinx-10325`).
+The run had no local score before.
+Not counted in the bake-off table: `pytest-11148`, whose session read the answer (`../../README.md`, archive audit).

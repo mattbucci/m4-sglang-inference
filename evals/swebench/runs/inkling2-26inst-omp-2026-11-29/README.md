@@ -51,3 +51,11 @@ all 26 in sequence; 0 tracebacks.
 | sphinx-doc__sphinx-10451 | 1804 | 1132 | f2p 2/2, p2p 77/80 |
 | sympy__sympy-11400 | 1814 | 0 | empty patch |
 | sympy__sympy-11870 | 1805 | 0 | empty patch |
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **13/26** resolved (`astropy-12907`, `astropy-14182`, `astropy-14365`, `astropy-14995`, `astropy-6938`, `django-10914`, `django-10924`, `django-11001`, `django-11039`, `matplotlib-18869`, `pylint-5859`, `pytest-11143`, `scikit-learn-10297`).
+`scores.jsonl` is the scorer as it was when the run was made: 5/26.
+Not counted in the bake-off table: `matplotlib-18869`, whose session read the answer (`../../README.md`, archive audit).

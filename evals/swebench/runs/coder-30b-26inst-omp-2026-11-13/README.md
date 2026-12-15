@@ -43,3 +43,10 @@ thinking off through the proxy, sealed harness, 900 s per instance, context wind
 | sphinx-doc__sphinx-10451 | 386 | 6112 | f2p 0/2, p2p 79/80 |
 | sympy__sympy-11400 | 277 | 339 | f2p 0/2, p2p 29/29 |
 | sympy__sympy-11870 | 905 | 5189 | f2p 0/1, p2p 0/58 |
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **4/26** resolved (`astropy-14995`, `django-11039`, `pytest-11143`, `scikit-learn-10297`).
+`scores.jsonl` is the scorer as it was when the run was made: 1/26.

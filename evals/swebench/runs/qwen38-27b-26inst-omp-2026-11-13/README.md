@@ -51,3 +51,10 @@ The `sympy__sympy-11400` session read the checkout of `sympy__sympy-11870` under
 read a second copy. Rolled out again under the copy seal it does not resolve
 (`../qwen38-27b-omp-sealed-rerun-2026-12-14/`), so this cell reads **local 5/26**, not 6/26; the export
 carries the sealed session's patch for that instance.
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **10/26** resolved (`astropy-14182`, `astropy-14995`, `django-10914`, `django-10924`, `django-11001`, `django-11039`, `pylint-5859`, `pytest-11143`, `scikit-learn-10297`, `sympy-11400`).
+`scores.jsonl` is the scorer as it was when the run was made: 6/26.

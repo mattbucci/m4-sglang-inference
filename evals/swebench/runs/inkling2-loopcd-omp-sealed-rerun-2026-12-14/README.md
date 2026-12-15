@@ -16,3 +16,10 @@ SGLang v1.0.0 with the patch series through 085, omp 18.12.2, thinking off throu
 
 The cell reads **local 6/26** with this session in place of the first one, level with the hidden-state
 mode (6/26) and one above LoopCD off (5/26).
+
+## Scored again
+
+`rescore/` holds this run's verdicts from the current `score_local.py` (all 26 environments build; a
+pass-to-pass test that fails on this host with no patch applied is not charged; a patch that breaks the
+install is scored): **0/1** resolved (none).
+`scores.jsonl` is the scorer as it was when the run was made: 0/1.
