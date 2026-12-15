@@ -43,6 +43,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sandbox  # noqa: E402
 
+# Checkouts, mirrors and environments of rollouts. Not /tmp: its periodic cleaner
+# removes old files one by one, which leaves mirrors without HEAD and venvs
+# without pyvenv.cfg. Not the scorer's directories either (~/.cache/m4-swebench/
+# work and venvs): a session can write to its own environment.
+ROLLOUT_ROOT = Path.home() / ".cache" / "m4-swebench" / "rollout"
+
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -77,7 +83,7 @@ def parse_args():
     p.add_argument("--out", required=True, help="Output dir for predictions + logs")
     p.add_argument("--timeout", type=int, default=600,
                    help="Per-instance opencode timeout (seconds)")
-    p.add_argument("--workdir", default="/tmp/swebench-work",
+    p.add_argument("--workdir", default=str(ROLLOUT_ROOT / "work"),
                    help="Where to clone task repos")
     p.add_argument("--skip-existing", action="store_true",
                    help="Skip instances that already have a prediction")
@@ -87,7 +93,7 @@ def parse_args():
                    help="Served model name on the server (defaults to model id after slash)")
     p.add_argument("--max-empty-streak", type=int, default=10,
                    help="Abort if this many consecutive instances produce empty diffs")
-    p.add_argument("--venvdir", default="/tmp/swebench-venvs",
+    p.add_argument("--venvdir", default=str(ROLLOUT_ROOT / "venvs"),
                    help="Where to cache per-instance uv venvs (shared with score_local)")
     p.add_argument("--no-venv", action="store_true",
                    help="Skip pre-rollout venv setup — agent runs read-edit-pray "

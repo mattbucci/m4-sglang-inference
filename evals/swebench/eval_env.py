@@ -57,15 +57,24 @@ def ensure_repo(repo: str, base_commit: str, work_root: Path, instance_id: str) 
     return inst_dir
 
 
+def venv_ok(venv: Path) -> bool:
+    """A venv that is still one. A periodic cleaner that removes old files
+    (macOS empties /tmp that way) takes `pyvenv.cfg` and leaves the `bin/python`
+    symlink, which then runs as the base interpreter: every install after that
+    lands in the base interpreter's or the user's site-packages."""
+    return (venv / "bin" / "python").exists() and (venv / "pyvenv.cfg").is_file()
+
+
 def make_venv(venv_root: Path, instance_id: str, python_ver: str) -> Path:
     """Create a uv-managed venv with the SWE-bench-specified Python (or close).
+    A damaged one (see venv_ok) is rebuilt.
 
     Python 3.6 is EOL and unavailable from uv — bump to 3.8.
     """
     if python_ver == "3.6":
         python_ver = "3.8"
     venv = venv_root / instance_id
-    if venv.exists() and (venv / "bin" / "python").exists():
+    if venv_ok(venv):
         return venv
     venv.parent.mkdir(parents=True, exist_ok=True)
     if venv.exists():
@@ -79,9 +88,15 @@ def install_deps(venv: Path, repo_dir: Path, spec: dict, log_path: Path) -> bool
 
     spec = MAP_REPO_VERSION_TO_SPECS[repo][version]. Returns True on success.
     """
+    if not venv_ok(venv):
+        log_path.write_text(f"# {venv} is not a virtual environment (no pyvenv.cfg): nothing installed\n")
+        return False
     env = {**os.environ,
            "VIRTUAL_ENV": str(venv),
            "PATH": f"{venv}/bin:" + os.environ.get("PATH", ""),
+           # An install command never falls through to the base interpreter or the user site.
+           "PIP_REQUIRE_VIRTUALENV": "1",
+           "PYTHONNOUSERSITE": "1",
            # PIP_NO_BUILD_ISOLATION=1 forces the venv's Python (and our pinned
            # numpy etc.) during sdist build. Without it, pip spawns a fresh
            # build env with the host Python — venv compiles with wrong-version

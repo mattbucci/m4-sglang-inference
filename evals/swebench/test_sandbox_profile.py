@@ -127,7 +127,31 @@ try:
     check("a sympy copy is not this instance's concern",
           readable(prof, home / "miniforge3/envs/e/lib/python3.12/site-packages/sympy/printing/ccode.py"))
 
-    print("3. profile text")
+    print("3. rollout directories under a denied root (the default: ~/.cache/m4-swebench/rollout)")
+    iid, other = "django__django-10914", "django__django-11039"
+    rwork, rvenvs = home / ".cache/m4-swebench/rollout/work", home / ".cache/m4-swebench/rollout/venvs"
+    own = put(rwork / iid / "django" / "core" / "files" / "storage.py")
+    own_dep = put(rvenvs / iid / "lib/python3.8/site-packages/pytz/x.py")
+    put(rvenvs / iid / "pyvenv.cfg")
+    sibling = put(rwork / other / "django" / "core" / "files" / "storage.py")
+    scorer = put(home / ".cache/m4-swebench/work" / iid / ".test.patch")
+    subprocess.run(["git", "init", "-q", str(rwork / iid)], check=True)
+    prof = sandbox.write_profile(
+        root / f"{iid}.sb", instance_id=iid, checkout=rwork / iid, workdir=rwork, venv=rvenvs / iid,
+        venvdir=rvenvs, keep=[run / "omp-agent", run / "sessions" / iid], home=home, harness_root=rigs)
+    check("kept: own source", readable(prof, own), own)
+    check("kept: own venv dependency", readable(prof, own_dep), own_dep)
+    check("denied: sibling checkout", not readable(prof, sibling), sibling)
+    check("denied: the scorer's tree for the same instance", not readable(prof, scorer), scorer)
+    check("the rollout work root cannot be listed", run_in(prof, "/bin/ls", str(rwork)).returncode != 0)
+    r = run_in(prof, "/usr/bin/git", "status", "--short", cwd=rwork / iid)
+    check("git works in the checkout", r.returncode == 0, r.stderr[:200])
+    r = run_in(prof, sys.executable, "-c",
+               "import os,sys; p=os.path.realpath(sys.argv[1]); print(open(p).read()); print(os.getcwd())",
+               str(own), cwd=rwork / iid)
+    check("python resolves and reads a checkout path", r.returncode == 0 and str(rwork / iid) in r.stdout, r.stderr[:300])
+
+    print("4. profile text")
     text = sandbox.profile_text(instance_id="unknown__repo-1", checkout=work / "u", workdir=work)
     check("an unknown repo still gets the roots denied", "site-packages" not in text and str(work) in text)
     check("no venv, no venv rules", str(venvs) not in text)

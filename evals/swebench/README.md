@@ -237,11 +237,12 @@ python evals/swebench/score_local.py \
    `omp --model sglang/<served> --yolo --no-title -p`, task on stdin;
    opencode: `opencode run --model sglang/<key>`) with the problem
    statement + tool-call directive prompt.
-3. `eval_env.py` tries to build a per-instance venv from the repo's
-   pinned deps so the model can `pytest`/`import` during the rollout.
-   Often fails on M4 (we don't have system Python headers for old
-   packages); falls back to a "no-venv" prompt mode where the model
-   reasons about correctness from source alone.
+3. `eval_env.py` builds a per-instance venv from the repo's pinned deps
+   so the model can `pytest`/`import` during the rollout. 7 to 8 of the 26
+   cannot be built on this host (astropy x6, matplotlib, scikit-learn: old
+   Pythons and native deps); those sessions get a "no-venv" prompt and
+   reason from source alone. A venv without `pyvenv.cfg` is rebuilt and
+   never installed through: it runs as the base interpreter.
 4. Final `git diff` from the worktree is captured as the prediction.
 5. `smoke.sh` tears down the proxy (restoring the opencode config when
    that scaffold ran) and kills the server.
@@ -263,9 +264,13 @@ Two harness behaviours that matter on the MLX backend:
   re-exploration) as the input nears the limit; a 32K limit against a
   131K server cost the Qwen3.8 sessions one to four compactions each, at
   1-2K summary tokens a time on a 13 tok/s model.
-- Task-repo mirrors live under the harness workdir in `/tmp`; the periodic
-  tmp cleanup can empty a mirror and leave its directory skeleton behind,
-  so `ensure_repo` re-clones any mirror git no longer recognises.
+- Checkouts, mirrors and venvs of rollouts live under
+  `~/.cache/m4-swebench/rollout/` (`--workdir`, `--venvdir`), apart from the
+  scorer's under `~/.cache/m4-swebench/{work,venvs}`. Not `/tmp`: its
+  periodic cleaner removes old files one by one, which left mirrors without
+  `HEAD` and venvs without `pyvenv.cfg`; installs through such a venv went to
+  the user's site-packages, and cells differed in how many sessions had a
+  working environment (21 of 26 without one in two cells, 5 in another).
 
 ## Layout
 
