@@ -1,8 +1,8 @@
 # Performance ceiling
 
 What the M4 Pro allows, where each preset stands against it, and what sits in the gap.
-Receipts: `benchmarks/perf/2026-11-13/ceiling/` (hardware probe and report), chart
-`benchmarks/all_models_ceiling.png`.
+Receipts: `benchmarks/perf/2026-11-13/ceiling/` (hardware probe), `benchmarks/perf/2026-12-15/ceiling/`
+(report), chart `benchmarks/all_models_ceiling.png`.
 
 ![Measured tok/s as a share of the hardware ceiling](../benchmarks/all_models_ceiling.png)
 
@@ -22,34 +22,42 @@ weight + attention over the prefix). Bytes and FLOPs come from the safetensors h
 
 The ceiling leaves out recurrent state (DeltaNet, Mamba2), activations, sampling and the host,
 so it is optimistic: a preset at 90 % is on the wall. Regenerate with
-`python scripts/bench/ceiling_report.py --hardware <probe receipts> --out <json> --chart <png>`.
+`python scripts/bench/ceiling_report.py --hardware <probe receipts> --out <json> --chart <png>`
+(`--doc-table` prints the table below). A checkpoint's bytes and FLOPs are kept in
+`benchmarks/checkpoint-costs.json`, so a preset whose weights are not on disk stays in the report.
 
 ## Where each preset stands
 
 Measured tok/s, ceiling, and share. Decode and prefill rungs are the ones the fleet charts draw.
+The ceiling is for one token per pass over the weights: a preset that drafts (`qwen36-27b`,
+`gemma4-31b`) verifies several and passes it.
 
 | Preset | Weights read per token | Decode 1K | Decode 32K | Prefill 1K | Prefill 32K |
 |---|---:|---:|---:|---:|---:|
-| qwen36 | 1.67 GB | 99.5 of 144 (69 %) | 65.6 of 104 (63 %) | 857 of 1,519 (56 %) | 563 of 997 (56 %) |
-| coder-30b | 1.71 GB | 88.6 of 134 (66 %) | 33.0 of 49 (67 %) | 981 of 1,285 (76 %) | 333 of 411 (81 %) |
-| qwen3-moe | 1.71 GB | 88.3 of 134 (66 %) | 33.5 of 49 (68 %) | 978 of 1,285 (76 %) | 331 of 411 (80 %) |
-| nemotron-30b | 2.03 GB | 91.8 of 120 (77 %) | 78.8 of 110 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |
-| flint (oQ8e) | 2.67 GB | 65.5 of 89 (74 %) | 51.7 of 68 (76 %) | 877 of 1,570 (56 %) | 567 of 919 (62 %) |
-| flint (int4) | 1.45 GB | 102.5 of 160 (64 %) | 71.4 of 100 (71 %) | 1,022 of 1,561 (66 %) | 594 of 889 (67 %) |
-| qwen35-9b-8bit | 8.43 GB | 26.8 of 28.7 (93 %) | 23.4 of 25.5 (92 %) | 400 of 542 (74 %) | 328 of 471 (70 %) |
-| devstral | 13.9 GB | 16.1 of 17.2 (93 %) | 11.9 of 12.6 (94 %) | 133 of 168 (79 %) | 116 of 136 (85 %) |
-| qwen36-27b | 14.4 GB | 15.0 of 16.8 (89 %) | 13.1 of 14.7 (89 %) | 124 of 154 (81 %) | 110 of 137 (80 %) |
-| qwen35 | 14.4 GB | 14.5 of 16.8 (86 %) | 12.8 of 14.7 (87 %) | 119 of 154 (77 %) | 106 of 137 (77 %) |
-| qwen3-32b | 18.0 GB | 12.0 of 13.3 (90 %) | 7.5 of 9.1 (82 %) | 104 of 119 (88 %) | 66 of 78 (85 %) |
+| qwen36 | 1.67 GB | 98.0 of 143.7 (68 %) | 64.8 of 103.8 (62 %) | 851 of 1,519 (56 %) | 583 of 997 (58 %) |
+| coder-30b | 1.71 GB | 88.6 of 134.0 (66 %) | 33.0 of 49.2 (67 %) | 981 of 1,285 (76 %) | 333 of 411 (81 %) |
+| qwen3-moe | 1.71 GB | 89.1 of 134.0 (66 %) | 33.1 of 49.2 (67 %) | 969 of 1,285 (75 %) | 342 of 411 (83 %) |
+| nemotron-30b | 2.03 GB | 91.8 of 119.5 (77 %) | 78.8 of 109.8 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |
+| flint (oQ8e) | 2.67 GB | 65.5 of 88.8 (74 %) | 51.7 of 67.8 (76 %) | 877 of 1,570 (56 %) | 567 of 919 (62 %) |
+| flint (int4) | 1.45 GB | 102.5 of 160.1 (64 %) | 71.4 of 100.0 (71 %) | 1,022 of 1,561 (66 %) | 594 of 889 (67 %) |
+| gemma4 | 2.16 GB | 74.7 of 100.9 (74 %) | 49.0 of 65.5 (75 %) | 695 of 1,174 (59 %) | 522 of 950 (55 %) |
+| qwen4 | 1.90 GB | 67.9 of 126.3 (54 %) | 56.5 of 124.9 (45 %) | 682 of 1,319 (52 %) | 601 of 1,263 (48 %) |
+| qwen35-9b-8bit | 8.43 GB | 27.4 of 28.7 (96 %) | 23.4 of 25.5 (92 %) | 405 of 542 (75 %) | 340 of 471 (72 %) |
+| devstral | 13.92 GB | 16.5 of 17.2 (96 %) | 12.1 of 12.6 (96 %) | 141.8 of 167.9 (84 %) | 118.3 of 136.3 (87 %) |
+| qwen36-27b | 14.42 GB | 28.4 of 16.8 (169 %, drafted) | 20.9 of 14.7 (142 %, drafted) | 121.2 of 154.1 (79 %) | 107.4 of 136.6 (79 %) |
+| qwen35 | 14.42 GB | 15.0 of 16.8 (89 %) | 13.1 of 14.7 (89 %) | 125.2 of 154.1 (81 %) | 107.3 of 136.6 (78 %) |
+| gemma4-31b | 16.31 GB | 23.0 of 14.0 (164 %, drafted) | 18.8 of 10.8 (174 %, drafted) | 102.5 of 126.5 (81 %) | 87.7 of 114.8 (76 %) |
+| qwen3-32b | 17.99 GB | 12.2 of 13.3 (92 %) | 7.5 of 9.1 (82 %) | 105.4 of 118.7 (89 %) | 66.4 of 77.9 (85 %) |
 
 At 130K qwen36 decodes 44.7 of 56 (80 %) and Flint int4 37.5 of 47 (80 %): the KV read
 dominates the step and the fixed costs below shrink in proportion.
 
 ## Where the gap is
 
-**Dense decode is on the memory wall (82 to 95 %).** No scheduling or kernel work moves it.
+**Dense decode is on the memory wall (82 to 96 %).** No scheduling or kernel work moves it.
 Only fewer bytes per token do: a lower-bit recipe, or a drafter that verifies several tokens
-on one pass over the weights.
+on one pass over the weights, which is how `qwen36-27b` and `gemma4-31b` reach 142 to 174 %
+of the one-token ceiling.
 
 **MoE decode carries a fixed cost per step (60 to 77 %).** A step reads 1.5 to 2.7 GB, which
 the bus moves in 6 to 11 ms, and spends another 3 to 5 ms that no byte accounts for. On qwen36
