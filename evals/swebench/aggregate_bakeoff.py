@@ -76,6 +76,10 @@ CELLS = [
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
      "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json",
      "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},
+    # The harness that builds every instance's test environment (issue #56); the cells above ran
+    # most sessions without one.
+    {"key": "qwen4-omp-allenvs", "label": "Qwen4-35B-A3B, omp, test environments", "preset": "qwen4",
+     "scaffold": "omp", "run": "runs/qwen4-omp-allenvs-26inst-2026-12-15", "wall_min": 242},
 ]
 
 

@@ -42,6 +42,11 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   `sglang/qwen4-omp`). **Docker 7/26 = 26.9 %** on the 3090 rig (`qwen4-omp-docker-summary.json`;
   7 resolved, 14 unresolved, 5 empty), the same seven instances.
 
+- `qwen4-omp-allenvs-26inst-predictions.jsonl` — the same command on the harness that builds every
+  test environment (`runs/qwen4-omp-allenvs-26inst-2026-12-15/`, 19/26 non-empty, local scorer 8/26,
+  model name `sglang/qwen4-omp-allenvs`). Its patches are diffs against the checkout after the
+  spec's `pre_install`, the state the Docker test bed applies a patch to.
+
 - `inkling2-omp-26inst-predictions.jsonl` — the same 26 instances on Inkling-2-Mini under omp
   (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
   12/26, model name `sglang/inkling2`.

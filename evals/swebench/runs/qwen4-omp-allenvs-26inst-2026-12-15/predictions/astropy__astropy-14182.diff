@@ -1,0 +1,59 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..dad235684 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,49 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
++    def __init__(self, header_rows=None):
++        super().__init__(delimiter_pad=None, bookend=False, header_rows=header_rows)
+ 
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
+-        return lines
++
++        # Find the position line (the first line of '=' characters)
++        position_line = None
++        for line in lines:
++            if line.startswith('='):
++                position_line = line
++                break
++
++        if position_line is None:
++            # Fallback to old behavior if no position line found
++            return [lines[1]] + lines + [lines[1]]
++
++        # Find where the position line is in the input
++        header_end_idx = None
++        for i, line in enumerate(lines):
++            if line == position_line:
++                header_end_idx = i
++                break
++
++        if header_end_idx is None:
++            # Fallback to old behavior
++            return [position_line] + lines + [position_line]
++
++        # Build the output with position lines between header rows
++        result = []
++
++        # Add position line at the start
++        result.append(position_line)
++
++        # Add all header rows with position lines between them
++        for i in range(header_end_idx):
++            result.append(lines[i])
++            result.append(position_line)
++
++        # Add data rows
++        result.extend(lines[header_end_idx + 1:])
++
++        # Add position line at the end
++        result.append(position_line)
++
++        return result
+\ No newline at end of file

@@ -86,7 +86,8 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | 12/26 | 441 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 9/26 | 476 min |
 | Qwopus3.8-27B-Coder-Flash | omp | 23/26 | 8/26 | 384 min |
-| `qwen4` (MTP head) | omp | 21/26 | 7/26, Docker 7/26 | 226 min |
+| `qwen4` (MTP head) | omp | 19/26 | 8/26 | 242 min |
+| `qwen4`, no test environments | omp | 21/26 | 7/26, Docker 7/26 | 226 min |
 | `coder-30b` | omp | 25/26 | 4/26 | 147 min |
 | `nemotron-30b` | omp | 16/26 | 3/26 | 123 min |
 | `qwen3-moe` | omp | 11/26 | 1/26 | 58 min |

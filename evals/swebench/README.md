@@ -197,6 +197,7 @@ or this table no longer matches the runs):
 | Inkling-2-Mini + LoopCD, omp | · | 20/26 | 10/26 (1 rerun sealed) (1 read the fix, not counted) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
 | Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 12/26 (2 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
 | Qwen4-35B-A3B, omp | · | 21/26 | 7/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
+| Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 8/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
 <!-- cells:end -->
 
 How to read it:

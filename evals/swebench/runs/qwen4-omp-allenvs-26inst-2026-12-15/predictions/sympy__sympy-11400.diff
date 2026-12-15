@@ -1,0 +1,26 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..79de098b4 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -251,6 +251,21 @@ def _print_For(self, expr):
+     def _print_sign(self, func):
+         return '((({0}) > 0) - (({0}) < 0))'.format(self._print(func.args[0]))
+ 
++
++    def _print_sinc(self, expr):
++        """
++        Print sinc(x) as sin(x)/x.
++        
++        The sinc function is defined as:
++        sinc(x) = sin(x)/x  for x != 0
++        sinc(0) = 1
++        
++        Since we don't have a built-in sinc function in C, we use the
++        equivalent expression sin(x)/x.
++        """
++        arg = expr.args[0]
++        return "sin(%s)/(%s)" % (self._print(arg), self._print(arg))
++
+     def indent_code(self, code):
+         """Accepts a string of code or a list of code lines"""
+ 
