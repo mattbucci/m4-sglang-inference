@@ -8,7 +8,11 @@ Prefill is bound by arithmetic: a chunk reuses each weight across its rows, so
 the floor per token is its FLOPs (2 per active weight, plus attention over the
 prefix) over the matmul rate. Both rates come from
 mlx_hardware_ceiling_probe.py; bytes and FLOPs come from the checkpoint's
-safetensors headers and config (no model load, no GPU).
+safetensors headers and config (no model load, no GPU). Those per-checkpoint
+costs are kept in benchmarks/checkpoint-costs.json, so a checkpoint whose
+weights have left the disk stays in the report; --fetch-headers reads the
+headers of a checkpoint that is neither on disk nor in that file from the Hub
+(range requests, no weight download).
 
 Measured numbers are the ones the fleet charts draw (generate_charts.MODELS:
 baselines.json rungs and cold receipts). Not counted in the floor: recurrent
@@ -46,10 +50,14 @@ CHECKPOINTS = {
     "qwen38-27b": "mlx-community/Qwen3.8-27B-4bit",
     "qwen35": "mlx-community/Qwen3.5-27B-4bit",
     "qwen3-32b": "mlx-community/Qwen3-32B-4bit-DWQ",
+    "gemma4": "mlx-community/gemma-4-26b-a4b-it-4bit",
+    "gemma4-31b": "mlx-community/gemma-4-31b-it-mxfp4",
+    "qwopus38": "mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit",
 }
 # Rates used when no probe receipt is given: the launch microbench's independent 4-bit matmuls.
 DEFAULT_READ_GB_S = 239.1
 DEPTHS = (1024, 8192, 32768, 131072)
+OVER_EDGE = 121  # where a bar past 100 % ends on the chart's 0 to 122 axis
 KV_BYTES = 2  # bf16 keys and values
 
 
@@ -90,17 +98,55 @@ def attention_layers(text):
     return [None] * int(text["num_hidden_layers"])
 
 
-def checkpoint_costs(root):
-    """Bytes read and weights applied per decoded token, by family, and the attention shape."""
-    with open(os.path.join(root, "config.json")) as fh:
+COSTS_CACHE = os.path.join(fleet.BENCH_DIR, "checkpoint-costs.json")
+
+
+def hub_headers(repo):
+    """(config, tensor headers) of a Hub checkpoint without its weights."""
+    from huggingface_hub import get_safetensors_metadata, hf_hub_download
+
+    with open(hf_hub_download(repo, "config.json")) as fh:
         cfg = json.load(fh)
+    meta = get_safetensors_metadata(repo)
+    tensors = {name: {"dtype": info.dtype, "shape": list(info.shape)}
+               for file in meta.files_metadata.values() for name, info in file.tensors.items()}
+    return cfg, tensors
+
+
+def costs_for(checkpoint, fetch=False):
+    """A checkpoint's costs: from its files when they are on disk (and saved),
+    else from benchmarks/checkpoint-costs.json, else from the Hub with `fetch`."""
+    cache = fleet._read_json(COSTS_CACHE) or {}
+    root = snapshot_dir(checkpoint)
+    if root and glob.glob(os.path.join(root, "*.safetensors")):
+        costs, source = checkpoint_costs(root), "files on disk"
+    elif checkpoint in cache:
+        return cache[checkpoint]["costs"]
+    elif fetch and not os.path.isabs(os.path.expanduser(checkpoint)):
+        costs, source = checkpoint_costs(None, *hub_headers(checkpoint)), "Hub headers"
+    else:
+        return None
+    if cache.get(checkpoint, {}).get("costs") != costs:
+        cache[checkpoint] = {"costs": costs, "source": source}
+        with open(COSTS_CACHE, "w") as fh:
+            json.dump(cache, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+    return costs
+
+
+def checkpoint_costs(root, cfg=None, tensors=None):
+    """Bytes read and weights applied per decoded token, by family, and the attention shape."""
+    if cfg is None:
+        with open(os.path.join(root, "config.json")) as fh:
+            cfg = json.load(fh)
     text = cfg.get("text_config", cfg)
     experts = int(text.get("num_experts", 0) or text.get("n_routed_experts", 0) or 0)
-    top_k = int(text.get("num_experts_per_tok", 0) or 0)
+    top_k = int(text.get("num_experts_per_tok", 0) or text.get("top_k_experts", 0) or 0)
     quant = cfg.get("quantization", {})
     default_group = int(quant.get("group_size", 64))
 
-    tensors = dict(_headers(root))
+    if tensors is None:
+        tensors = dict(_headers(root))
     if not experts and top_k:
         # NemotronH records no expert count: read it off a routed weight's leading dimension
         experts = max((meta["shape"][0] for name, meta in tensors.items()
@@ -126,6 +172,9 @@ def checkpoint_costs(root):
 
     read = {fam: active(nbytes, fam) for fam in nbytes}
     applied = {fam: active(params, fam) for fam in params}
+    if "lm_head" not in nbytes and nbytes.get("embedding"):
+        # A head tied to the embedding (Gemma 4): every token's logits read the whole matrix.
+        read["lm_head"] = nbytes["embedding"]
     heads, kv_heads = int(text["num_attention_heads"]), int(text.get("num_key_value_heads", text["num_attention_heads"]))
     head_dim = int(text.get("head_dim") or text["hidden_size"] // heads)
     return {
@@ -201,14 +250,18 @@ def measured_points(meta, baselines, bench_dir=fleet.BENCH_DIR):
     return points
 
 
-def build(hardware):
+def build(hardware, fetch=False):
     baselines = fleet._read_json(os.path.join(fleet.BENCH_DIR, "baselines.json")) or {}
     rows = []
     for key, meta in fleet.MODELS.items():
-        root = snapshot_dir(CHECKPOINTS.get(key, ""))
-        if not root:
+        if key not in CHECKPOINTS:
             continue
-        costs = checkpoint_costs(root)
+        costs = costs_for(CHECKPOINTS[key], fetch)
+        if not costs:
+            print(f"  no costs for {key} ({CHECKPOINTS[key]}): not on disk or in "
+                  f"{os.path.relpath(COSTS_CACHE, fleet.REPO)}; --fetch-headers reads them from the Hub",
+                  file=sys.stderr)
+            continue
         row = {"key": key, "label": meta["label"], "cls": meta["cls"], "checkpoint": CHECKPOINTS[key],
                "read_mb_per_token": round(costs["read_bytes"] / 1e6, 1),
                "read_mb_by_family": {f: round(b / 1e6, 1) for f, b in costs["read_bytes_by_family"].items()},
@@ -245,6 +298,28 @@ def print_table(report):
                   f"{e['decode_pct']:.0f} | {prefill} |")
 
 
+def doc_table(report):
+    """The table of docs/performance-ceiling.md: one row per model, short and 32K rungs."""
+    def cell(e, kind):
+        if not e or f"{kind}_pct" not in e:
+            return "·"
+        got, top = e[f"{kind}_tok_s"], e[f"{kind}_ceiling_tok_s"]
+        digits = 0 if top >= 200 else 1
+        mark = ", drafted" if e[f"{kind}_pct"] > 100 else ""
+        return f"{got:,.{digits}f} of {top:,.{digits}f} ({e[f'{kind}_pct']:.0f} %{mark})"
+
+    lines = ["| Model | Weights read per token | Decode 1K | Decode 32K | Prefill 1K | Prefill 32K |",
+             "|---|---:|---:|---:|---:|---:|"]
+    for row in report["models"]:
+        d = row["depths"]
+        if not d:
+            continue
+        lines.append(f"| {row['key']} | {row['read_mb_per_token'] / 1000:.2f} GB | {cell(d.get('1024'), 'decode')} | "
+                     f"{cell(d.get('32768'), 'decode')} | {cell(d.get('1024'), 'prefill')} | "
+                     f"{cell(d.get('32768'), 'prefill')} |")
+    return "\n".join(lines)
+
+
 def make_chart(report, out_path):
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
@@ -276,9 +351,18 @@ def make_chart(report, out_path):
                         continue
                     yy = y + (slot - (len(depths) - 1) / 2) * height
                     pct = e[f"{kind}_pct"]
-                    ax.barh(yy, pct, height * 0.86, color=color, alpha=alphas[depth], zorder=5)
                     got, top = e[f"{kind}_tok_s"], e[f"{kind}_ceiling_tok_s"]
                     digits = 0 if top >= 40 else 1
+                    if pct > 100:
+                        # A drafting preset verifies several tokens on one pass over the
+                        # weights: past the one-token ceiling, drawn hatched to the edge.
+                        ax.barh(yy, OVER_EDGE, height * 0.86, color=color, alpha=alphas[depth], zorder=5,
+                                hatch="////", edgecolor=fleet.PANEL, linewidth=0)
+                        ax.text(OVER_EDGE - 1, yy, f"{got:.{digits}f} of {top:.{digits}f} ({pct:.0f} %, drafted)",
+                                va="center", ha="right", fontsize=7.5, color=fleet.INK, zorder=6,
+                                bbox=dict(facecolor=fleet.PANEL, alpha=0.75, linewidth=0, pad=0.6))
+                        continue
+                    ax.barh(yy, pct, height * 0.86, color=color, alpha=alphas[depth], zorder=5)
                     ax.text(max(pct, 100) + 1.5 if pct > 84 else pct + 1, yy, f"{got:.{digits}f} of {top:.{digits}f}",
                             va="center", fontsize=7.5, color=fleet.INK)
                 ticks.append(y)
@@ -303,7 +387,9 @@ def make_chart(report, out_path):
     note = (f"Ceiling: decode = read rate over (weights read per token + cached keys and values at that depth), "
             f"at {hw['read_gb_s']:.0f} GB/s; prefill = matmul rate over (2 FLOPs per active weight + attention over "
             f"the prefix)" + (f", at {hw['prefill_gflops']:.0f} GFLOPS" if hw["prefill_gflops"] else "")
-            + ". Rates: best GPU streaming read and best matmul of mlx_hardware_ceiling_probe.py on this M4 Pro.")
+            + ". Rates: best GPU streaming read and best matmul of mlx_hardware_ceiling_probe.py on this M4 Pro. "
+            "A preset that drafts verifies several tokens on one pass over the weights and can pass the "
+            "one-token ceiling (hatched).")
     fig.text(0.01, 0.005, "\n".join(__import__("textwrap").wrap(note, 105 * len(panels))), fontsize=8,
              color=fleet.MUTED, va="bottom")
     fig.tight_layout(rect=(0, 0.09, 1, 1))
@@ -317,9 +403,16 @@ def main():
     ap.add_argument("--hardware", nargs="*", default=[], help="mlx_hardware_ceiling_probe.py receipts")
     ap.add_argument("--out", help="write the report JSON here")
     ap.add_argument("--chart", help="write the chart here")
+    ap.add_argument("--doc-table", action="store_true",
+                    help="print the table of docs/performance-ceiling.md instead of the long one")
+    ap.add_argument("--fetch-headers", action="store_true",
+                    help="read the headers of a checkpoint that is neither on disk nor cached from the Hub")
     args = ap.parse_args()
-    report = build(hardware_rates(args.hardware))
-    print_table(report)
+    report = build(hardware_rates(args.hardware), fetch=args.fetch_headers)
+    if args.doc_table:
+        print(doc_table(report))
+    else:
+        print_table(report)
     if args.out:
         os.makedirs(os.path.dirname(args.out), exist_ok=True)
         with open(args.out, "w") as fh:

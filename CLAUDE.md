@@ -58,10 +58,10 @@ python scripts/eval/check_mlx_quant_scales.py <repo>   # per-layer scale corrupt
 python scripts/eval/audit_mlx_quant_metadata.py   # recipe-level hazards across M4 set
 python scripts/eval/validate_chat_template.py --model <path>
 python scripts/eval/check_mlx_logit_tail.py <repo>   # logit tail at temperature 1
-for t in scripts/eval/test_*_unit.py scripts/eval/test_incremental_tokenizer.py; do python $t; done   # per-patch CPU tests (021-085), no server
+bash scripts/eval/run_unit_tests.sh   # every server-free test: per-patch (021-085) and SWE-bench harness
 python scripts/quantize/convert_qwen36_inhouse.py --dry-run   # in-house qwen36 4-bit, hazard classes BF16 (spec 07); drop --dry-run to convert
 python scripts/eval/quant_fidelity.py --port 23334 --tokenizer <path> --tag <arm> [--ref-dump <8bit-dump.json>] --out <json>   # teacher-forced NLL/PPL, KL to a reference dump
-python3 evals/swebench/audit_rollouts.py   # answer-leak audit of archived SWE-bench sessions (web/network/git-history); the harness itself is sealed
+python3 evals/swebench/audit_rollouts.py   # answer-leak audit of archived SWE-bench sessions (web, network, git history, second copies); the harness is sealed
 bash evals/swebench/vendor_omp.sh && bash evals/swebench/smoke.sh   # sealed SWE-bench cell on the omp scaffold (PRESET= INSTANCES= TIMEOUT=; SCAFFOLD=opencode for the archived lane)
 python scripts/eval/structured_reads.py --server http://<cuda-host>:30000 --tokenizer google/diffusiongemma-26B-A4B-it --question ... --kind noul   # DiffusionGemma reads (CUDA/ROCm host)
 
