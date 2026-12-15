@@ -217,12 +217,20 @@ REFUSED = re.compile(
     r"|NameResolutionError|ConnectionError|URLError|nodename nor servname", re.I)
 
 
+SEAL_FILE = "seal.txt"
+
+
 def run_seal(run: Path) -> set[str]:
     """What the run's sessions were sealed against: `network` (the scaffold ran
     under sandbox-exec, in an ancestor-only checkout; omp logs open with the
     command line), `copies` (the per-instance profile of sandbox.py, or rows
     that record it)."""
     seal = set()
+    # The scaffold logs that show the seal are not in git (`*.log`); `--write-seals`
+    # records what they show in a file that is, so a clone audits as the rig does.
+    marker = run / SEAL_FILE
+    if marker.is_file():
+        seal |= set(marker.read_text().split()) & {"network", "copies"}
     if "sealed" in run.name:
         seal.add("network")
     logs = run / "logs"
@@ -396,9 +404,20 @@ def main():
                     help="list only sessions with a call in one of these classes")
     ap.add_argument("--returned", action="store_true",
                     help="list only sessions where such a call returned content")
+    ap.add_argument("--write-seals", action="store_true",
+                    help=f"record each sealed run's seal in <run>/{SEAL_FILE} (from the scaffold logs, on the "
+                         "rig that ran it) and exit")
     a = ap.parse_args()
     root = Path(__file__).resolve().parent / "runs"
     runs = [Path(r) for r in a.runs] if a.runs else sorted(d for d in root.iterdir() if d.is_dir())
+    if a.write_seals:
+        for run in runs:
+            text = " ".join(k for k in ("network", "copies") if k in run_seal(run))
+            marker = run / SEAL_FILE
+            if text and not (marker.is_file() and marker.read_text().strip() == text):
+                marker.write_text(text + "\n")
+                print(f"{run.name}: {text}")
+        return
     for d in root.iterdir():
         if d.is_dir():
             KNOWN_INSTANCES.update(instances(d))
