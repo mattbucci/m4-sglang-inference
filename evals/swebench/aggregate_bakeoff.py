@@ -21,8 +21,9 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 
 # key, chart label, preset, scaffold, run dir (or predictions export), extras.
 # local_resolved is given where the score is recorded in another cell's README
-# instead of a scores.jsonl; docker is a summary under exports/; sealed_reruns
-# are run dirs whose instances replace the cell's own (see summarize).
+# instead of a scores.jsonl; scores is a local score file for a cell that is a
+# predictions export; docker is a summary under exports/; sealed_reruns are
+# run dirs whose instances replace the cell's own (see summarize).
 CELLS = [
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
@@ -40,7 +41,7 @@ CELLS = [
      "local_source": "runs/qwen36-26inst-omp-2026-11-08/README.md"},
     {"key": "qwen36-opencode-docker", "label": "qwen36, opencode (Docker-scored export)", "preset": "qwen36",
      "scaffold": "opencode", "predictions": "exports/qwen36-predictions.jsonl",
-     "docker": "exports/qwen36-docker-summary.json"},
+     "scores": "exports/qwen36-local/scores.jsonl", "docker": "exports/qwen36-docker-summary.json"},
     {"key": "qwopus38-opencode", "label": "Qwopus3.8-27B-Coder-Flash, opencode", "preset": "qwen36-27b",
      "scaffold": "opencode", "run": "runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02"},
     {"key": "qwopus38-omp", "label": "Qwopus3.8-27B-Coder-Flash, omp", "preset": "qwen36-27b", "scaffold": "omp",
@@ -94,6 +95,8 @@ def summarize(cell):
     preds_path = cell.get("predictions") or os.path.join(cell["run"], "predictions.jsonl")
     preds = {p["instance_id"]: p for p in _jsonl(os.path.join(HERE, preds_path))}
     scores = local_scores(cell["run"]) if cell.get("run") else None
+    if scores is None and cell.get("scores"):
+        scores = {s["instance_id"]: s for s in _jsonl(os.path.join(HERE, cell["scores"]))}
     # A session that read a second copy of the code under test (audit_rollouts.py,
     # class copy) was rolled out again under the copy seal: the rerun's prediction
     # and local score replace the session's own.

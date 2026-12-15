@@ -25,7 +25,7 @@ SWE-bench Lite (princeton-nlp/SWE-bench_Lite)
   └── run_rollouts.py (HF dataset loader + ancestor-only checkout + scaffold driver)
       └── sandbox-exec <run>/sandbox/<instance>.sb (sandbox.py: no network past this host,
           no second copy of the code under test readable)
-          └── omp 18.12.2 --yolo --no-title -p --thinking off
+          └── omp 18.12.2 --yolo --no-title -p --thinking off (high with THINKING=on)
               (tools read bash edit eval glob grep wait todo write; task/web_search off;
                provider from <run>/omp-agent/models.yml, session jsonl in <run>/sessions/)
           └── HTTP → no_thinking_proxy.py :23335
@@ -43,34 +43,41 @@ tool initialises a plan, a second full prefill per step. Each session is
 archived twice: the `--mode json` event stream in `logs/<inst>.log` and the
 pi-row session store in `sessions/<inst>/*.jsonl`.
 
-**`no_thinking_proxy.py`** forces `chat_template_kwargs={"enable_thinking":
-false}` on every chat-completion POST. omp's `--thinking off` puts
-`enable_thinking: false` on the wire itself, so under omp the proxy is a
-belt-and-braces guard; it stays on by default so every cell is served the
-same way. It also carries the argument repairs Flint needs: `BACKFILL_INTENT=1`
-derives omp's required `i` (intent) argument when a call omits it (the
-opencode form is `BACKFILL_BASH_DESCRIPTION=1` for the bash `description`),
-and `REMAP_INTENT=1` moves a payload Flint sends as `i` (its hashline edit
-on 115 of 118 `edit` calls in the full-tool smoke) to the tool's own
-argument and clamps `i` to omp's 200-character limit. `INTENT_LAST=1` is the
-request-side alternative: it moves `i` (and the other metadata keys) last in
-every tool schema omp sends, so Flint's natural first argument meets the
-tool's own key first and nothing is rewritten after the fact for the model
-to copy into later calls; the 3090 made the same move inside its strict
-tool grammar. On the astropy trio the reorder alone made all 366 calls
-well-formed with 0 omp rejections (omp runs a call that omits `i`), so
-`smoke.sh` sets `INTENT_LAST=1` for `PRESET=flint` and `nemotron-30b` (which put the
-shell command in `i` on 666 of 1,821 bash calls without it) and leaves the two
-response-side repairs off; all three are passed by `smoke.sh` to the proxy. The
-rationale is the Qwen3.6 agent loop: thinking on, the model's content either
-lands in `reasoning_content` or leaks `</think>` markers into the tool-call
-stream, and the loop makes 9 tool calls for a 0-byte diff; thinking off it
-patches the canonical location.
+**`no_thinking_proxy.py`** sits between the scaffold and the server. By
+default it forces `chat_template_kwargs={"enable_thinking": false}` on every
+chat-completion POST (omp's `--thinking off` puts the same on the wire, so
+under omp it is a guard that every cell is served the same way).
+`THINKING=on` in `smoke.sh` leaves thinking to the served chat template: the
+proxy keeps its other rewrites, omp runs with `--thinking high` and the
+output budget defaults to 32,000 tokens.
 
-Verified 2026-05-18: without the proxy, qwen36 makes 9 tool calls but
-produces a 0-byte diff (reasoning is invisible). With the proxy, qwen36
-makes 6 tool calls including 1 `edit` and produces a 506-byte patch
-that targets the canonical bug location.
+Which to use is per model:
+
+- **Qwen3.6 and Qwen4: off.** With thinking on, the Qwen3.6 agent loop made
+  9 tool calls for a 0-byte diff where it patches the canonical location
+  with thinking off. For Qwen4 the R9700 rig ran both lanes on 300
+  instances: 162 resolved with thinking, 166 without (McNemar p = 0.66),
+  thinking sessions 60 % longer (1,009 s against 632 s) and 82 against 53 of
+  them ended by the wall. A thinking session there writes 57K to 72K tokens
+  whatever the load, which at this host's 80 tok/s does not fit a 900 s cap.
+- **Flint: on.** Its three-instance smoke went from three sessions at the
+  cap to two that end on their own, one with the upstream fix
+  (`runs/flint-oQ8e-omp-thinking-64k-2026-12-14/`).
+
+The proxy also carries the argument repairs Flint needs. `INTENT_LAST=1`
+moves omp's `i` (intent) key and the other metadata keys last in every tool
+schema omp sends, so a model's natural first argument meets the tool's own
+key first and nothing is rewritten after the fact for the model to copy into
+later calls; the 3090 rig made the same move inside its strict tool grammar.
+On the astropy trio the reorder alone made all 366 Flint calls well-formed
+with 0 omp rejections (omp runs a call that omits `i`), so `smoke.sh` sets it
+for `PRESET=flint` and `nemotron-30b` (which put the shell command in `i` on
+666 of 1,821 bash calls without it). Two response-side repairs stay off by
+default: `BACKFILL_INTENT=1` derives `i` when a call omits it (the opencode
+form is `BACKFILL_BASH_DESCRIPTION=1` for the bash `description`), and
+`REMAP_INTENT=1` moves a payload sent as `i` (Flint's hashline edit on 115 of
+118 `edit` calls in its full-tool smoke) to the tool's own argument and
+clamps `i` to omp's 200-character limit.
 
 ## Sealed harness: the answer cannot be downloaded or found on the host
 
@@ -165,7 +172,7 @@ or this table no longer matches the runs):
 | qwen3-moe, omp | · | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
 | nemotron-30b, omp | · | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
 | qwen36, opencode | · | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
-| qwen36, opencode (Docker-scored export) | · | 21/26 | · | 9/26 | · | `exports/qwen36-predictions.jsonl` |
+| qwen36, opencode (Docker-scored export) | · | 21/26 | 9/26 | 9/26 | · | `exports/qwen36-predictions.jsonl` |
 | Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | · | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
 | Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 4/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
 | Qwen3.8-27B, opencode | · | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |

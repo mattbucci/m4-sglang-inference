@@ -37,14 +37,20 @@ across all 12 ecosystems in the 26-instance test set.**
   `evals/swebench/runs/qwopus38-27b-coder-flash-sealed-131k-2026-11-02/`), and Flint bash-only
   at 64K engages 5/26 with every instance at the 1800 s cap
   ([evals/swebench/README.md](../evals/swebench/README.md)).
-- **Environments:** a session is meant to get a venv with the repository's pinned dependencies,
-  so the model can run tests between edits. In every omp cell archived before the harness fix,
-  21 of 26 sessions ran without one, on the prompt that says tests are unavailable: the rollout
-  venvs lived under `/tmp`, the system cleaner had removed their `pyvenv.cfg`, and installs
-  through them failed. The cells are comparable with each other and all understate a session
-  with a test loop. Rollout environments now live under `~/.cache/m4-swebench/rollout/`, a
-  damaged one is rebuilt, and the local scorer's own count of buildable environments (18 of 26)
-  is the expectation for a cell run on the fixed harness.
+- **Environments:** a session gets the repository's pinned dependencies in an environment of
+  its own, so the model can run tests between edits, and all 26 build on this host
+  (`evals/swebench/build_envs.py`; astropy 1.3 and scikit-learn 0.20 on an x86_64 Python 3.6
+  under Rosetta). Cells archived before that ran most sessions on the prompt that says tests
+  are unavailable: their venvs sat in `/tmp`, where the system cleaner had stripped them, and
+  eight specs never built at all (a GNU-only `sed -i` in their setup, clang's current default
+  errors, Python 3.6 pins). Those cells are comparable with each other and understate a
+  session with a test loop: `astropy-12907` without an environment gets a 2 KB patch that
+  fails both target tests, and with one the upstream one-line change in 275 s.
+- **Scoring:** `score_local.py` runs the gold tests in the same environment. On the two
+  exports the 3090 rig scored in Docker it gives the same verdict on all 52 instances (7/26
+  and 9/26), so a local count here reads as a Docker count would; Docker stays the official
+  harness. A pass-to-pass test that fails on this host with no patch applied is not charged
+  to a patch.
 - **Dense 27B comparators on the same 26 instances, sealed, 1800 s cap:** the
   Qwopus3.8-27B-Coder-Flash build engages 23/26 (22 on the canonical file) and stock
   Qwen3.8-27B 22/26 (21), against qwen36's 26/26 at a 900 s cap; the two dense builds trade
