@@ -26,6 +26,10 @@ and, when the call closes without `description`, inserts one derived from the
 command before forwarding the arguments as a single delta. Other tools and
 calls that already carry `description` pass through untouched.
 
+CYCLE_INTERRUPT=1 adds an interrupt to a request whose conversation ends in
+the same two to four tool calls made three times over with the same results
+(see the comment at the flag). Off by default.
+
 Usage:
     python evals/swebench/no_thinking_proxy.py           # listen on 23335, upstream 23334
     PORT=23336 UPSTREAM=http://127.0.0.1:23334 python evals/swebench/no_thinking_proxy.py
@@ -77,6 +81,15 @@ INTENT_MAX = 200
 # generation config, which is the thinking profile: Qwen4 recommends
 # temperature 0.7 / top-p 0.8 / top-k 20 / presence penalty 1.5 with thinking off.
 SAMPLING_DEFAULTS = json.loads(os.environ.get("SAMPLING_DEFAULTS") or "{}")
+# CYCLE_INTERRUPT=1: when a conversation ends in the same two to four tool calls made
+# CYCLE_LAPS times over with the same results, add an interrupt after the last result.
+# omp interrupts five identical calls in a row on its own (model.toolCallLoopGuard);
+# Qwen4 answers that by alternating two calls (`git diff`, `sed -n '35,35p' x.py`, 441
+# turns of one 900 s session), which never makes five in a row. Off by default: a cell
+# run with it is a different harness from the sister rigs' cells.
+CYCLE_INTERRUPT = os.environ.get("CYCLE_INTERRUPT", "0") == "1"
+CYCLE_LAPS = int(os.environ.get("CYCLE_LAPS", "3"))
+CYCLE_MAX_PERIOD = 4
 BACKFILL_TOOLS = {"bash"}
 INTENT_SOURCES = ("command", "path", "pattern", "input", "code", "op", "content")
 
@@ -285,6 +298,82 @@ def _intent_last(params):
     return changed
 
 
+def _turn_key(message: dict, results: dict) -> str | None:
+    """What an assistant turn called and what came back, without the free-text
+    intent a scaffold attaches to a call: None for a turn without tool calls."""
+    keys = []
+    for call in message.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except ValueError:
+            args = fn.get("arguments")
+        if isinstance(args, dict):
+            args = {k: v for k, v in args.items() if k not in TRAILING_KEYS}
+        keys.append(json.dumps([fn.get("name"), args, results.get(call.get("id"))], sort_keys=True))
+    return "|".join(sorted(keys)) or None
+
+
+def find_cycle(messages: list) -> tuple[int, int, list] | None:
+    """(period, laps, the assistant messages of one lap) when the conversation
+    ends in a cycle: the last `period` assistant turns (2 to CYCLE_MAX_PERIOD,
+    not all the same call) repeated CYCLE_LAPS times or more with identical
+    results. Only turns after the last user or system message count, so an
+    interrupt (the scaffold's or this one) starts the count again."""
+    results = {m.get("tool_call_id"): json.dumps(m.get("content"), sort_keys=True)
+               for m in messages if isinstance(m, dict) and m.get("role") == "tool"}
+    turns = []
+    for m in reversed(messages):
+        if not isinstance(m, dict) or m.get("role") == "tool":
+            continue
+        key = _turn_key(m, results) if m.get("role") == "assistant" else None
+        if key is None:
+            break
+        turns.append((key, m))
+    turns.reverse()
+    keys = [k for k, _ in turns]
+    n = len(keys)
+    for period in range(2, CYCLE_MAX_PERIOD + 1):
+        lap = keys[n - period:]
+        if n < period * CYCLE_LAPS or len(set(lap)) == 1:
+            continue
+        laps = 1
+        while n - (laps + 1) * period >= 0 and keys[n - (laps + 1) * period:n - laps * period] == lap:
+            laps += 1
+        if laps >= CYCLE_LAPS:
+            return period, laps, [m for _, m in turns[n - period:]]
+    return None
+
+
+def cycle_interrupt_text(period: int, laps: int, lap: list) -> str:
+    calls = []
+    for m in lap:
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            args = str(fn.get("arguments") or "")
+            calls.append(f"- `{fn.get('name')}` {args[:200]}{'...' if len(args) > 200 else ''}")
+    return ("<system-interrupt reason=\"tool_call_cycle_detected\">\n"
+            f"You made the same {period} tool calls {laps} times in a row and got the same results each time:\n"
+            + "\n".join(calls) + "\n\n"
+            "NEVER make these calls again this turn: their results will not change. If your change is "
+            "complete, stop calling tools and say what you changed. Otherwise take a step you have not "
+            "taken: edit the file, run a test, or read code you have not read.\n"
+            "</system-interrupt>")
+
+
+def _interrupt_cycle(payload: dict) -> bool:
+    """Append the interrupt to a chat request that ends in a cycle."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages or messages[-1].get("role") != "tool":
+        return False
+    found = find_cycle(messages)
+    if not found:
+        return False
+    messages.append({"role": "user", "content": cycle_interrupt_text(*found)})
+    print(f"[proxy] cycle interrupt: period {found[0]}, {found[1]} laps", flush=True)
+    return True
+
+
 def _inject_no_thinking(body_bytes: bytes) -> bytes:
     """Add chat_template_kwargs.enable_thinking=false to a JSON body (not with
     KEEP_THINKING); with INTENT_LAST, also move the metadata keys last in
@@ -303,6 +392,8 @@ def _inject_no_thinking(body_bytes: bytes) -> bytes:
             ctk["enable_thinking"] = False
     for key, value in SAMPLING_DEFAULTS.items():
         payload.setdefault(key, value)
+    if CYCLE_INTERRUPT:
+        _interrupt_cycle(payload)
     if INTENT_LAST:
         for tool in payload.get("tools") or []:
             fn = tool.get("function") if isinstance(tool, dict) else None
