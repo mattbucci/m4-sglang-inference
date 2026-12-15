@@ -77,8 +77,23 @@ def resolve_model_dir(model: str) -> str:
 
 
 def is_vlm_config(model_dir: str) -> bool:
+    """The runner's rule (MlxModelRunner._is_vlm_config): an image-capable config
+    loads through mlx_vlm unless mlx_vlm has no module for it and mlx_lm builds
+    the model whole (Inkling 2, Qwen4)."""
+    import importlib.util
+
     cfg = json.load(open(os.path.join(model_dir, "config.json")))
-    return any(k in cfg for k in ("vision_config", "image_token_id", "image_token_index"))
+    if not any(k in cfg for k in ("vision_config", "image_token_id", "image_token_index")):
+        return False
+    if importlib.util.find_spec(f"mlx_vlm.models.{cfg.get('model_type', '')}") is not None:
+        return True
+    try:
+        from mlx_lm.utils import _get_classes
+
+        _get_classes(cfg)
+    except (ImportError, ValueError):
+        return True
+    return False
 
 
 def prompt_ids(model_dir: str, n: int, seed: int = 7) -> list[int]:
@@ -304,6 +319,33 @@ class SwitchPassThrough(PassThrough):
         return mx.broadcast_to(x[..., None, :], shape)
 
 
+class HyperPassThrough(PassThrough):
+    """Qwen4's GatedResidual: the first of the hc streams and a unit inject,
+    with no norm, mixing matmuls or gates."""
+
+    def __call__(self, hyper):
+        d = self._inner.d
+        x = hyper[..., :d]
+        if not self._inner.use_combine:
+            return x
+        return x, mx.ones((*hyper.shape[:-1], self._inner.hc), dtype=hyper.dtype)
+
+
+class ZeroLike(PassThrough):
+    """Stands in for a module whose output is added to its input."""
+
+    def __call__(self, x, *a, **k):
+        return mx.zeros_like(x)
+
+
+class RouterLogits(PassThrough):
+    """Constant router logits: the routing chain still runs, the gate matmul does not."""
+
+    def __call__(self, x):
+        n = self._inner.weight.shape[0]
+        return mx.broadcast_to(mx.arange(n, dtype=mx.float32), (*x.shape[:-1], n))
+
+
 class GemmaAttentionPassThrough(PassThrough):
     """Gemma 4's attention returns (hidden, shared_kv, offset)."""
 
@@ -338,6 +380,17 @@ def knockout_families(eng: Engine):
                          "post_feedforward_layernorm", "post_feedforward_layernorm_1",
                          "post_feedforward_layernorm_2", "pre_feedforward_layernorm_2"):
                 add("norms (layer RMSNorm x7)", layer, norm)
+            continue
+        if hasattr(layer, "attn_hyper_connection"):  # Qwen4: hyper-connection streams
+            add("hyper-connections (GatedResidual x2)", layer, "attn_hyper_connection", HyperPassThrough)
+            add("hyper-connections (GatedResidual x2)", layer, "mlp_hyper_connection", HyperPassThrough)
+            add("linear_attn (DeltaNet)", layer, "linear_attn")
+            add("self_attn (sparse attention)", layer, "self_attn")
+            add("mlp (whole block)", layer, "mlp")
+            add("ple (n-gram embedding)", layer, "ple", ZeroLike)
+            add("mlp.switch_mlp (routed experts)", layer.mlp, "switch_mlp", SwitchPassThrough)
+            add("mlp.shared_expert", layer.mlp, "shared_expert")
+            add("mlp.gate (router logits)", layer.mlp, "gate", RouterLogits)
             continue
         add("linear_attn (DeltaNet)", layer, "linear_attn")
         add("self_attn (attention)", layer, "self_attn")
