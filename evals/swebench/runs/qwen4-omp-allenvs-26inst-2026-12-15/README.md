@@ -108,11 +108,12 @@ Tool calls: `bash` 2,103 (435 `python`, 339 `git`, 324 `sed -n` windows), `eval`
 
 ## The proxy's cycle interrupt, replayed
 
-`python3 evals/swebench/replay_cycles.py <this run>` (no model): `CYCLE_INTERRUPT=1` would have fired in 3
-sessions, first at turn 137 of `astropy-14995`, 73 of `django-11001` and 109 of `xarray-3364`. It requires
-identical results, so `matplotlib-18869` (a four-call cycle around a test run whose output carries a
-timing) does not trip it. Whether Qwen4 heeds such an interrupt is open: it ignores omp's own 46 times in
-`sympy-11870`.
+`python3 evals/swebench/replay_cycles.py <this run>` (no model): `CYCLE_INTERRUPT=1` would have fired in 4
+sessions, first at turn 137 of `astropy-14995`, 73 of `django-11001`, 124 of `matplotlib-18869` and 109 of
+`xarray-3364`. It asks for unchanged results, a duration in the output aside (`4 passed in 1.34s`), and
+leaves one call repeated to omp's own guard. Whether Qwen4 heeds such an interrupt is open: it ignores
+omp's own 46 times in `sympy-11870`. `probe_cycle_break.py` samples the next turn of these conversations
+on a served model, as sent, with the interrupt appended, and with the repeated laps taken out.
 
 ## Seal
 

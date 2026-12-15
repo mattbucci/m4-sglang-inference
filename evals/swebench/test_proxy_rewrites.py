@@ -104,6 +104,12 @@ check("the count starts again after an interrupt", p.find_cycle(payload["message
 check("two laps are not a cycle yet", p.find_cycle(conversation(diff(1), sed(2), diff(3), sed(4))) is None)
 check("a result that changes is progress, not a cycle",
       p.find_cycle(conversation(diff(1), sed(2, "x = 1"), diff(3), sed(4, "x = 2"), diff(5), sed(6, "x = 3"))) is None)
+timed = conversation(*[x for n in range(3) for x in (
+    diff(2 * n), turn(2 * n + 1, "bash", f"4 passed in 1.{n}4s\n[raw output: artifact://{250 + n}]\nWall time: 1.{n} seconds",
+                      command="pytest -q"))])
+check("a test run that differs only by its duration is the same result", (p.find_cycle(timed) or (0, 0))[:2] == (2, 3))
+counted = conversation(*[x for n in range(3) for x in (diff(2 * n), turn(2 * n + 1, "bash", f"{3 - n} failed in 1.2s", command="pytest -q"))])
+check("a test count that changes is progress", p.find_cycle(counted) is None)
 same = conversation(*[diff(n) for n in range(8)])
 check("one call repeated is left to the scaffold's own guard", p.find_cycle(same) is None)
 three = conversation(*[t for n in range(3) for t in (diff(3 * n), sed(3 * n + 1), turn(3 * n + 2, "bash", "ok", command="ls"))])

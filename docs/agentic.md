@@ -71,9 +71,10 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   "NEVER call ... again" in the conversation 47 times. Seven sessions end without a patch. The
   card's non-thinking sampling profile makes the loops worse (its presence penalty counts one
   reply, the loops run across turns). `CYCLE_INTERRUPT=1` on the eval proxy interrupts a
-  two-to-four-call cycle with unchanged results; replayed over the archive it fires in 2 or 3
-  sessions of each Qwen4 cell and in none of qwen36, Qwen3.8-27B, nemotron-30b or Inkling
-  (`evals/swebench/replay_cycles.py`). It has not been run against a served model.
+  two-to-four-call cycle with unchanged results; replayed over the archive it fires in 3 to 5
+  sessions of each Qwen4 cell and in none of qwen36, the dense 27B builds, nemotron-30b or
+  Inkling (`evals/swebench/replay_cycles.py`). It has not been run against a served model;
+  `evals/swebench/probe_cycle_break.py` is the check of whether Qwen4 heeds one.
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
   (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
   keeps the tools in that prompt, and the `qwen36` / `qwen36-27b` presets pass

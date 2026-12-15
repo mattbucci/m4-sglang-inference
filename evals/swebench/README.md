@@ -382,9 +382,12 @@ evals/swebench/
 ├── compare_cells.py         # paired comparison of two cells
 ├── session_stats.py         # what a cell's sessions did: turns, tool calls, test runs, loops
 ├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions
+├── probe_cycle_break.py     # samples a served model's next turn inside an archived call cycle: as sent,
+│                            # with an interrupt appended, with the repeated laps taken out
+├── capture_request.py       # stub endpoint that records what a scaffold sends (omp-request-18.12.2.json)
 ├── aggregate.py             # per-model totals over every archived run (engagement only)
 ├── perinst.sh, bakeoff.sh   # fresh server per instance; one instance across presets
-├── test_*.py                # sandbox profile, proxy rewrites, environments, summaries, stats, audit (no model)
+├── test_*.py                # sandbox profile, proxy rewrites, environments, summaries, stats, audit, probe (no model)
 ├── exports/                 # predictions handed to the 3090 rig, Docker summaries back
 └── runs/                    # archived rollout artifacts
     └── <model>-<tag>-<date>/

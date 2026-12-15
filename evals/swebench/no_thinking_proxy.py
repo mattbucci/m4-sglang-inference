@@ -39,6 +39,7 @@ Then point opencode at http://127.0.0.1:23335/v1.
 import asyncio
 import json
 import os
+import re
 import sys
 
 import httpx
@@ -90,6 +91,9 @@ SAMPLING_DEFAULTS = json.loads(os.environ.get("SAMPLING_DEFAULTS") or "{}")
 CYCLE_INTERRUPT = os.environ.get("CYCLE_INTERRUPT", "0") == "1"
 CYCLE_LAPS = int(os.environ.get("CYCLE_LAPS", "3"))
 CYCLE_MAX_PERIOD = 4
+# What differs between two runs of the same command with the same outcome: a duration
+# (`4 passed in 1.34s`, `Wall time: 1.64 seconds`) and omp's output-artifact number.
+VOLATILE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds)\b|artifact://\d+")
 BACKFILL_TOOLS = {"bash"}
 INTENT_SOURCES = ("command", "path", "pattern", "input", "code", "op", "content")
 
@@ -318,9 +322,10 @@ def find_cycle(messages: list) -> tuple[int, int, list] | None:
     """(period, laps, the assistant messages of one lap) when the conversation
     ends in a cycle: the last `period` assistant turns (2 to CYCLE_MAX_PERIOD,
     not all the same call) repeated CYCLE_LAPS times or more with identical
-    results. Only turns after the last user or system message count, so an
-    interrupt (the scaffold's or this one) starts the count again."""
-    results = {m.get("tool_call_id"): json.dumps(m.get("content"), sort_keys=True)
+    results (a duration in the output aside). Only turns after the last user
+    or system message count, so an interrupt (the scaffold's or this one)
+    starts the count again."""
+    results = {m.get("tool_call_id"): VOLATILE.sub("~", json.dumps(m.get("content"), sort_keys=True))
                for m in messages if isinstance(m, dict) and m.get("role") == "tool"}
     turns = []
     for m in reversed(messages):
