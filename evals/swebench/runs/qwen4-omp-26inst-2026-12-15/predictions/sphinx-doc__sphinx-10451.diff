@@ -1,0 +1,64 @@
+diff --git a/.doctrees/environment.pickle b/.doctrees/environment.pickle
+new file mode 100644
+index 000000000..e8f3387c5
+Binary files /dev/null and b/.doctrees/environment.pickle differ
+diff --git a/.doctrees/index.doctree b/.doctrees/index.doctree
+new file mode 100644
+index 000000000..f0b53d888
+Binary files /dev/null and b/.doctrees/index.doctree differ
+diff --git a/sphinx/ext/autodoc/typehints.py b/sphinx/ext/autodoc/typehints.py
+index d912cd7d5..04589f17f 100644
+--- a/sphinx/ext/autodoc/typehints.py
++++ b/sphinx/ext/autodoc/typehints.py
+@@ -115,7 +115,21 @@ def modify_field_list(node: nodes.field_list, annotations: Dict[str, str],
+         if name == 'return':
+             continue
+ 
+-        arg = arguments.get(name, {})
++        # Check if the parameter is already documented (with or without stars)
++        # The parameter name in the docstring might have stars (e.g., *args, **kwargs)
++        # but the annotation key is without stars (e.g., args, kwargs)
++        arg = None
++        if name in arguments:
++            arg = arguments[name]
++        elif '*' + name in arguments:
++            arg = arguments['*' + name]
++        elif '**' + name in arguments:
++            arg = arguments['**' + name]
++
++        if arg is None:
++            # Parameter not documented, add both type and param fields
++            arg = {}
++
+         if not arg.get('type'):
+             field = nodes.field()
+             field += nodes.field_name('', 'type ' + name)
+@@ -170,7 +184,27 @@ def augment_descriptions_with_types(
+     for name in annotations:
+         if name in ('return', 'returns'):
+             continue
+-        if name in has_description and name not in has_type:
++        # Check if the parameter has a description
++        # The parameter name in the docstring might have stars (e.g., *args, **kwargs)
++        # but the annotation key is without stars (e.g., args, kwargs)
++        has_desc = False
++        if name in has_description:
++            has_desc = True
++        elif '*' + name in has_description:
++            has_desc = True
++        elif '**' + name in has_description:
++            has_desc = True
++
++        # Check if the parameter has a type
++        has_type_flag = False
++        if name in has_type:
++            has_type_flag = True
++        elif '*' + name in has_type:
++            has_type_flag = True
++        elif '**' + name in has_type:
++            has_type_flag = True
++
++        if has_desc and not has_type_flag:
+             field = nodes.field()
+             field += nodes.field_name('', 'type ' + name)
+             field += nodes.field_body('', nodes.paragraph('', annotations[name]))

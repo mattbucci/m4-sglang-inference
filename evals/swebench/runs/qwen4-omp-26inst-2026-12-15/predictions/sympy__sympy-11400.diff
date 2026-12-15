@@ -1,0 +1,17 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..c24631f35 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -251,6 +251,12 @@ def _print_For(self, expr):
+     def _print_sign(self, func):
+         return '((({0}) > 0) - (({0}) < 0))'.format(self._print(func.args[0]))
+ 
++    def _print_sinc(self, expr):
++        # sinc(x) = sin(x)/x in unnormalized form
++        # For C, we need to output sin(x)/x
++        # Note: math.h doesn't have sinc, but we can compute it as sin(x)/x
++        return "sin({0})/({0})".format(self._print(expr.args[0]))
++
+     def indent_code(self, code):
+         """Accepts a string of code or a list of code lines"""
+ 

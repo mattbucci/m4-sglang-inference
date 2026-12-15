@@ -126,8 +126,8 @@ bash   scripts/bench/bench_256k_all.sh            # 256K single-user context swe
   first. 256K is validated: 6/6 recall at 245K, 45 tok/s true decode at 130K.
 - **Secondary:** multi-user throughput; never sacrifice single-user latency for batch wins.
 - **Tertiary (most productive workload):** single-user agentic coding at 8-32K per turn.
-  qwen36 is the validated recommendation (SWE-bench Lite engagement 26/26; official
-  Docker resolve 9/26 = 34.6%, scored on the 3090's harness).
+  qwen36 is the validated recommendation (SWE-bench Lite, sealed: 26/26 patches, 10/26
+  resolved in 81 min; the local scorer matches Docker on both scored exports).
 - **Harness: one scaffold lane, omp (oh-my-pi) by default**, pinned to the 3090's version
   so cells compare across rigs. The 3090's scaffold bake-off shows every opencode /
   pi-family pair within noise (McNemar ties on 300 isolated instances), so harness

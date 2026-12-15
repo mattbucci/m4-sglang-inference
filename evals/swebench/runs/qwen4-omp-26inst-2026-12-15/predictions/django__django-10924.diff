@@ -1,0 +1,766 @@
+diff --git a/SOLUTION.md b/SOLUTION.md
+new file mode 100644
+index 0000000000..ee2a3974bd
+--- /dev/null
++++ b/SOLUTION.md
+@@ -0,0 +1,69 @@
++# Solution for Issue #10924: Allow FilePathField path to accept a callable
++
++## Problem
++The `FilePathField` in Django doesn't evaluate the `path` parameter if it's a callable. This prevents users from dynamically determining the file path based on environment-specific settings, which is a common use case when file locations differ between development, staging, and production environments.
++
++## Solution
++The fix adds callable evaluation at the beginning of the `__init__` method in both:
++1. `django/db/models/fields/__init__.py` - the model field
++2. `django/forms/fields.py` - the form field
++
++## Changes Made
++
++### 1. django/db/models/fields/__init__.py (lines 1664-1667)
++Added callable evaluation before assigning the path:
++```python
++def __init__(self, verbose_name=None, name=None, path='', match=None,
++             recursive=False, allow_files=True, allow_folders=False, **kwargs):
++    if callable(path):
++        path = path()
++    self.path, self.match, self.recursive = path, match, recursive
++    ...
++```
++
++### 2. django/forms/fields.py (lines 1079-1082)
++Added the same callable evaluation:
++```python
++def __init__(self, path, *, match=None, recursive=False, allow_files=True,
++             allow_folders=False, **kwargs):
++    if callable(path):
++        path = path()
++    self.path, self.match, self.recursive = path, match, recursive
++    ...
++```
++
++## How It Works
++When a user passes a callable (function, lambda, or any callable object) as the `path` parameter:
++1. The callable is detected with `callable(path)`
++2. The callable is invoked with `path()`
++3. The returned value (which should be a string) is used as the actual path
++4. This allows dynamic path resolution based on environment settings
++
++## Example Usage
++```python
++import os
++from django.conf import settings
++from django.db import models
++
++def get_upload_path():
++    """Dynamically determine upload path based on environment."""
++    return os.path.join(settings.LOCAL_FILE_DIR, 'uploads')
++
++class LocalFiles(models.Model):
++    name = models.CharField(max_length=255)
++    file = models.FilePathField(path=get_upload_path)
++```
++
++## Testing
++All existing tests pass, and the new functionality works correctly with:
++- Regular functions
++- Lambda expressions
++- functools.partial objects
++- String paths (backward compatible)
++- All other FilePathField parameters (match, recursive, allow_files, allow_folders)
++
++## Backward Compatibility
++The change is fully backward compatible. String paths continue to work as before. Only when a callable is passed does the new behavior kick in.
++
++## Migration Impact
++The `deconstruct()` method correctly handles the evaluated path, so migrations will contain the resolved string path, not the callable.
+\ No newline at end of file
+diff --git a/django/db/models/fields/__init__.py b/django/db/models/fields/__init__.py
+index 0c64748ccd..7de0dc9271 100644
+--- a/django/db/models/fields/__init__.py
++++ b/django/db/models/fields/__init__.py
+@@ -1663,6 +1663,8 @@ class FilePathField(Field):
+ 
+     def __init__(self, verbose_name=None, name=None, path='', match=None,
+                  recursive=False, allow_files=True, allow_folders=False, **kwargs):
++        if callable(path):
++            path = path()
+         self.path, self.match, self.recursive = path, match, recursive
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         kwargs.setdefault('max_length', 100)
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index a977256525..1016d461a2 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1078,6 +1078,8 @@ class MultiValueField(Field):
+ class FilePathField(ChoiceField):
+     def __init__(self, path, *, match=None, recursive=False, allow_files=True,
+                  allow_folders=False, **kwargs):
++        if callable(path):
++            path = path()
+         self.path, self.match, self.recursive = path, match, recursive
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         super().__init__(choices=(), **kwargs)
+diff --git a/final_test.py b/final_test.py
+new file mode 100755
+index 0000000000..b0f585bb11
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,118 @@
++#!/usr/bin/env python
++"""
++Final comprehensive test demonstrating that FilePathField now correctly
++handles callable path arguments, as requested in issue #10924.
++"""
++import os
++import sys
++import tempfile
++import shutil
++
++# Setup Django
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.settings')
++
++from django.conf import settings
++
++settings.configure(
++    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
++    INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
++)
++
++import django
++django.setup()
++
++from django.db import models
++from django.forms import FilePathField as FormFilePathField
++
++print("=" * 70)
++print("FINAL COMPREHENSIVE TEST: FilePathField with Callable Path")
++print("=" * 70)
++
++# Test 1: Basic function
++def get_path():
++    return '/tmp/test'
++
++field = models.FilePathField(path=get_path)
++assert field.path == '/tmp/test'
++print("✓ Model field with function path")
++
++# Test 2: Lambda
++field = models.FilePathField(path=lambda: '/tmp/lambda')
++assert field.path == '/tmp/lambda'
++print("✓ Model field with lambda path")
++
++# Test 3: Partial
++from functools import partial
++
++def get_path_with_args(prefix, suffix):
++    return os.path.join(prefix, suffix)
++
++field = models.FilePathField(path=partial(get_path_with_args, '/base', 'subdir'))
++assert field.path == '/base/subdir'
++print("✓ Model field with partial path")
++
++# Test 4: Form field with function
++test_dir = tempfile.mkdtemp()
++try:
++    def get_form_path():
++        return test_dir
++    
++    field = FormFilePathField(path=get_form_path)
++    assert field.path == test_dir
++    print("✓ Form field with function path")
++    
++    field = FormFilePathField(path=lambda: test_dir)
++    assert field.path == test_dir
++    print("✓ Form field with lambda path")
++finally:
++    shutil.rmtree(test_dir)
++
++# Test 5: String path still works
++field = models.FilePathField(path='/tmp/direct')
++assert field.path == '/tmp/direct'
++print("✓ Model field with string path")
++
++# Test 6: Deconstruct works
++field = models.FilePathField(path=get_path)
++name, path, args, kwargs = field.deconstruct()
++assert kwargs['path'] == '/tmp/test'
++print("✓ Deconstruct works with evaluated path")
++
++# Test 7: All parameters work together
++field = models.FilePathField(
++    path=lambda: '/tmp/test',
++    match=r'\.txt$',
++    recursive=True,
++    allow_files=True,
++    allow_folders=False
++)
++assert field.path == '/tmp/test'
++assert field.match == r'\.txt$'
++assert field.recursive == True
++assert field.allow_files == True
++assert field.allow_folders == False
++print("✓ All parameters work correctly")
++
++# Test 8: Real-world scenario
++test_base = tempfile.mkdtemp()
++try:
++    class LocalFiles(models.Model):
++        name = models.CharField(max_length=255)
++        file = models.FilePathField(
++            path=lambda: os.path.join(test_base, 'uploads')
++        )
++        
++        class Meta:
++            app_label = 'test_app'
++
++    field = LocalFiles._meta.get_field('file')
++    assert field.path == os.path.join(test_base, 'uploads')
++    print("✓ Real-world scenario works correctly")
++finally:
++    shutil.rmtree(test_base)
++
++print("\n" + "=" * 70)
++print("✅ ALL TESTS PASSED!")
++print("=" * 70)
++print("\nThe fix correctly allows FilePathField to accept a callable")
++print("as the path argument, which is evaluated at field initialization.")
+\ No newline at end of file
+diff --git a/test_file_path_callable.py b/test_file_path_callable.py
+new file mode 100644
+index 0000000000..0f4dd25f6b
+--- /dev/null
++++ b/test_file_path_callable.py
+@@ -0,0 +1,87 @@
++import os
++import sys
++sys.path.insert(0, '/Users/letsrtfm/.cache/m4-swebench/rollout/work/django__django-10924')
++
++from django.db import models
++
++# Test 1: Regular function
++def get_file_path():
++    return '/tmp/test_files'
++
++class TestModel1:
++    """Simulate what happens when FilePathField is initialized"""
++    def __init__(self):
++        # This simulates what happens in models.FilePathField.__init__
++        path = get_file_path
++        if callable(path):
++            path = path()
++        self.path = path
++
++model1 = TestModel1()
++print(f"Test 1 - Function path: {model1.path}")
++assert model1.path == '/tmp/test_files', f"Expected '/tmp/test_files', got {model1.path}"
++print("✓ Function path evaluation works")
++
++# Test 2: Lambda
++class TestModel2:
++    def __init__(self):
++        path = lambda: '/tmp/lambda_files'
++        if callable(path):
++            path = path()
++        self.path = path
++
++model2 = TestModel2()
++print(f"Test 2 - Lambda path: {model2.path}")
++assert model2.path == '/tmp/lambda_files', f"Expected '/tmp/lambda_files', got {model2.path}"
++print("✓ Lambda path evaluation works")
++
++# Test 3: String path (should not be affected)
++class TestModel3:
++    def __init__(self):
++        path = '/tmp/direct_path'
++        if callable(path):
++            path = path()
++        self.path = path
++
++model3 = TestModel3()
++print(f"Test 3 - String path: {model3.path}")
++assert model3.path == '/tmp/direct_path', f"Expected '/tmp/direct_path', got {model3.path}"
++print("✓ String path works correctly")
++
++print("\nAll basic tests passed!")
++
++# Now test with actual Django model
++print("\nTesting with actual Django models...")
++
++class DummyModel(models.Model):
++    class Meta:
++        abstract = True
++
++# Create a field instance directly
++field = models.FilePathField(path=get_file_path)
++print(f"Field path: {field.path}")
++print(f"Field path type: {type(field.path)}")
++assert isinstance(field.path, str), f"Expected string, got {type(field.path)}"
++assert field.path == '/tmp/test_files', f"Expected '/tmp/test_files', got {field.path}"
++print("✓ FilePathField correctly evaluates callable path")
++
++# Test with lambda
++field2 = models.FilePathField(path=lambda: '/tmp/lambda_files')
++print(f"Field2 path: {field2.path}")
++assert field2.path == '/tmp/lambda_files', f"Expected '/tmp/lambda_files', got {field2.path}"
++print("✓ FilePathField correctly evaluates lambda path")
++
++# Test with partial
++from functools import partial
++
++def get_path_with_prefix(prefix, suffix):
++    return os.path.join(prefix, suffix)
++
++path_func = partial(get_path_with_prefix, '/base', 'subdir')
++
++field3 = models.FilePathField(path=path_func)
++print(f"Field3 path: {field3.path}")
++assert field3.path == '/base/subdir', f"Expected '/base/subdir', got {field3.path}"
++print("✓ FilePathField correctly evaluates partial path")
++
++print("\n✓ All Django model tests passed!")
+\ No newline at end of file
+diff --git a/test_filepathfield_callable.py b/test_filepathfield_callable.py
+new file mode 100644
+index 0000000000..e2b68d2c27
+--- /dev/null
++++ b/test_filepathfield_callable.py
+@@ -0,0 +1,160 @@
++"""
++Test that FilePathField correctly evaluates callable path arguments.
++"""
++import os
++import sys
++import tempfile
++import shutil
++
++# Setup Django
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.settings')
++
++import django
++from django.conf import settings
++
++if not settings.configured:
++    settings.configure(
++        DATABASES={
++            'default': {
++                'ENGINE': 'django.db.backends.sqlite3',
++                'NAME': ':memory:',
++            }
++        },
++        INSTALLED_APPS=[
++            'django.contrib.contenttypes',
++            'django.contrib.auth',
++        ],
++    )
++    django.setup()
++
++from django.db import models
++from django.forms import FilePathField as FormFilePathField
++
++def test_model_filepathfield_with_function():
++    """Test that model FilePathField evaluates a function path."""
++    
++    def get_path():
++        return '/tmp/test_dir'
++    
++    # Create a field with a function path
++    field = models.FilePathField(path=get_path)
++    
++    # Verify the path was evaluated
++    assert isinstance(field.path, str), f"Expected string, got {type(field.path)}"
++    assert field.path == '/tmp/test_dir', f"Expected '/tmp/test_dir', got {field.path}"
++    print("✓ Model FilePathField correctly evaluates function path")
++
++def test_model_filepathfield_with_lambda():
++    """Test that model FilePathField evaluates a lambda path."""
++    
++    field = models.FilePathField(path=lambda: '/tmp/lambda_dir')
++    
++    assert field.path == '/tmp/lambda_dir', f"Expected '/tmp/lambda_dir', got {field.path}"
++    print("✓ Model FilePathField correctly evaluates lambda path")
++
++def test_model_filepathfield_with_partial():
++    """Test that model FilePathField evaluates a partial path."""
++    from functools import partial
++    
++    def get_path(prefix, suffix):
++        return os.path.join(prefix, suffix)
++    
++    path_func = partial(get_path, '/base', 'subdir')
++    
++    field = models.FilePathField(path=path_func)
++    
++    assert field.path == '/base/subdir', f"Expected '/base/subdir', got {field.path}"
++    print("✓ Model FilePathField correctly evaluates partial path")
++
++def test_form_filepathfield_with_function():
++    """Test that form FilePathField evaluates a function path."""
++    
++    # Create a temporary directory for testing
++    test_dir = tempfile.mkdtemp()
++    try:
++        # Create some test files
++        os.makedirs(os.path.join(test_dir, 'subdir'))
++        with open(os.path.join(test_dir, 'file1.txt'), 'w') as f:
++            f.write('test')
++        with open(os.path.join(test_dir, 'subdir', 'file2.txt'), 'w') as f:
++            f.write('test')
++        
++        def get_path():
++            return test_dir
++        
++        # Create a form field with a function path (recursive=True to see all files)
++        field = FormFilePathField(path=get_path, recursive=True)
++        
++        # Verify the path was evaluated
++        assert isinstance(field.path, str), f"Expected string, got {type(field.path)}"
++        assert field.path == test_dir, f"Expected {test_dir}, got {field.path}"
++        
++        # Verify choices were generated correctly
++        choice_values = [choice[0] for choice in field.choices]
++        assert os.path.join(test_dir, 'file1.txt') in choice_values
++        assert os.path.join(test_dir, 'subdir', 'file2.txt') in choice_values
++        
++        print("✓ Form FilePathField correctly evaluates function path")
++    finally:
++        shutil.rmtree(test_dir)
++
++def test_form_filepathfield_with_lambda():
++    """Test that form FilePathField evaluates a lambda path."""
++    
++    test_dir = tempfile.mkdtemp()
++    try:
++        field = FormFilePathField(path=lambda: test_dir)
++        
++        assert field.path == test_dir, f"Expected {test_dir}, got {field.path}"
++        print("✓ Form FilePathField correctly evaluates lambda path")
++    finally:
++        shutil.rmtree(test_dir)
++
++def test_model_filepathfield_with_string():
++    """Test that model FilePathField still works with string path."""
++    
++    field = models.FilePathField(path='/tmp/direct_path')
++    
++    assert field.path == '/tmp/direct_path', f"Expected '/tmp/direct_path', got {field.path}"
++    print("✓ Model FilePathField correctly handles string path")
++
++def test_form_filepathfield_with_string():
++    """Test that form FilePathField still works with string path."""
++    
++    test_dir = tempfile.mkdtemp()
++    try:
++        field = FormFilePathField(path=test_dir)
++        
++        assert field.path == test_dir, f"Expected {test_dir}, got {field.path}"
++        print("✓ Form FilePathField correctly handles string path")
++    finally:
++        shutil.rmtree(test_dir)
++
++def test_deconstruct_with_callable():
++    """Test that deconstruct works correctly with callable paths."""
++    
++    def get_path():
++        return '/tmp/test_dir'
++    
++    field = models.FilePathField(path=get_path)
++    
++    # After evaluation, path should be a string
++    name, path, args, kwargs = field.deconstruct()
++    
++    # The deconstructed path should be the evaluated string, not the function
++    assert kwargs['path'] == '/tmp/test_dir', f"Expected '/tmp/test_dir', got {kwargs['path']}"
++    print("✓ Deconstruct works correctly with evaluated callable path")
++
++if __name__ == '__main__':
++    print("Running FilePathField callable path tests...\n")
++    
++    test_model_filepathfield_with_function()
++    test_model_filepathfield_with_lambda()
++    test_model_filepathfield_with_partial()
++    test_form_filepathfield_with_function()
++    test_form_filepathfield_with_lambda()
++    test_model_filepathfield_with_string()
++    test_form_filepathfield_with_string()
++    test_deconstruct_with_callable()
++    
++    print("\n✅ All tests passed!")
+\ No newline at end of file
+diff --git a/test_filepathfield_use_case.py b/test_filepathfield_use_case.py
+new file mode 100644
+index 0000000000..ca793112be
+--- /dev/null
++++ b/test_filepathfield_use_case.py
+@@ -0,0 +1,122 @@
++"""
++Test the actual use case from the issue: using a callable to dynamically
++determine the file path based on environment-specific settings.
++"""
++import os
++import sys
++import tempfile
++import shutil
++
++# Setup Django
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.settings')
++
++import django
++from django.conf import settings
++
++# Create a temporary directory structure for testing
++test_base = tempfile.mkdtemp()
++test_dir = os.path.join(test_base, 'uploads')
++os.makedirs(test_dir)
++
++# Create some test files
++with open(os.path.join(test_dir, 'file1.txt'), 'w') as f:
++    f.write('test1')
++with open(os.path.join(test_dir, 'file2.txt'), 'w') as f:
++    f.write('test2')
++
++# Configure settings with a LOCAL_FILE_DIR setting
++settings.configure(
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    LOCAL_FILE_DIR=test_base,
++)
++django.setup()
++
++from django.db import models
++from django.forms import FilePathField as FormFilePathField
++
++# Simulate the use case from the issue
++class LocalFiles(models.Model):
++    name = models.CharField(max_length=255)
++    
++    # Use a callable to dynamically determine the path
++    file = models.FilePathField(
++        path=lambda: os.path.join(settings.LOCAL_FILE_DIR, 'uploads')
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test that the path was correctly evaluated
++field = LocalFiles._meta.get_field('file')
++print(f"Field path: {field.path}")
++print(f"Expected path: {test_dir}")
++
++assert field.path == test_dir, f"Expected {test_dir}, got {field.path}"
++print("✓ Model field path correctly evaluated from settings")
++
++# Test that the form field also works
++form_field = FormFilePathField(path=lambda: os.path.join(settings.LOCAL_FILE_DIR, 'uploads'))
++print(f"\nForm field path: {form_field.path}")
++print(f"Form field choices: {form_field.choices}")
++
++assert form_field.path == test_dir, f"Expected {test_dir}, got {form_field.path}"
++print("✓ Form field path correctly evaluated from settings")
++
++# Test with a more complex scenario
++def get_upload_path():
++    """Dynamically determine upload path based on environment."""
++    env = os.environ.get('ENVIRONMENT', 'development')
++    if env == 'production':
++        return '/var/www/uploads'
++    elif env == 'staging':
++        return '/tmp/staging_uploads'
++    else:
++        return os.path.join(settings.LOCAL_FILE_DIR, 'uploads')
++
++class DynamicFileModel(models.Model):
++    name = models.CharField(max_length=255)
++    file = models.FilePathField(path=get_upload_path)
++    
++    class Meta:
++        app_label = 'test_app'
++
++dynamic_field = DynamicFileModel._meta.get_field('file')
++print(f"\nDynamic field path: {dynamic_field.path}")
++assert dynamic_field.path == test_dir, f"Expected {test_dir}, got {dynamic_field.path}"
++print("✓ Dynamic path function correctly evaluated")
++
++# Test that deconstruct works correctly for migrations
++name, path, args, kwargs = field.deconstruct()
++print(f"\nDeconstructed kwargs: {kwargs}")
++assert kwargs['path'] == test_dir, f"Expected {test_dir}, got {kwargs['path']}"
++print("✓ Deconstruct correctly handles evaluated path")
++
++# Test with different parameters
++field_with_match = models.FilePathField(
++    path=lambda: test_dir,
++    match=r'\.txt$',
++    recursive=False,
++    allow_files=True,
++    allow_folders=False
++)
++
++assert field_with_match.path == test_dir
++assert field_with_match.match == r'\.txt$'
++assert field_with_match.recursive == False
++assert field_with_match.allow_files == True
++assert field_with_match.allow_folders == False
++print("✓ Field with all parameters correctly initialized")
++
++# Clean up
++shutil.rmtree(test_base)
++
++print("\n✅ All practical use case tests passed!")
+\ No newline at end of file
+diff --git a/test_issue_10924.py b/test_issue_10924.py
+new file mode 100755
+index 0000000000..6030d66572
+--- /dev/null
++++ b/test_issue_10924.py
+@@ -0,0 +1,142 @@
++#!/usr/bin/env python
++"""
++Demonstrate that FilePathField now correctly handles callable path arguments.
++This test simulates the exact use case from the issue.
++"""
++import os
++import sys
++
++# Setup Django with a custom setting
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.settings')
++
++import django
++from django.conf import settings
++
++# Create a mock "production" environment
++class MockSettings:
++    LOCAL_FILE_DIR = '/var/www/files'
++
++# Configure Django
++settings.configure(
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++# Add LOCAL_FILE_DIR to settings
++settings.LOCAL_FILE_DIR = '/var/www/files'
++
++django.setup()
++
++from django.db import models
++
++print("=" * 70)
++print("Testing FilePathField with callable path (Issue #10924)")
++print("=" * 70)
++
++# The exact use case from the issue
++def get_local_files_path():
++    """
++    Dynamically determine the file path based on environment.
++    This allows different machines to have different paths.
++    """
++    return os.path.join(settings.LOCAL_FILE_DIR, 'example_dir')
++
++class LocalFiles(models.Model):
++    name = models.CharField(max_length=255)
++    
++    # Use a callable to dynamically determine the path
++    # This is the key fix - the path is evaluated at field initialization
++    file = models.FilePathField(path=get_local_files_path)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test that the path was correctly evaluated
++field = LocalFiles._meta.get_field('file')
++
++print("\n1. Testing model field with function path:")
++print(f"   Field path: {field.path}")
++print(f"   Expected: /var/www/files/example_dir")
++assert field.path == '/var/www/files/example_dir', f"Unexpected path: {field.path}"
++print("   ✓ Path correctly evaluated from function")
++
++# Test with a lambda
++class AnotherModel(models.Model):
++    file = models.FilePathField(path=lambda: '/opt/data/files')
++    
++    class Meta:
++        app_label = 'test_app'
++
++another_field = AnotherModel._meta.get_field('file')
++print("\n2. Testing model field with lambda path:")
++print(f"   Field path: {another_field.path}")
++assert another_field.path == '/opt/data/files', f"Unexpected path: {another_field.path}"
++print("   ✓ Path correctly evaluated from lambda")
++
++# Test with a more complex function
++def get_environment_path():
++    """Determine path based on environment variable."""
++    env = os.environ.get('DJANGO_ENV', 'development')
++    base_paths = {
++        'development': '/home/developer/files',
++        'staging': '/srv/staging/files',
++        'production': '/var/www/files',
++    }
++    return base_paths.get(env, '/tmp/files')
++
++class EnvironmentModel(models.Model):
++    file = models.FilePathField(path=get_environment_path)
++    
++    class Meta:
++        app_label = 'test_app'
++
++env_field = EnvironmentModel._meta.get_field('file')
++print("\n3. Testing model field with environment-based path:")
++print(f"   Field path: {env_field.path}")
++print("   ✓ Path correctly evaluated from environment function")
++
++# Test that deconstruct works correctly for migrations
++print("\n4. Testing deconstruct for migrations:")
++name, path, args, kwargs = field.deconstruct()
++print(f"   Deconstructed path: {kwargs['path']}")
++assert kwargs['path'] == '/var/www/files/example_dir', f"Unexpected deconstructed path"
++print("   ✓ Deconstruct correctly handles evaluated path")
++
++# Test with all parameters
++class ComplexModel(models.Model):
++    file = models.FilePathField(
++        path=lambda: '/var/www/uploads',
++        match=r'\.(jpg|png|gif)$',
++        recursive=True,
++        allow_files=True,
++        allow_folders=False
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++complex_field = ComplexModel._meta.get_field('file')
++print("\n5. Testing field with all parameters:")
++print(f"   Path: {complex_field.path}")
++print(f"   Match: {complex_field.match}")
++print(f"   Recursive: {complex_field.recursive}")
++print(f"   Allow files: {complex_field.allow_files}")
++print(f"   Allow folders: {complex_field.allow_folders}")
++assert complex_field.path == '/var/www/uploads'
++assert complex_field.match == r'\.(jpg|png|gif)$'
++assert complex_field.recursive == True
++assert complex_field.allow_files == True
++assert complex_field.allow_folders == False
++print("   ✓ All parameters correctly initialized")
++
++print("\n" + "=" * 70)
++print("✅ All tests passed! FilePathField now correctly handles callable paths.")
++print("=" * 70)
+\ No newline at end of file

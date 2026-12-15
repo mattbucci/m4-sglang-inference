@@ -15,8 +15,8 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
   model: 98.0 / 80.8 / 64.8, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
-- **SWE-bench Lite**: qwen36 engages 26/26 sealed instances and resolves 9/26 = 34.6 % on the
-  official Docker harness ([docs/agentic.md](docs/agentic.md)).
+- **SWE-bench Lite**, 26 sealed instances: qwen36 patches all 26 and resolves 10 in 81 min; the
+  local scorer agrees with Docker on 52 of 52 verdicts ([docs/agentic.md](docs/agentic.md)).
 - **Drafts on the dense models**: the Qwen3.8-27B, Qwen3.6-27B and `gemma4-31b` launches verify
   drafted tokens and decode at 24–26 tok/s at 1K against 12–15 plain (‖ below).
 
@@ -82,23 +82,22 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 
 | Cell | Scaffold | Non-empty | Resolved | Wall |
 |------|----------|:---------:|:--------:|-----:|
-| **`qwen36`** | omp | 26/26 | local 4/26 | 81 min |
-| Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | local 5/26 | 476 min |
-| Qwopus3.8-27B-Coder-Flash | omp | 23/26 | local 4/26 | 384 min |
-| `coder-30b` | omp | 25/26 | local 1/26 | 147 min |
-| `qwen3-moe` | omp | 11/26 | local 1/26 | 58 min |
-| `nemotron-30b` | omp | 16/26 | local 1/26 | 123 min |
-| `flint` (oQ8e, bash-only) | omp | 5/26 | local 0/26 | 13 h |
-| `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | local 5/26 | 441 min |
-| `qwen4` (MTP head) | omp | 21/26 | local 7/26; **Docker 7/26** | 226 min |
-| `qwen36` | opencode | 26/26 | local 5/26; **Docker 9/26 = 34.6 %** (21 scored) | 87 min |
+| **`qwen36`** | omp | 26/26 | **10/26** | 81 min |
+| `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | 12/26 | 441 min |
+| Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 9/26 | 476 min |
+| Qwopus3.8-27B-Coder-Flash | omp | 23/26 | 8/26 | 384 min |
+| `qwen4` (MTP head) | omp | 21/26 | 7/26, Docker 7/26 | 226 min |
+| `coder-30b` | omp | 25/26 | 4/26 | 147 min |
+| `nemotron-30b` | omp | 16/26 | 3/26 | 123 min |
+| `qwen3-moe` | omp | 11/26 | 1/26 | 58 min |
+| `flint` (oQ8e, bash-only) | omp | 5/26 | 0/26 | 13 h |
+| `qwen36` | opencode | 26/26 | 8/26 | 87 min |
 
-The local scorer matches Docker on all 26 instances of the `qwen4` cell; the other local
-counts predate 8 of its environments and are a floor. Qwen3.8-27B takes six times qwen36's
-wall (1800 s cap).
-One scaffold lane, omp 18.12.2 (the 3090's pin); harness variants are within noise, so the
-opencode cells stay comparable. Docker scores come from the 3090 rig's harness. Sealed
-harness, per-cell notes and the model ranking: [docs/agentic.md](docs/agentic.md).
+Resolved is the local scorer's count; it gives Docker's verdict (3090 rig) on all 52
+instances of the two Docker-scored exports. An instance whose session read the answer is
+not counted. A gap of two or three instances between cells is sampling noise. One scaffold
+lane, omp 18.12.2 (the 3090's pin). Sealed harness, the earlier Docker 9/26 for qwen36,
+per-cell notes and the ranking: [docs/agentic.md](docs/agentic.md).
 
 ### Quality
 

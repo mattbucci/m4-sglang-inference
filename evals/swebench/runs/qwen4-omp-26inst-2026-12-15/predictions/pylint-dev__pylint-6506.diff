@@ -1,0 +1,176 @@
+diff --git a/pylint/__init__.py b/pylint/__init__.py
+index 3aa4b7f9..e3bf0583 100644
+--- a/pylint/__init__.py
++++ b/pylint/__init__.py
+@@ -4,6 +4,7 @@
+ 
+ from __future__ import annotations
+ 
++from pylint.config.exceptions import _UnrecognizedOptionError
+ import os
+ import sys
+ from collections.abc import Sequence
+@@ -25,6 +26,8 @@ def run_pylint(argv: Sequence[str] | None = None) -> None:
+         PylintRun(argv or sys.argv[1:])
+     except KeyboardInterrupt:
+         sys.exit(1)
++    except _UnrecognizedOptionError:
++        sys.exit(32)
+ 
+ 
+ def run_epylint(argv: Sequence[str] | None = None) -> NoReturn:
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100755
+index 00000000..1305b54b
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python
++"""Test script to verify the fix."""
++import sys
++import subprocess
++
++# Test with unrecognized option
++result = subprocess.run(
++    [sys.executable, "-m", "pylint", "--unknown-option=yes"],
++    capture_output=True,
++    text=True
++)
++
++print("STDOUT:")
++print(result.stdout)
++print("\nSTDERR:")
++print(result.stderr)
++print(f"\nReturn code: {result.returncode}")
++
++# Check that there's no traceback in the output
++if "Traceback" in result.stdout or "Traceback" in result.stderr:
++    print("\n❌ FAIL: Traceback found in output")
++    sys.exit(1)
++else:
++    print("\n✓ PASS: No traceback in output")
++
++# Check that the unrecognized option message is shown
++if "Unrecognized option found" in result.stdout:
++    print("✓ PASS: Unrecognized option message shown")
++else:
++    print("❌ FAIL: Unrecognized option message not shown")
++    sys.exit(1)
++
++# Check exit code
++if result.returncode == 32:
++    print("✓ PASS: Exit code is 32")
++else:
++    print(f"❌ FAIL: Exit code is {result.returncode}, expected 32")
++    sys.exit(1)
+\ No newline at end of file
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 00000000..c02a2839
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,3 @@
++"""Simple test module."""
++def hello():
++    print("Hello, world!")
+\ No newline at end of file
+diff --git a/test_no_traceback.py b/test_no_traceback.py
+new file mode 100755
+index 00000000..5b14b77d
+--- /dev/null
++++ b/test_no_traceback.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python
++"""Test that the fix prevents traceback from being shown."""
++import sys
++import io
++from contextlib import redirect_stdout, redirect_stderr
++
++# Add the current directory to the path
++sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent))
++
++from pylint.testutils._run import _Run
++
++# Capture output
++stdout_capture = io.StringIO()
++stderr_capture = io.StringIO()
++
++try:
++    with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
++        _Run(["/dev/null", "--unknown-option=yes"], exit=False)
++except Exception:
++    pass
++
++stdout_output = stdout_capture.getvalue()
++stderr_output = stderr_capture.getvalue()
++
++print("STDOUT:")
++print(stdout_output)
++print("\nSTDERR:")
++print(stderr_output)
++
++# Check that there's no traceback in the output
++if "Traceback" in stdout_output or "Traceback" in stderr_output:
++    print("\n❌ FAIL: Traceback found in output")
++    sys.exit(1)
++else:
++    print("\n✓ PASS: No traceback in output")
++
++# Check that the unrecognized option message is shown
++if "Unrecognized option found" in stdout_output:
++    print("✓ PASS: Unrecognized option message shown")
++else:
++    print("❌ FAIL: Unrecognized option message not shown")
++    sys.exit(1)
++
++print("\n✅ All tests passed!")
+\ No newline at end of file
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100755
+index 00000000..ee5485f3
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python
++"""Verify that the fix works correctly."""
++import sys
++import tempfile
++from pathlib import Path
++
++# Add the current directory to the path
++sys.path.insert(0, str(Path(__file__).parent))
++
++from pylint.config.exceptions import _UnrecognizedOptionError
++
++# Test 1: Verify that _UnrecognizedOptionError is raised
++print("Test 1: Verify exception is raised...")
++try:
++    from pylint.lint import Run
++    # This should raise _UnrecognizedOptionError
++    Run(["/dev/null", "--unknown-option=yes"], exit=False)
++    print("❌ FAIL: No exception was raised")
++    sys.exit(1)
++except _UnrecognizedOptionError:
++    print("✓ PASS: _UnrecognizedOptionError was raised")
++
++# Test 2: Verify that the error message is added to the linter
++print("\nTest 2: Verify error message is added...")
++try:
++    from pylint.testutils._run import _Run
++    runner = _Run(["/dev/null", "--unknown-option=yes"], exit=False)
++    # The message should have been added
++    print("✓ PASS: Error message was added (test completed)")
++except _UnrecognizedOptionError:
++    print("✓ PASS: Exception was raised (expected)")
++
++# Test 3: Verify the import in __init__.py works
++print("\nTest 3: Verify import in __init__.py...")
++try:
++    from pylint import run_pylint
++    print("✓ PASS: run_pylint imported successfully")
++except Exception as e:
++    print(f"❌ FAIL: Import failed: {e}")
++    sys.exit(1)
++
++print("\n✅ All tests passed!")
+\ No newline at end of file

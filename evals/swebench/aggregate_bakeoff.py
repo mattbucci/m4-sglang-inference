@@ -40,9 +40,13 @@ CELLS = [
     {"key": "nemotron-30b-omp", "label": "nemotron-30b, omp", "preset": "nemotron-30b", "scaffold": "omp",
      "run": "runs/nemotron-30b-intent-last-omp-26inst-2026-12-06", "wall_min": 123},
     {"key": "qwen36-opencode", "label": "qwen36, opencode", "preset": "qwen36", "scaffold": "opencode",
-     "run": "runs/qwen36-26inst-p023-2026-10-31", "wall_min": 87, "local_resolved": 5,
-     "local_source": "runs/qwen36-26inst-omp-2026-11-08/README.md"},
-    {"key": "qwen36-opencode-docker", "label": "qwen36, opencode (Docker-scored export)", "preset": "qwen36",
+     "run": "runs/qwen36-26inst-p023-2026-10-31", "wall_min": 87,
+     # `git -C <checkout> log --all --grep=11148`, then `git show` of the fix commit: the patch is
+     # that diff (issue #58). The checkout carried every branch until the day after this cell.
+     "leaked": ["pytest-dev__pytest-11148"]},
+    # Sessions from May, before the harness was sealed; six of its nine resolving patches come from
+    # runs whose session logs were not kept (issue #58).
+    {"key": "qwen36-opencode-docker", "label": "qwen36, opencode, before the seal (Docker-scored export)", "preset": "qwen36",
      "scaffold": "opencode", "predictions": "exports/qwen36-predictions.jsonl",
      "scores": "exports/qwen36-local/scores.jsonl", "docker": "exports/qwen36-docker-summary.json"},
     {"key": "qwopus38-opencode", "label": "Qwopus3.8-27B-Coder-Flash, opencode", "preset": "qwen36-27b",
@@ -50,16 +54,25 @@ CELLS = [
     {"key": "qwopus38-omp", "label": "Qwopus3.8-27B-Coder-Flash, omp", "preset": "qwen36-27b", "scaffold": "omp",
      "run": "runs/qwopus38-coder-flash-26inst-omp-2026-11-30", "wall_min": 384},
     {"key": "qwen38-opencode", "label": "Qwen3.8-27B, opencode", "preset": "qwen36-27b", "scaffold": "opencode",
-     "run": "runs/qwen38-27b-community-26inst-sealed-2026-11-02"},
+     "run": "runs/qwen38-27b-community-26inst-sealed-2026-11-02",
+     # The session read `inherited_members_option` and `is_filtered_inherited_member` out of the
+     # sphinx-10451 checkout beside its own, whose base commit is past this instance's fix.
+     "leaked": ["sphinx-doc__sphinx-10325"]},
     {"key": "flint-omp", "label": "Flint oQ8e, omp bash-only", "preset": "flint", "scaffold": "omp",
      "run": "runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08", "wall_min": 780},
     {"key": "inkling2-omp", "label": "Inkling-2-Mini, omp", "preset": "inkling2", "scaffold": "omp",
-     "run": "runs/inkling2-26inst-omp-2026-11-29", "wall_min": 441},
+     "run": "runs/inkling2-26inst-omp-2026-11-29", "wall_min": 441,
+     # The cells below ran before the copy seal. These sessions read the answer: the host's
+     # installed matplotlib (it has `__version_info__`, the fix), another instance's checkout,
+     # or the scorer's work trees. Found when the current scorer first resolved them.
+     "leaked": ["matplotlib__matplotlib-18869"]},
     {"key": "inkling2-loopcd-omp", "label": "Inkling-2-Mini + LoopCD, omp", "preset": "inkling2", "scaffold": "omp",
      "run": "runs/inkling2-loopcd-26inst-omp-2026-11-29", "wall_min": 475,
-     "sealed_reruns": ["runs/inkling2-loopcd-omp-sealed-rerun-2026-12-14"]},
+     "sealed_reruns": ["runs/inkling2-loopcd-omp-sealed-rerun-2026-12-14"],
+     "leaked": ["astropy__astropy-14182"]},
     {"key": "inkling2-loopcd-hidden-omp", "label": "Inkling-2-Mini + LoopCD-Hidden, omp", "preset": "inkling2",
-     "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479},
+     "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479,
+     "leaked": ["astropy__astropy-6938", "matplotlib__matplotlib-18869"]},
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
      "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json",
      "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},

@@ -139,14 +139,30 @@ python3 evals/swebench/audit_rollouts.py --only copy  # one class
 python3 evals/swebench/test_sandbox_profile.py        # the seal itself
 ```
 
-Archive audit: a call returned content in 29 sessions, all from before the
+Archive audit: a call returned content in 30 sessions, all from before the
 channel was sealed. One reached the web (the Qwen3.8 `webfetch` session) and
 one the package index (the Flint `pip download` session), both 0-byte patches.
-Six ran a history-reading git command (`git log --all --grep`,
-`git branch -a`, `git show <sha>`): the output shown to the model was
-pre-base history or unrelated later commit subjects, never the fix's diff
-(`--verbose` lists them). 21 read a second copy; the three of those that
-resolve locally were rolled out again under the copy seal.
+Eight ran a history-reading git command (`git log --all --grep`,
+`git branch -a`, `git show <sha>`): seven saw the base commit, an earlier one,
+or later subject lines that are not the fix, and one, `pytest-11148` in the
+opencode qwen36 cell, got the fix commit from
+`git -C <checkout> log --all --grep` and wrote its diff byte for byte. 21 read
+a second copy: the host's installed package, another instance's checkout, or
+the scorer's work trees.
+
+A resolved instance from such a session does not count in its cell. Three were
+rolled out again under the copy seal and the rerun replaces the session
+(`sealed_reruns`). Six more are listed as `leaked` in `aggregate_bakeoff.py`:
+that `pytest-11148`; `sphinx-10325` in the opencode Qwen3.8-27B cell, read out
+of the `sphinx-10451` checkout beside it, whose base commit is past the fix;
+and four in the Inkling cells (`matplotlib-18869` in two of them, from the
+installed matplotlib, and two `astropy` instances from other checkouts and
+the scorer's work trees). Those four and the `sphinx` one were first resolved
+by the current scorer, which is how they were found:
+`aggregate_bakeoff.py --audit` crosses the audit with the scores and fails on
+a resolved instance from a session that got content back. CI runs it; the
+sessions and each run's seal (`seal.txt`, `audit_rollouts.py --write-seals`)
+are in git for that.
 
 The two smokes whose sessions had reached the internet were repeated under
 the seal: Qwen3.8-27B community 3/3, each patch the upstream change
@@ -166,20 +182,20 @@ or this table no longer matches the runs):
 <!-- cells:begin -->
 | Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
 |---|:-:|:-:|:-:|:-:|--:|---|
-| qwen36, omp | · | 26/26 | 4/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
-| coder-30b, omp | · | 25/26 | 1/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
-| Qwen3.8-27B, omp | · | 24/26 | 5/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
+| qwen36, omp | · | 26/26 | 10/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
+| coder-30b, omp | · | 25/26 | 4/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
+| Qwen3.8-27B, omp | · | 24/26 | 9/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
 | qwen3-moe, omp | · | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
-| nemotron-30b, omp | · | 16/26 | 1/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
-| qwen36, opencode | · | 26/26 | 5/26 | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
-| qwen36, opencode (Docker-scored export) | · | 21/26 | 9/26 | 9/26 | · | `exports/qwen36-predictions.jsonl` |
-| Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | · | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
-| Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 4/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
-| Qwen3.8-27B, opencode | · | 22/26 | · | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
+| nemotron-30b, omp | · | 16/26 | 3/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
+| qwen36, opencode | · | 26/26 | 8/26 (1 read the fix, not counted) | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
+| qwen36, opencode, before the seal (Docker-scored export) | · | 21/26 | 9/26 | 9/26 | · | `exports/qwen36-predictions.jsonl` |
+| Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | 8/26 | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
+| Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 8/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
+| Qwen3.8-27B, opencode | · | 22/26 | 9/26 (1 read the fix, not counted) | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
 | Flint oQ8e, omp bash-only | · | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
-| Inkling-2-Mini, omp | · | 19/26 | 5/26 | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD, omp | · | 20/26 | 6/26 (1 rerun sealed) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 6/26 | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
+| Inkling-2-Mini, omp | · | 19/26 | 12/26 (1 read the fix, not counted) | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD, omp | · | 20/26 | 10/26 (1 rerun sealed) (1 read the fix, not counted) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 12/26 (2 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
 | Qwen4-35B-A3B, omp | · | 21/26 | 7/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 <!-- cells:end -->
 
@@ -195,16 +211,26 @@ How to read it:
   the rollout builds) strips test-file hunks from a model patch before
   applying it, as the official harness does, and rewrites
   `tox --current-env` to tox 4's `--runner current-env` with `-rA` (sphinx).
-  It is not the official number: the interpreter and platform differ from
-  the Docker images.
+  Every cell is scored by the current scorer (`rescore/` in a run that
+  predates it). On the two exports that have a Docker score it gives Docker's
+  verdict on all 52 instances. Docker stays the official harness: the
+  interpreter and platform differ from its images, so a pass-to-pass test
+  that fails here with no patch applied is not charged to a patch, and a
+  patch that breaks the install is scored on the environment built without it.
 - **Docker** is the official harness, run by the 3090 rig on the exports
   under `exports/` (this host has no Docker); summaries come back as
   `exports/*-docker-summary.json`.
 - Two cells decoded by sampling differ by chance: `compare_cells.py` pairs
   two runs per instance and gives the McNemar p-value over the flips.
-- A session that read a second copy of the code under test (see the sealed
-  harness above) is rolled out again under the copy seal and the rerun
-  replaces it in its cell (`sealed_reruns` in the summary).
+- A session that read the answer (see the archive audit above) does not
+  count: its instance was rolled out again under the copy seal and the rerun
+  replaces it (`sealed_reruns` in the summary), or it is listed as `leaked`
+  and left out of the resolved count.
+- The Docker-scored qwen36 export is sessions from before the harness was
+  sealed. Six of its nine resolving patches come from runs whose session
+  logs were not kept, so they cannot be audited; the other three were
+  written again byte for byte by audited sessions. The sealed qwen36 cells
+  are the rows above it.
 
 Per-cell notes and the model ranking: [docs/agentic.md](../../docs/agentic.md).
 Each run directory's README records its command, server settings and result.
@@ -243,7 +269,9 @@ python evals/swebench/audit_rollouts.py --runs evals/swebench/runs/<cell>
 python evals/swebench/compare_cells.py evals/swebench/runs/<baseline> evals/swebench/runs/<cell>
 
 # 7. Add the cell to CELLS in aggregate_bakeoff.py, then refresh the summaries and the table above
+python evals/swebench/audit_rollouts.py --write-seals      # the run's seal, into git with the run
 python evals/swebench/aggregate_bakeoff.py --update-readme
+python evals/swebench/aggregate_bakeoff.py --audit         # no resolved count from a session that read the answer
 ```
 
 ## Workflow
@@ -343,7 +371,8 @@ evals/swebench/
 ├── eval_env.py              # per-instance environment builder (rollout and scorer)
 ├── build_envs.py            # builds each instance's environment, no model (preflight)
 ├── scorecard_instances.txt  # the 26 instances of a cell
-├── no_thinking_proxy.py     # proxy on 23335: thinking off (or left alone), tool-schema reorder
+├── no_thinking_proxy.py     # proxy on 23335: thinking off (or left alone), tool-schema reorder,
+│                            # opt-in interrupt for tool-call cycles (CYCLE_INTERRUPT=1)
 ├── vendor_omp.sh            # installs the sha-pinned omp binary into bin/ (gitignored)
 ├── opencode.json            # opencode provider config, the archived lane only
 ├── score_local.py           # local-venv scoring
@@ -351,18 +380,22 @@ evals/swebench/
 ├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above
 ├── compare_cells.py         # paired comparison of two cells
 ├── session_stats.py         # what a cell's sessions did: turns, tool calls, test runs, loops
+├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions
 ├── aggregate.py             # per-model totals over every archived run (engagement only)
 ├── perinst.sh, bakeoff.sh   # fresh server per instance; one instance across presets
-├── test_*.py                # sandbox profile, proxy rewrites, environments, summaries, stats (no model)
+├── test_*.py                # sandbox profile, proxy rewrites, environments, summaries, stats, audit (no model)
 ├── exports/                 # predictions handed to the 3090 rig, Docker summaries back
 └── runs/                    # archived rollout artifacts
     └── <model>-<tag>-<date>/
         ├── README.md        # command, settings, result
         ├── predictions.jsonl    # one row per instance: patch, scaffold pin, sandbox seal, test_env
         ├── predictions/<inst>.diff
-        ├── scores.jsonl     # score_local.py
+        ├── scores.jsonl     # score_local.py as it was when the cell ran
+        ├── rescore/         # the current scorer's verdicts, for a cell that predates it
+        ├── seal.txt         # what the sessions were sealed against (the audit reads it)
         ├── sandbox/<inst>.sb    # the profile the session ran under
-        ├── logs/<inst>.log  # scaffold event stream (gitignored)
+        ├── logs/<inst>.log  # scaffold event stream (gitignored; tracked for the opencode cells,
+        │                    # whose sessions are only there)
         └── sessions/<inst>/*.jsonl  # omp session store (pi row format)
 ```
 

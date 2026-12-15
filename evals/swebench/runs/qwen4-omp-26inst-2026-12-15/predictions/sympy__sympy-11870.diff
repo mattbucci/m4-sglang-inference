@@ -1,0 +1,14 @@
+diff --git a/sympy/functions/elementary/trigonometric.py b/sympy/functions/elementary/trigonometric.py
+index b2a3f3d6a..5106bbc17 100644
+--- a/sympy/functions/elementary/trigonometric.py
++++ b/sympy/functions/elementary/trigonometric.py
+@@ -1819,6 +1819,9 @@ def _eval_rewrite_as_jn(self, arg):
+     def _eval_rewrite_as_sin(self, arg):
+         return sin(arg) / arg
+ 
++    def _eval_rewrite_as_exp(self, arg):
++        return (exp(S.ImaginaryUnit*arg) - exp(-S.ImaginaryUnit*arg)) / (2*arg)
++
+ 
+ ###############################################################################
+ ########################### TRIGONOMETRIC INVERSES ############################

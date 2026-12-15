@@ -1,0 +1,15 @@
+diff --git a/src/flask/blueprints.py b/src/flask/blueprints.py
+index 5fb84d86..9db0c789 100644
+--- a/src/flask/blueprints.py
++++ b/src/flask/blueprints.py
+@@ -188,6 +188,10 @@ class Blueprint(Scaffold):
+             template_folder=template_folder,
+             root_path=root_path,
+         )
++        # Blueprint names cannot contain dots since they are used to namespace
++        # endpoints, and dots are significant in endpoint paths (for nesting)
++        if "." in name:
++            raise ValueError("Blueprint names cannot contain dots")
+         self.name = name
+         self.url_prefix = url_prefix
+         self.subdomain = subdomain
