@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Paired comparison of two SWE-bench cells on the same instances.
 
-Reads each run's predictions.jsonl, scores.jsonl (score_local.py; optional) and
-driver log, and prints a per-instance table with the instances that differ:
+Reads each run's predictions.jsonl, scores (score_local.py: rescore/scores.jsonl
+when the run was scored again, else scores.jsonl; optional) and driver log, and prints a per-instance table with the instances that differ:
 patch written by one arm only, resolved by one arm only. Two cells decoded by
 sampling differ by chance, so the flips, not the totals, are the result; the
 exact McNemar p-value over the discordant pairs says how far chance explains
@@ -31,7 +31,12 @@ def load(run):
                 if row.get("rollout_returncode") == 124:
                     capped.add(name)
     scores = {}
-    path = os.path.join(run, "scores.jsonl")
+    # A run scored again with the current scorer keeps that under rescore/ (its
+    # scorer.txt is written when the rescoring has finished), and it is the one
+    # to compare: two cells scored by different scorers differ by the scorer.
+    path = os.path.join(run, "rescore", "scores.jsonl")
+    if not os.path.exists(os.path.join(run, "rescore", "scorer.txt")):
+        path = os.path.join(run, "scores.jsonl")
     if os.path.exists(path):
         with open(path) as fh:
             for line in fh:
