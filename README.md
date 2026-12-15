@@ -12,7 +12,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 - **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 72.7 tok/s
   at 1K with its MTP head (53.1 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
-  model: 99.5 / 80.3 / 65.6, codegen, vision and video STRONG, thinking VERIFIED.
+  model: 98.0 / 80.8 / 64.8, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**: qwen36 engages 26/26 sealed instances and resolves 9/26 = 34.6 % on the
@@ -34,22 +34,22 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 | Preset | Checkpoint (mlx-community) | Type | Wts | tok/s @1K / 8K / 32K | TTFT @32K | Context |
 |--------|---------------------------|------|:---:|:--------------------:|:---------:|:--------|
-| `qwen36` | `Qwen3.6-35B-A3B-4bit` | MoE+DeltaNet+VL | 17 GB | 99.5 / 80.3 / 65.6 | 58 s | **256K validated** |
+| `qwen36` | `Qwen3.6-35B-A3B-4bit` | MoE+DeltaNet+VL | 17 GB | 98.0 / 80.8 / 64.8 | 56 s | **256K validated** |
 | `coder-30b` | `Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ` | MoE (3B active) | 16 GB | 88.6 / 57.7 / 33.0 | 98 s | 32K measured, 256K label |
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 89.1 / 58.6 / 33.1 | 96 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
-| `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.4 / 55.8 / 42.1¶ | 86 s | 32K measured, 131K served |
-| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 63.0 / 59.7 / 59.7 | 55 s | 32K preset, 187K recall |
-| `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 74.0 / 61.7 / 47.8 | 64 s | 32K preset |
+| `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.3 / 56.0 / 42.6¶ | 84 s | 32K measured, 131K served |
+| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 67.9 / 62.9 / 56.5 | 55 s | 32K preset, 187K recall |
+| `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 74.7 / 62.2 / 49.0 | 63 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 27.4 / 26.1 / 23.4 | 96 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.5 / 15.3 / 12.1 | 277 s | 32K measured |
-| `qwen36-27b` | `Qwen3.6-27B-4bit` + draft | DeltaNet hybrid+VL | 14 GB | 28.1 / 27.1 / 20.8 | 309 s | 32K measured, 256K label |
+| `qwen36-27b` | `Qwen3.6-27B-4bit` + draft | DeltaNet hybrid+VL | 14 GB | 28.4 / 27.4 / 20.9 | 305 s | 32K measured, 256K label |
 | `qwen36-27b` + `MODEL=…/Qwen3.8-27B-4bit` | `Qwen3.8-27B-4bit` + draft | DeltaNet hybrid+VL | 15 GB | 15.2 / 14.7 / 13.5‡‖ | 279 s | 32K measured, 131K served |
 | `qwen36-27b` + `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` | in-house, published, + draft | DeltaNet hybrid+VL | 15 GB | 14.6 / 14.2 / 13.2‖ | 302 s | 32K measured, 131K served |
 | `qwen35` | `Qwen3.5-27B-4bit` | DeltaNet hybrid+VL | 15 GB | 15.0 / 14.5 / 13.1 | 305 s | 32K measured, 256K label |
 | `qwen3-32b` | `Qwen3-32B-4bit-DWQ` | Dense | 18 GB | 12.2 / 10.7 / 7.5† | 494 s | 32K at `MEM_FRAC=0.5` |
-| `gemma4-31b` | `gemma-4-31b-it-mxfp4` + draft | Dense 31B, SWA + VL | 16 GB | 22.6 / 18.9 / 18.8 | 377 s | 32K preset |
+| `gemma4-31b` | `gemma-4-31b-it-mxfp4` + draft | Dense 31B, SWA + VL | 16 GB | 23.0 / 19.2 / 18.8 | 374 s | 32K preset |
 
 † The 0.45 pool caps `qwen3-32b` requests at 25,241 tokens, so its 32K point is served at
 `MEM_FRAC=0.5`. ‡ Cold-sweep receipt on the preset defaults (`benchmarks/perf/2026-11-13/rerun/`).

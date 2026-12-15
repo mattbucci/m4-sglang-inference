@@ -67,7 +67,7 @@ STACK_TAG="${STACK_TAG:-sglang-v1.0.0}"
 # `arm` with no preset: the presets in current use (their weights stay on
 # disk). The older presets are armed by name; `arm` downloads what is missing.
 TRIPWIRE_PRESETS=(qwen4 qwen36 qwen36-27b gemma4 gemma4-31b inkling2 flint nemotron-30b)
-source "$SCRIPT_DIR/quiet_gpu.sh"
+source "$REPO_DIR/scripts/bench/quiet_gpu.sh"   # not $SCRIPT_DIR: common.sh resets it to scripts/
 quiet_on() {
     [ "${QUIET:-1}" = 0 ] && return 0
     quiet_begin
