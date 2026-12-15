@@ -40,6 +40,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sandbox  # noqa: E402
+
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -167,7 +170,8 @@ def write_omp_agent_dir(out: Path, model_url: str, served: str, context_window: 
 def run_omp(served: str, repo_dir: Path, prompt: str, timeout: int, log_path: Path,
             agent_dir: Path, session_dir: Path, tools: str, thinking: str,
             extra_env: dict[str, str] | None = None,
-            server_url: str | None = None) -> tuple[int, str, str]:
+            server_url: str | None = None,
+            sandbox_profile: Path | None = None) -> tuple[int, str, str]:
     """One omp session in the worktree: task on stdin, JSON event stream on
     stdout (logged), session jsonl under session_dir (pi row format, read by
     audit_rollouts.py)."""
@@ -181,9 +185,8 @@ def run_omp(served: str, repo_dir: Path, prompt: str, timeout: int, log_path: Pa
         "--tools", tools,
         "--thinking", thinking,
     ]
-    if sys.platform == "darwin" and os.environ.get("SWEBENCH_SANDBOX", "1") != "0":
-        profile = Path(__file__).resolve().parent / "localhost-only.sb"
-        cmd = ["sandbox-exec", "-f", str(profile)] + cmd
+    if sandbox_profile:
+        cmd = ["sandbox-exec", "-f", str(sandbox_profile)] + cmd
     env = os.environ.copy()
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["DO_NOT_TRACK"] = "1"
@@ -442,7 +445,8 @@ def abort_all_requests(server_url: str | None) -> None:
 
 def run_opencode(model: str, repo_dir: Path, prompt: str, timeout: int, log_path: Path,
                  extra_env: dict[str, str] | None = None,
-                 server_url: str | None = None) -> tuple[int, str, str]:
+                 server_url: str | None = None,
+                 sandbox_profile: Path | None = None) -> tuple[int, str, str]:
     cmd = [
         "opencode", "run",
         "--dir", str(repo_dir),
@@ -451,13 +455,10 @@ def run_opencode(model: str, repo_dir: Path, prompt: str, timeout: int, log_path
         "--dangerously-skip-permissions",
         prompt,
     ]
-    # Network seal: on macOS the whole opencode process tree (its bash tool
-    # included) runs under a seatbelt profile that allows connections to
-    # this host only, so curl/pip/git/webfetch cannot reach GitHub or PyPI
-    # for a later version of the code. SWEBENCH_SANDBOX=0 lifts it.
-    if sys.platform == "darwin" and os.environ.get("SWEBENCH_SANDBOX", "1") != "0":
-        profile = Path(__file__).resolve().parent / "localhost-only.sb"
-        cmd = ["sandbox-exec", "-f", str(profile)] + cmd
+    # The whole opencode process tree (its bash tool included) runs under the
+    # session's seatbelt profile (sandbox.py).
+    if sandbox_profile:
+        cmd = ["sandbox-exec", "-f", str(sandbox_profile)] + cmd
     env = os.environ.copy()
     env["PATH"] = f"{Path.home()}/.npm-global/bin:{env.get('PATH','')}"
     if extra_env:
@@ -684,6 +685,16 @@ def main():
                 if args.prompt_extra:
                     prompt += "\n\n" + args.prompt_extra.strip() + "\n"
                 log_path = out / "logs" / f"{iid}.log"
+                # Seal: on macOS the session (scaffold and every process its tools
+                # spawn) reaches only this host and cannot read a second copy of the
+                # code under test or of its answer (sandbox.py). SWEBENCH_SANDBOX=0
+                # lifts it.
+                profile = None
+                if sys.platform == "darwin" and os.environ.get("SWEBENCH_SANDBOX", "1") != "0":
+                    keep = [omp_agent_dir, out / "sessions" / iid] if args.scaffold == "omp" else []
+                    profile = sandbox.write_profile(
+                        out / "sandbox" / f"{iid}.sb", instance_id=iid, checkout=inst_dir,
+                        workdir=workdir, venv=venv, venvdir=args.venvdir, keep=keep)
                 extra_env = {}
                 if venv:
                     extra_env = {
@@ -694,11 +705,11 @@ def main():
                     rc, _stdout, _stderr = run_omp(served, inst_dir, prompt, args.timeout, log_path,
                                                    omp_agent_dir, out / "sessions" / iid, omp_tools,
                                                    args.thinking_level, extra_env=extra_env,
-                                                   server_url=args.server_url)
+                                                   server_url=args.server_url, sandbox_profile=profile)
                 else:
                     rc, _stdout, _stderr = run_opencode(args.model, inst_dir, prompt, args.timeout,
                                                         log_path, extra_env=extra_env,
-                                                        server_url=args.server_url)
+                                                        server_url=args.server_url, sandbox_profile=profile)
                 diff = capture_diff(inst_dir)
                 (out / "predictions" / f"{iid}.diff").write_text(diff)
 
@@ -709,6 +720,7 @@ def main():
                     "rollout_returncode": rc,
                     "rollout_seconds": round(time.time() - t0, 1),
                     "scaffold": scaffold_pin,
+                    "sandbox": sandbox.SEAL if profile else None,
                 }
                 fp.write(json.dumps(entry) + "\n")
                 fp.flush()
