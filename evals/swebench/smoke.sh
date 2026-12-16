@@ -64,6 +64,10 @@
 #   SAMPLING_DEFAULTS='<JSON>'
 #                    sampling fields the proxy sets on requests that send none
 #                    (omp sends none); e.g. a card's non-thinking profile
+#   CYCLE_INTERRUPT=1
+#                    the proxy appends an interrupt to a request whose conversation
+#                    ends in the same two to four tool calls made CYCLE_LAPS (3)
+#                    times over with the same results (Qwen4's loops; off by default)
 #   PROXY_UPSTREAM   where the harness proxy forwards (default: the server);
 #                    point it at a recording proxy to capture every request
 #   DISABLE_TOOLS    comma-separated scaffold tools to switch off for the run
@@ -233,7 +237,7 @@ if [ "$NO_THINKING_PROXY" = "1" ]; then
     PORT="$PROXY_PORT" UPSTREAM="$upstream_url" \
         BACKFILL_BASH_DESCRIPTION="$BACKFILL_BASH_DESCRIPTION" BACKFILL_INTENT="$BACKFILL_INTENT" \
         REMAP_INTENT="$REMAP_INTENT" INTENT_LAST="$INTENT_LAST" SAMPLING_DEFAULTS="$SAMPLING_DEFAULTS" \
-        KEEP_THINKING="$KEEP_THINKING" \
+        KEEP_THINKING="$KEEP_THINKING" CYCLE_INTERRUPT="${CYCLE_INTERRUPT:-0}" CYCLE_LAPS="${CYCLE_LAPS:-3}" \
         nohup python3 "$SWE_SCRIPT_DIR/no_thinking_proxy.py" > "$OUT/proxy.log" 2>&1 &
     PROXY_PID=$!
     disown
