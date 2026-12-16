@@ -1,0 +1,48 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 3070a53b2..f63551fb5 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -455,6 +455,9 @@ astropy.visualization
+ astropy.wcs
+ ^^^^^^^^^^^
+ 
++- Fixed a bug where passing empty coordinate arrays to the ``WCS``
++  transformation methods now returns empty results instead of raising an error. [#7746]
++
+ Other Changes and Additions
+ ---------------------------
+ 
+diff --git a/astropy/wcs/wcs.py b/astropy/wcs/wcs.py
+index d3a06f2b3..7c36fd294 100644
+--- a/astropy/wcs/wcs.py
++++ b/astropy/wcs/wcs.py
+@@ -1222,7 +1222,13 @@ reduce these to 2 dimensions using the naxis kwarg.
+ 
+             if ra_dec_order and sky == 'input':
+                 xy = self._denormalize_sky(xy)
+-            output = func(xy, origin)
++            if xy.shape[0] == 0:
++                # Empty input arrays should give empty output. The underlying
++                # transformation does not accept zero coordinates, so create
++                # the empty result here.
++                output = np.zeros((0, self.naxis))
++            else:
++                output = func(xy, origin)
+             if ra_dec_order and sky == 'output':
+                 output = self._normalize_sky(output)
+                 return (output[:, 0].reshape(axes[0].shape),
+@@ -1237,7 +1243,13 @@ reduce these to 2 dimensions using the naxis kwarg.
+                     "of shape (N, {0})".format(self.naxis))
+             if ra_dec_order and sky == 'input':
+                 xy = self._denormalize_sky(xy)
+-            result = func(xy, origin)
++            if xy.shape[0] == 0:
++                # Empty input arrays should give empty output. The underlying
++                # transformation does not accept zero coordinates, so create
++                # the empty result here.
++                result = np.zeros((0, self.naxis))
++            else:
++                result = func(xy, origin)
+             if ra_dec_order and sky == 'output':
+                 result = self._normalize_sky(result)
+             return result

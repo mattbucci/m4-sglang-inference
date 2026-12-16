@@ -33,7 +33,8 @@ checkpoint's own sampling, mean of two servers per checkpoint
   their 8-bit references. int4 is a different quantization: it disagrees with oQ8e on 17 %
   of greedy tokens on text it predicts equally well, and the BF16 weights that would say
   which is closer do not fit in 64 GB. The default stays oQ8e because the agentic cell
-  below was scored on it; the int4 agentic smoke engages 0/3 against 1/3.
+  below was scored on it; the int4 agentic smoke, run with thinking off, engages 0/3
+  against 1/3.
 - **Concurrency:** int4 decodes at 103 / 136 / 182 tok/s aggregate for 1 / 2 / 4 streams
   (batched output is not bit-identical to single-request output, the usual
   non-batch-invariance of batched kernels).
@@ -136,19 +137,24 @@ Turn 2 of a 13.4K-token conversation starts in 0.6 s instead of 19 s
   cache reads 880 tok/s at 7.6K and 637 to 642 at 30.4K on int4, the display asleep
   (`benchmarks/perf/2026-11-10/flint/snapshot-eval/`), against 879 at 8.2K and 594 at
   32.8K with the radix cache off.
-- **Agentic cell:** SWE-bench Lite, the 26-instance scorecard set on the omp harness,
-  bash-only, sealed, 64K with the radix cache, 1800 s per instance: **5/26 non-empty
-  patches, 0/26 resolved** on the local scorer (all five apply and fail their target
-  tests), every instance at the cap, 13 h wall
-  (`evals/swebench/runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08/`); qwen36
-  on the same harness engages 26/26 in 99 min. Flint never ends its turn under omp and on
-  14 of the 21 empties never attempts an edit, reading the code in `sed`/`grep` windows
-  to the cap; runaway turns 4 in 4443 responses. The three 3-instance smokes behind the
-  configuration (`…/flint-oQ8e-omp-*-64k-sealed-2026-11-08/`): the full tool set lands
-  edits only with the proxy's `REMAP_INTENT` (Flint sends omp's hashline edit as `i`) and
-  still routes 9 of 10 calls through bash, so the cell runs bash-only. The request-side
-  smoke (`…/flint-oQ8e-omp-ilast-64k-sealed-2026-11-09/`, `i` moved last, no rewrites)
-  is the lane configuration going forward: 366 of 366 calls well-formed, 0 omp
-  rejections, 10 of 22 edits applied, same 1/3 engagement with every instance at the
-  cap. The same smoke on int4 (`…/flint-int4-omp-ilast-64k-sealed-2026-11-12/`) engages
-  0/3 with no `edit` call, so oQ8e stays the default checkpoint.
+- **Agentic cell:** SWE-bench Lite, the 26-instance scorecard set on the omp harness with
+  thinking on (`THINKING=on`: the proxy leaves reasoning to the template), omp's nine
+  tools, every test environment built, sealed, 64K with the radix cache, 1200 s per
+  instance: **21/26 non-empty patches, 11/26 resolved** on the local scorer, 15 sessions
+  end on their own, 372 min wall
+  (`evals/swebench/runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`). The eleven are the ten
+  qwen36 resolves and `sphinx-10325`. Every turn reasons first: 86 % of the characters
+  written are reasoning, 575 output tokens a turn, 40 turns a session, no call repeated
+  more than six times. 62 of 111 `edit` calls are rejected by omp's hashline format (36
+  carry no `[PATH#HASH]` header) and retried; 17 sessions are compacted at 64K; one session
+  ends on a request of 66,518 tokens against the server's 65,536.
+- **Thinking off is not a lane for Flint.** With the proxy forcing `enable_thinking=false`
+  the same checkpoint never ends its turn under omp: the bash-only cell writes 5/26
+  non-empty patches and resolves none, every instance at the 1800 s cap, 13 h wall, 4,443
+  turns of `sed`/`grep` windows with 482 omp loop interrupts
+  (`…/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08/`). That cell also ran 21
+  sessions without a test environment; the three-instance smoke that changes thinking
+  alone goes from no session ending on its own to two
+  (`…/flint-oQ8e-omp-thinking-64k-2026-12-14/`). The int4 smoke
+  (`…/flint-int4-omp-ilast-64k-sealed-2026-11-12/`) ran with thinking off and engages 0/3
+  with no `edit` call.

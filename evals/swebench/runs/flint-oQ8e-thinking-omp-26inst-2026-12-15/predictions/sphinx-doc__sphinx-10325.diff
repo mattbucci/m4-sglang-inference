@@ -1,0 +1,132 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..290db6c62 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -113,8 +113,10 @@ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+     """Used to convert the :members: option to auto directives."""
+     if arg in (None, True):
+         return 'object'
++    elif arg is False:
++        return None
+     else:
+-        return arg
++        return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -681,8 +683,14 @@ class Documenter:
+         """
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
++                inherited_members = self.options.inherited_members
++                if not inherited_members:
++                    return False
++                if not isinstance(inherited_members, set):
++                    inherited_members = {inherited_members}
++
+                 for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
++                    if cls.__name__ in inherited_members and cls != self.object:
+                         # given member is a member of specified *super class*
+                         return True
+                     elif name in cls.__dict__:
+diff --git a/tests/roots/test-ext-autodoc/target/inheritance_tmp.py b/tests/roots/test-ext-autodoc/target/inheritance_tmp.py
+new file mode 100644
+index 000000000..45e56804d
+--- /dev/null
++++ b/tests/roots/test-ext-autodoc/target/inheritance_tmp.py
+@@ -0,0 +1,26 @@
++class Base(object):
++    def inheritedmeth(self):
++        """Inherited function."""
++
++    @classmethod
++    def inheritedclassmeth(cls):
++        """Inherited class method."""
++
++    @staticmethod
++    def inheritedstaticmeth(cls):
++        """Inherited static method."""
++
++
++class OtherBase(object):
++    def otherinheritedmeth(self):
++        """Other inherited function."""
++
++
++class Derived(Base):
++    def inheritedmeth(self):
++        # no docstring here
++        pass
++
++
++class MultipleDerived(Derived, OtherBase):
++    pass
+diff --git a/tests/test_ext_autodoc_tmp_inherited.py b/tests/test_ext_autodoc_tmp_inherited.py
+new file mode 100644
+index 000000000..77f6ef98e
+--- /dev/null
++++ b/tests/test_ext_autodoc_tmp_inherited.py
+@@ -0,0 +1,62 @@
++import sys
++from unittest.mock import Mock
++
++import pytest
++from docutils.statemachine import ViewList
++
++from sphinx.ext.autodoc import ALL, ModuleLevelDocumenter, Options
++from sphinx.ext.autodoc.directive import DocumenterBridge, process_documenter_options
++from sphinx.testing.util import SphinxTestApp, Struct  # NOQA
++from sphinx.util.docutils import LoggingReporter
++
++
++def do_autodoc(app, objtype, name, options=None):
++    if options is None:
++        options = {}
++    app.env.temp_data.setdefault('docname', 'index')  # set dummy docname
++    doccls = app.registry.documenters[objtype]
++    docoptions = process_documenter_options(doccls, app.config, options)
++    state = Mock()
++    state.document.settings.tab_width = 8
++    bridge = DocumenterBridge(app.env, LoggingReporter(''), docoptions, 1, state)
++    documenter = doccls(bridge, name)
++    documenter.generate()
++
++    return bridge.result
++
++
++@pytest.mark.sphinx('html', testroot='ext-autodoc')
++def test_tmp_inherited_members_multiple(app, warning):
++    # multiple base classes: ignore the listed ones, keep the others
++    options = {"members": None,
++               "inherited-members": "Base, OtherBase",
++               "special-members": None}
++    actual = do_autodoc(app, 'class', 'target.inheritance_tmp.MultipleDerived', options)
++    print('\n'.join(actual))
++    assert '   .. py:method:: MultipleDerived.inheritedmeth()' in actual
++    assert '   .. py:method:: MultipleDerived.otherinheritedmeth()' not in actual
++
++    options = {"members": None,
++               "inherited-members": "OtherBase",
++               "special-members": None}
++    actual = do_autodoc(app, 'class', 'target.inheritance_tmp.MultipleDerived', options)
++    print('\n'.join(actual))
++    assert '   .. py:method:: MultipleDerived.otherinheritedmeth()' not in actual
++    assert '   .. py:method:: MultipleDerived.inheritedmeth()' in actual
++
++    # single base still works
++    options = {"members": None,
++               "inherited-members": "Base",
++               "special-members": None}
++    actual = do_autodoc(app, 'class', 'target.inheritance_tmp.MultipleDerived', options)
++    print('\n'.join(actual))
++    assert '   .. py:method:: MultipleDerived.inheritedmeth()' in actual
++    assert '   .. py:method:: MultipleDerived.otherinheritedmeth()' in actual
++
++    # default: nothing filtered
++    options = {"members": None,
++               "special-members": None}
++    actual = do_autodoc(app, 'class', 'target.inheritance_tmp.MultipleDerived', options)
++    print('\n'.join(actual))
++    assert '   .. py:method:: MultipleDerived.inheritedmeth()' in actual
++    assert '   .. py:method:: MultipleDerived.otherinheritedmeth()' in actual

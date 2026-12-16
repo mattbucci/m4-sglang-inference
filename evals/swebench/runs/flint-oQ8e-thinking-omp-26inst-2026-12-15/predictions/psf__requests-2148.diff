@@ -1,0 +1,63 @@
+diff --git a/requests/models.py b/requests/models.py
+index 0dc5556..8fcce16 100644
+--- a/requests/models.py
++++ b/requests/models.py
+@@ -4,8 +4,10 @@
+ requests.models
+ ~~~~~~~~~~~~~~~
+ 
+-This module contains the primary objects that power Requests.
+-"""
++import collections
++import datetime
++
++import socket
+ 
+ import collections
+ import datetime
+@@ -22,7 +24,7 @@ from .packages.urllib3.util import parse_url
+ from .packages.urllib3.exceptions import DecodeError
+ from .exceptions import (
+     HTTPError, RequestException, MissingSchema, InvalidURL,
+-    ChunkedEncodingError, ContentDecodingError)
++    ChunkedEncodingError, ContentDecodingError, ConnectionError)
+ from .utils import (
+     guess_filename, get_auth_from_url, requote_uri,
+     stream_decode_response_unicode, to_key_val_list, parse_header_links,
+@@ -640,6 +642,8 @@ class Response(object):
+                     raise ChunkedEncodingError(e)
+                 except DecodeError as e:
+                     raise ContentDecodingError(e)
++                except socket.error as e:
++                    raise ConnectionError(e, request=self.request)
+             except AttributeError:
+                 # Standard file-like object.
+                 while True:
+@@ -648,19 +652,24 @@ class Response(object):
+                         break
+                     yield chunk
+ 
+-            self._content_consumed = True
++             self._content_consumed = True
+ 
+         # simulate reading small chunks of the content
+         reused_chunks = iter_slices(self._content, chunk_size)
+ 
+-        stream_chunks = generate()
++         stream_chunks = generate()
++         chunks = reused_chunks if self._content_consumed else stream_chunks
++
++        return chunks
++
+ 
+         chunks = reused_chunks if self._content_consumed else stream_chunks
+ 
+         if decode_unicode:
+             chunks = stream_decode_response_unicode(chunks, self)
+ 
+-        return chunks
++         return chunks
++PATCH
+ 
+     def iter_lines(self, chunk_size=ITER_CHUNK_SIZE, decode_unicode=None):
+         """Iterates over the response data, one line at a time.  When

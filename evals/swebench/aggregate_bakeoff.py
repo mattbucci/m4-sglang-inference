@@ -80,6 +80,9 @@ CELLS = [
     # most sessions without one.
     {"key": "qwen4-omp-allenvs", "label": "Qwen4-35B-A3B, omp, test environments", "preset": "qwen4",
      "scaffold": "omp", "run": "runs/qwen4-omp-allenvs-26inst-2026-12-15", "wall_min": 242},
+    # Thinking left to the chat template, omp's nine tools, a 1200 s session cap (issue #31).
+    {"key": "flint-thinking-omp", "label": "Flint oQ8e, omp, thinking on, test environments", "preset": "flint",
+     "scaffold": "omp", "run": "runs/flint-oQ8e-thinking-omp-26inst-2026-12-15", "wall_min": 372},
 ]
 
 

@@ -1,0 +1,33 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..9411bb5fd 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,24 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
++    def __init__(self, header_rows=None):
++        super().__init__(delimiter_pad=None, bookend=False, header_rows=header_rows)
+ 
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
+-        return lines
++        # The lines returned by the parent method are the header row(s), the
++        # position line (a line of ``position_char``, e.g. ``=``), followed by
++        # the data lines.  A reStructuredText simple table starts and ends
++        # with a position line and has a position line between the header rows
++        # and the data.
++        n_header_rows = len(self.data.header_rows)
++        position_line = lines[n_header_rows]
++        header_lines = lines[:n_header_rows]
++        data_lines = lines[n_header_rows + 1 :]
++        return (
++            [position_line]
++            + header_lines
++            + [position_line]
++            + data_lines
++            + [position_line]
++        )

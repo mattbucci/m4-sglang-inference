@@ -84,6 +84,7 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 |------|----------|:---------:|:--------:|-----:|
 | **`qwen36`** | omp | 26/26 | **10/26** | 81 min |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | 12/26 | 441 min |
+| `flint` (oQ8e, thinking on) | omp | 21/26 | 11/26 | 372 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 9/26 | 476 min |
 | Qwopus3.8-27B-Coder-Flash | omp | 23/26 | 8/26 | 384 min |
 | `qwen4` (MTP head) | omp | 19/26 | 8/26 | 242 min |
@@ -91,7 +92,6 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `coder-30b` | omp | 25/26 | 4/26 | 147 min |
 | `nemotron-30b` | omp | 16/26 | 3/26 | 123 min |
 | `qwen3-moe` | omp | 11/26 | 1/26 | 58 min |
-| `flint` (oQ8e, bash-only) | omp | 5/26 | 0/26 | 13 h |
 | `qwen36` | opencode | 26/26 | 8/26 | 87 min |
 
 Resolved is the local scorer's count; it gives Docker's verdict (3090 rig) on all 52

@@ -60,8 +60,12 @@ Which to use is per model:
   thinking sessions 60 % longer (1,009 s against 632 s) and 82 against 53 of
   them ended by the wall. A thinking session there writes 57K to 72K tokens
   whatever the load, which at this host's 80 tok/s does not fit a 900 s cap.
-- **Flint: on.** Its three-instance smoke went from three sessions at the
-  cap to two that end on their own, one with the upstream fix
+- **Flint: on.** Its 26-instance cell resolves 11 with thinking on
+  (`runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`: `THINKING=on
+  OUTPUT_BUDGET=16384 TIMEOUT=1200` at `CTX=65536`); with thinking forced
+  off every session of its cell ran to the cap and none resolved. The
+  three-instance smoke that changes thinking alone goes from three sessions
+  at the cap to two that end on their own
   (`runs/flint-oQ8e-omp-thinking-64k-2026-12-14/`).
 
 The proxy also carries the argument repairs Flint needs. `INTENT_LAST=1`
@@ -198,6 +202,7 @@ or this table no longer matches the runs):
 | Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 12/26 (2 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
 | Qwen4-35B-A3B, omp | · | 21/26 | 7/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 | Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 8/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
+| Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 11/26 | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
 <!-- cells:end -->
 
 How to read it:

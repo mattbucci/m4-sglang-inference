@@ -1,0 +1,90 @@
+diff --git a/sympy/simplify/trigsimp.py b/sympy/simplify/trigsimp.py
+index 34a3bab3f..e414cf73a 100644
+--- a/sympy/simplify/trigsimp.py
++++ b/sympy/simplify/trigsimp.py
+@@ -664,7 +664,7 @@ def trigsimp_old(expr, **opts):
+     old = expr
+     first = opts.pop('first', True)
+     if first:
+-        if not expr.has(*_trigs):
++        if not expr.has(*_trigs) and not expr.has(exp):
+             return expr
+ 
+         trigsyms = set().union(*[t.free_symbols for t in expr.atoms(*_trigs)])
+@@ -929,6 +929,10 @@ def _trigsimp(expr, deep=False):
+     # trig patterns to enter the cache
+     if expr.has(*_trigs):
+         return __trigsimp(expr, deep)
++    if expr.has(exp) and not expr.has(*_trigs):
++        # rewrite exponentials in terms of trigonometric functions and
++        # simplify the result
++        return __trigsimp(expr.rewrite(cos, deep=deep), deep)
+     return expr
+ 
+ 
+@@ -1093,6 +1097,10 @@ def futrig(e, **kwargs):
+ 
+     if not e.args:
+         return e
++    if not e.has(TrigonometricFunction) and e.has(exp):
++        # rewrite exponentials in terms of trigonometric functions and
++        # simplify the result
++        e = e.rewrite(cos, deep=True)
+ 
+     old = e
+     e = bottom_up(e, lambda x: _futrig(x, **kwargs))
+@@ -1107,6 +1115,54 @@ def futrig(e, **kwargs):
+     return e
+ 
+ 
++def _futrig(e, **kwargs):
++    """Helper for futrig."""
++    from sympy.simplify.fu import (
++        TR1, TR2, TR3, TR2i, TR10, L, TR10i,
++        TR8, TR6, TR15, TR16, TR111, TR5, TRmorrie, TR11, TR14, TR22,
++        TR12)
++    from sympy.core.compatibility import _nodes
++
++    if not e.has(TrigonometricFunction):
++        return e
++
++    if e.is_Mul:
++        coeff, e = e.as_independent(TrigonometricFunction)
++    else:
++        coeff = S.One
++
++    if e.is_Pow and e.base == E and e.exp.is_Number:
++        e = e.exp
++
++    if e.is_Add or (e.is_Mul and e.has(TrigonometricFunction)):
++        i = 0
++        for value in e.args:
++            if value.is_Add:
++                i += 1
++        return coeff*e
++
++    if e.is_Function:
++        i = 0
++        for value in e.args:
++            if value.is_Add:
++                i += 1
++        return coeff*e
++
++    if e.is_Mul or e.is_Pow or e.is_Function:
++        ...
++
++    return e
++
++    if kwargs.pop('hyper', True) and e.has(HyperbolicFunction):
++        e, f = hyper_as_trig(e)
++        e = f(_futrig(e))
++
++    if e != old and e.is_Mul and e.args[0].is_Rational:
++        # redistribute leading coeff on 2-arg Add
++        e = Mul(*e.as_coeff_Mul())
++    return e
++
++
+ def _futrig(e, **kwargs):
+     """Helper for futrig."""
+     from sympy.simplify.fu import (

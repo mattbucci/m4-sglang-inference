@@ -83,6 +83,11 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   oQ8e, bash-only on omp through the sealed harness
   (`runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08/`, 5/26
   non-empty, 0/26 on the local scorer, model name `sglang/flint-oQ8e-omp`).
+- `flint-oQ8e-thinking-omp-26inst-predictions.jsonl` — the same 26 instances on Flint oQ8e
+  with thinking on, omp's full tool set and every test environment built
+  (`runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`, 21/26 non-empty, local 11/26, model
+  name `sglang/flint-oQ8e-thinking-omp`). Patches are diffs against the checkout after the
+  spec's `pre_install`, as in the Qwen4 export on that harness.
 - `qwen36-predictions.jsonl` — deduplicated qwen36 results across all
   archived runs in `evals/swebench/runs/`. **26 instances, 21 non-empty
   patches (80.8%)** (export at commit a5a52d8). The 5 empty:
