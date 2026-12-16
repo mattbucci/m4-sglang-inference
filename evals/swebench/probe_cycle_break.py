@@ -7,7 +7,10 @@ next turn N times for each way of presenting that conversation:
 
   as_sent         the conversation as it was, omp's own loop interrupts included
   append          the same with an interrupt appended after the last tool result
-                  (what CYCLE_INTERRUPT=1 on the eval proxy does)
+                  (what CYCLE_INTERRUPT=1 on the eval proxy does). A conversation
+                  that already ends in the scaffold's own interrupt gets none, as
+                  from the proxy: the arm is then the `as_sent` request again, and
+                  the output marks it `= as_sent`
   collapse        the repeated laps taken out: the cycle's first lap, then the
                   interrupt
   collapse_quiet  the first lap only, no interrupt: the model's own rate of
@@ -232,8 +235,12 @@ def main():
             messages = sets[name]
             chars = sum(len(json.dumps(m)) for m in messages)
             entry = {"messages": len(messages), "chars": chars, "next": collections.Counter(), "samples": []}
+            same = name != "as_sent" and messages == sets["as_sent"]
+            if same:
+                entry["same_request_as"] = "as_sent"
             if a.dry_run:
-                print(f"  {name:15s} {len(messages):4d} messages, {chars:7d} chars, last: {messages[-1]['role']}", flush=True)
+                print(f"  {name:15s} {len(messages):4d} messages, {chars:7d} chars, last: {messages[-1]['role']}"
+                      + ("  (= as_sent)" if same else ""), flush=True)
             else:
                 for n in range(a.samples):
                     t0 = time.time()
@@ -252,7 +259,8 @@ def main():
                         "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
                         "call": (first.get("name"), (first.get("arguments") or "")[:200]) if first else None,
                         "text": (message.get("content") or "")[:200]})
-                print(f"  {name:15s} " + ", ".join(f"{k} {v}" for k, v in sorted(entry["next"].items())), flush=True)
+                print(f"  {name:15s} " + ", ".join(f"{k} {v}" for k, v in sorted(entry["next"].items()))
+                      + ("  (= as_sent: the conversation ends in the scaffold's interrupt)" if same else ""), flush=True)
             entry["next"] = dict(entry["next"])
             row["variants"][name] = entry
         results.append(row)
@@ -267,7 +275,8 @@ def main():
             for v in a.variants:
                 c = r["variants"][v]["next"]
                 total[v].update(c)
-                cells.append(f"{c.get('repeat', 0)} / {c.get('other', 0)} / {c.get('end', 0) + c.get('length', 0)}")
+                cells.append(f"{c.get('repeat', 0)} / {c.get('other', 0)} / {c.get('end', 0) + c.get('length', 0)}"
+                             + (" (= as_sent)" if r["variants"][v].get("same_request_as") else ""))
             print(f"| `{r['instance']}` | {r['period']} | " + " | ".join(cells) + " |")
         print("| all | | " + " | ".join(
             f"{total[v].get('repeat', 0)} / {total[v].get('other', 0)} / {total[v].get('end', 0) + total[v].get('length', 0)}"

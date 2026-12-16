@@ -92,9 +92,12 @@ SAMPLING_DEFAULTS = json.loads(os.environ.get("SAMPLING_DEFAULTS") or "{}")
 CYCLE_INTERRUPT = os.environ.get("CYCLE_INTERRUPT", "0") == "1"
 CYCLE_LAPS = int(os.environ.get("CYCLE_LAPS", "3"))
 # CYCLE_MIN_PERIOD=1 also counts one call made over and over. The default leaves that to the
-# scaffold's guard, which fires at five. Sampled on archived Qwen4 sessions
-# (probe_cycle_break.py), an interrupt after three laps ends such a repeat in 13 of 16
-# samples and one after twelve laps, with the scaffold's own already in the context, in none.
+# scaffold's guard, which fires at five. Sampled on the two archived Qwen4 sessions that
+# repeat one call (probe_cycle_break.py), this interrupt after three laps is followed by
+# another call in 13 of 16 samples; at twelve laps, where the conversation ends in the
+# scaffold's own interrupt and this one is not added, the same call follows in 31 of 32.
+# The interrupt goes into the request, not into the scaffold's history: it is added again
+# on every request for as long as the cycle is the end of the conversation.
 CYCLE_MIN_PERIOD = int(os.environ.get("CYCLE_MIN_PERIOD", "2"))
 CYCLE_MAX_PERIOD = 4
 # What differs between two runs of the same command with the same outcome: a duration
