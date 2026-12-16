@@ -1,0 +1,93 @@
+diff --git a/django/conf/global_settings.py b/django/conf/global_settings.py
+index acee9887d2..bdeec80610 100644
+--- a/django/conf/global_settings.py
++++ b/django/conf/global_settings.py
+@@ -304,7 +304,7 @@ FILE_UPLOAD_TEMP_DIR = None
+ 
+ # The numeric mode to set newly-uploaded files to. The value should be a mode
+ # you'd pass directly to os.chmod; see https://docs.python.org/library/os.html#files-and-directories.
+-FILE_UPLOAD_PERMISSIONS = None
++FILE_UPLOAD_PERMISSIONS = 0o644
+ 
+ # The numeric mode to assign to newly-created directories, when uploading files.
+ # The value should be a mode as you'd pass to os.chmod;
+diff --git a/docs/howto/deployment/checklist.txt b/docs/howto/deployment/checklist.txt
+index c31bcac62a..5d6c611b6b 100644
+--- a/docs/howto/deployment/checklist.txt
++++ b/docs/howto/deployment/checklist.txt
+@@ -159,10 +159,10 @@ Now is a good time to check your backup strategy for these files.
+ 
+ With the default file upload settings, files smaller than
+ :setting:`FILE_UPLOAD_MAX_MEMORY_SIZE` may be stored with a different mode
+-than larger files as described in :setting:`FILE_UPLOAD_PERMISSIONS`.
++than larger files.
+ 
+-Setting :setting:`FILE_UPLOAD_PERMISSIONS` ensures all files are uploaded with
+-the same permissions.
++Setting :setting:`FILE_UPLOAD_PERMISSIONS` to ``0o644`` ensures all files are
++uploaded with the same permissions.
+ 
+ HTTPS
+ =====
+diff --git a/docs/ref/settings.txt b/docs/ref/settings.txt
+index 46e99af993..eba5bd2e31 100644
+--- a/docs/ref/settings.txt
++++ b/docs/ref/settings.txt
+@@ -1484,7 +1484,7 @@ This value mirrors the functionality and caveats of the
+ ``FILE_UPLOAD_PERMISSIONS``
+ ---------------------------
+ 
+-Default: ``None``
++Default: ``0o644``
+ 
+ The numeric mode (i.e. ``0o644``) to set newly uploaded files to. For
+ more information about what these modes mean, see the documentation for
+diff --git a/docs/releases/3.0.txt b/docs/releases/3.0.txt
+index 5d9bff086e..2a49fb57f6 100644
+--- a/docs/releases/3.0.txt
++++ b/docs/releases/3.0.txt
+@@ -284,7 +284,43 @@ Django 3.0, we're removing these APIs at this time.
+ 
+ * ``django.utils.safestring.SafeBytes`` - Unused since Django 2.0.
+ 
+-Miscellaneous
++File uploads
++~~~~~~~~~~~
++
++* In Django 3.0, the default ``FILE_UPLOAD_PERMISSIONS`` value is ``0o644``
++  (the most permissive behavior, as per the umask and previous Django defaults),
++  and ``FILE_UPLOAD_DIRECTORY_PERMISSIONS`` defaults to ``None`` (which means
++  it will use the umask, as previously).
++
++  Previously, both were ``None``, which caused uploaded files to have varying
++  permissions depending on whether a memory or temporary file upload handler
++  was used. This inconsistency could lead to unexpected behavior, particularly
++  on systems where the temporary file handler sets a mode of ``0o600``.
++
++  If you need the previous behavior, set ``FILE_UPLOAD_PERMISSIONS = None``
++  and ``FILE_UPLOAD_DIRECTORY_PERMISSIONS = None``.
++------------------------------------
++
++.. _backwards-incompatible-3.0:
++
++Backwards incompatible changes in 3.0
++====================================
++
++File uploads
++~~~~~~~~~~~
++
++* In Django 3.0, the default ``FILE_UPLOAD_PERMISSIONS`` value is ``0o644``
++  (the most permissive behavior, as per the umask and previous Django defaults),
++  and ``FILE_UPLOAD_DIRECTORY_PERMISSIONS`` defaults to ``None`` (which means
++  it will use the umask, as previously).
++
++  Previously, both were ``None``, which caused uploaded files to have varying
++  permissions depending on whether a memory or temporary file upload handler
++  was used. This inconsistency could lead to unexpected behavior, particularly
++  on systems where the temporary file handler sets a mode of ``0o600``.
++
++  If you need the previous behavior, set ``FILE_UPLOAD_PERMISSIONS = None``
++  and ``FILE_UPLOAD_DIRECTORY_PERMISSIONS = None``.
+ -------------
+ 
+ * ``ContentType.__str__()`` now includes the model's ``app_label`` to

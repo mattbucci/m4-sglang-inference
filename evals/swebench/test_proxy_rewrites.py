@@ -157,6 +157,21 @@ once = conversation(*[diff(n) for n in range(1, 6)], edit)
 fires, _, left = replay_cycles.replay(once, carried=True)
 check("replay with CYCLE_MIN_PERIOD=1: one call repeated", ([f[:2] for f in fires], left) == ([(3, 1), (4, 1), (5, 1)], 1), (fires, left))
 
+# --repeats: turns that each repeat an earlier call and result, in any order.
+def rd(n, path):
+    return turn(n, "read", f"text of {path}", path=path)
+
+
+shuffled = conversation(rd(1, "a"), rd(2, "b"), rd(3, "c"), rd(4, "b"), rd(5, "a"), rd(6, "c"), rd(7, "a"), rd(8, "b"), edit)
+check("no cycle of any period in calls that come back in changing order",
+      replay_cycles.replay(shuffled, carried=True)[0] == [])
+hits, turns, longest = replay_cycles.repeat_runs(shuffled, 4)
+check("--repeats: the requests that end in four such turns", (hits, turns, longest) == ([7, 8], 9, 5), (hits, turns, longest))
+fresh = conversation(rd(1, "a"), rd(2, "b"), rd(3, "a"), rd(4, "b"), rd(5, "c"), rd(6, "a"), rd(7, "b"), edit)
+check("--repeats: a call not made before ends the run", replay_cycles.repeat_runs(fresh, 3) == ([], 8, 2))
+changed = conversation(rd(1, "a"), rd(2, "a"), turn(3, "read", "new text", path="a"), rd(4, "a"), edit)
+check("--repeats: the same call with another result is not a repeat", replay_cycles.repeat_runs(changed, 2)[0] == [])
+
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:
     print("FAILED:", fails)

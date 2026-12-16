@@ -1,0 +1,324 @@
+diff --git a/astropy/nddata/mixins/ndarithmetic.py b/astropy/nddata/mixins/ndarithmetic.py
+index 4153dfccb..f5ffc0dbb 100644
+--- a/astropy/nddata/mixins/ndarithmetic.py
++++ b/astropy/nddata/mixins/ndarithmetic.py
+@@ -520,7 +520,7 @@ class NDArithmeticMixin:
+         elif self.mask is None and operand is not None:
+             # Make a copy so there is no reference in the result.
+             return deepcopy(operand.mask)
+-        elif operand is None:
++        elif operand.mask is None:
+             return deepcopy(self.mask)
+         else:
+             # Now lets calculate the resulting mask (operation enforces copy)
+diff --git a/test_final_comprehensive.py b/test_final_comprehensive.py
+new file mode 100755
+index 000000000..8740d90fb
+--- /dev/null
++++ b/test_final_comprehensive.py
+@@ -0,0 +1,112 @@
++#!/usr/bin/env python
++"""Final comprehensive test for the mask propagation fix."""
++
++import numpy as np
++from astropy.nddata import NDDataRef
++
++def test_all_cases_from_issue():
++    """Test all cases mentioned in the GitHub issue."""
++    
++    print("Testing all cases from the GitHub issue...")
++    
++    array = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
++    mask = np.array([[0, 1, 64], [8, 0, 1], [2, 1, 0]])
++
++    nref_nomask = NDDataRef(array)
++    nref_mask = NDDataRef(array, mask=mask)
++
++    # Test 1: multiply no mask by constant (no mask * no mask)
++    result1 = nref_nomask.multiply(1., handle_mask=np.bitwise_or)
++    assert result1.mask is None, "Test 1 failed: expected None mask"
++
++    # Test 2: multiply no mask by itself (no mask * no mask)
++    result2 = nref_nomask.multiply(nref_nomask, handle_mask=np.bitwise_or)
++    assert result2.mask is None, "Test 2 failed: expected None mask"
++
++    # Test 3: multiply mask by constant (mask * no mask)
++    result3 = nref_mask.multiply(1., handle_mask=np.bitwise_or)
++    assert np.array_equal(result3.mask, mask), "Test 3 failed: mask not preserved"
++
++    # Test 4: multiply mask by itself (mask * mask)
++    result4 = nref_mask.multiply(nref_mask, handle_mask=np.bitwise_or)
++    assert np.array_equal(result4.mask, mask), "Test 4 failed: mask not correct"
++
++    # Test 5: multiply mask by no mask (mask * no mask)
++    result5 = nref_mask.multiply(nref_nomask, handle_mask=np.bitwise_or)
++    assert np.array_equal(result5.mask, mask), "Test 5 failed: mask not preserved"
++
++    # Test commutativity issues from the issue
++    print("\nTesting commutativity...")
++    data = np.arange(4).reshape(2, 2)
++    mask = np.array([[1, 0], [0, 1]])
++    
++    nd1 = NDDataRef(data, mask=mask)
++    nd2 = NDDataRef(data, mask=None)
++    
++    # Both operations should work and give the same result
++    result6 = nd1.multiply(nd2, handle_mask=np.bitwise_or)
++    result7 = nd2.multiply(nd1, handle_mask=np.bitwise_or)
++    
++    assert np.array_equal(result6.mask, result7.mask), "Commutativity failed"
++    
++    # Test with boolean masks
++    print("\nTesting boolean masks...")
++    bool_mask = mask.astype(bool)
++    nd1_bool = NDDataRef(data, mask=bool_mask)
++    nd2_bool = NDDataRef(data, mask=None)
++    
++    result8 = nd1_bool.multiply(nd2_bool, handle_mask=np.bitwise_or)
++    result9 = nd2_bool.multiply(nd1_bool, handle_mask=np.bitwise_or)
++    
++    assert np.array_equal(result8.mask, result9.mask), "Boolean mask commutativity failed"
++    
++    # Test that the output is a numpy bool array, not object
++    assert result8.mask.dtype == bool, "Mask should be bool dtype"
++    assert result9.mask.dtype == bool, "Mask should be bool dtype"
++
++def test_logical_or_default():
++    """Test that the default logical_or still works."""
++    
++    print("\nTesting default logical_or...")
++    
++    array = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
++    mask = np.array([[0, 1, 64], [8, 0, 1], [2, 1, 0]])
++
++    nref_nomask = NDDataRef(array)
++    nref_mask = NDDataRef(array, mask=mask)
++
++    # Test with logical_or (default)
++    result1 = nref_mask.multiply(nref_nomask)
++    assert np.array_equal(result1.mask, mask), "logical_or test failed"
++    
++    result2 = nref_nomask.multiply(nref_mask)
++    assert np.array_equal(result2.mask, mask), "logical_or test failed"
++
++def test_edge_cases():
++    """Test edge cases."""
++    
++    print("\nTesting edge cases...")
++    
++    # Test with all False mask
++    data = np.array([1, 2, 3])
++    nd1 = NDDataRef(data, mask=np.array([False, False, False]))
++    nd2 = NDDataRef(data, mask=None)
++    
++    result = nd1.add(nd2)
++    assert np.array_equal(result.mask, np.array([False, False, False])), "All False mask test failed"
++    
++    # Test with all True mask
++    nd3 = NDDataRef(data, mask=np.array([True, True, True]))
++    result = nd1.add(nd3)
++    assert np.array_equal(result.mask, np.array([True, True, True])), "All True mask test failed"
++    
++    # Test with mixed mask
++    nd4 = NDDataRef(data, mask=np.array([True, False, True]))
++    result = nd1.add(nd4)
++    assert np.array_equal(result.mask, np.array([True, False, True])), "Mixed mask test failed"
++
++if __name__ == "__main__":
++    test_all_cases_from_issue()
++    test_logical_or_default()
++    test_edge_cases()
++    print("\n✅ All comprehensive tests passed!")
+\ No newline at end of file
+diff --git a/test_mask_commutativity.py b/test_mask_commutativity.py
+new file mode 100755
+index 000000000..b45d4273b
+--- /dev/null
++++ b/test_mask_commutativity.py
+@@ -0,0 +1,101 @@
++#!/usr/bin/env python
++"""Test mask propagation commutativity issue from GitHub issue #14995."""
++
++import numpy as np
++from astropy.nddata import NDDataRef
++
++def test_mask_commutativity():
++    """Test that mask propagation is commutative."""
++    
++    # Test case from the issue
++    data = np.arange(4).reshape(2, 2)
++    mask = np.array([[1, 0], [0, 1]])
++    
++    nd1 = NDDataRef(data, mask=mask)
++    nd2 = NDDataRef(data, mask=None)
++    
++    print("Testing commutativity of mask propagation...")
++    
++    # Test 1: nd1 (with mask) * nd2 (without mask)
++    result1 = nd1.multiply(nd2, handle_mask=np.bitwise_or)
++    print(f"nd1 (with mask) * nd2 (without mask): {result1.mask}")
++    
++    # Test 2: nd2 (without mask) * nd1 (with mask)
++    result2 = nd2.multiply(nd1, handle_mask=np.bitwise_or)
++    print(f"nd2 (without mask) * nd1 (with mask): {result2.mask}")
++    
++    # Both should give the same result
++    assert np.array_equal(result1.mask, result2.mask), "Mask propagation should be commutative"
++    
++    # Test with scalar multiplication
++    print("\nTesting scalar multiplication...")
++    result3 = nd1.multiply(1., handle_mask=np.bitwise_or)
++    result4 = nd2.multiply(1., handle_mask=np.bitwise_or)
++    print(f"nd1 (with mask) * 1.0: {result3.mask}")
++    print(f"nd2 (without mask) * 1.0: {result4.mask}")
++    
++    # Test with bitwise_or and logical_or
++    print("\nTesting different handle_mask functions...")
++    
++    # With bitwise_or
++    result5 = nd1.multiply(nd2, handle_mask=np.bitwise_or)
++    print(f"bitwise_or: {result5.mask}")
++    
++    # With logical_or (default)
++    result6 = nd1.multiply(nd2, handle_mask=np.logical_or)
++    print(f"logical_or: {result6.mask}")
++    
++    # Test with boolean masks
++    print("\nTesting with boolean masks...")
++    bool_mask = mask.astype(bool)
++    nd1_bool = NDDataRef(data, mask=bool_mask)
++    nd2_bool = NDDataRef(data, mask=None)
++    
++    result7 = nd1_bool.multiply(nd2_bool, handle_mask=np.bitwise_or)
++    result8 = nd2_bool.multiply(nd1_bool, handle_mask=np.bitwise_or)
++    print(f"bool mask * no mask: {result7.mask}")
++    print(f"no mask * bool mask: {result8.mask}")
++    
++    # Both should give the same result
++    assert np.array_equal(result7.mask, result8.mask), "Mask propagation should be commutative"
++    
++    # Test that mask values are preserved correctly
++    print("\nTesting mask value preservation...")
++    
++    # When one operand has no mask, the result should have the mask of the other
++    result9 = nd1.multiply(nd2, handle_mask=np.logical_or)
++    result10 = nd2.multiply(nd1, handle_mask=np.logical_or)
++    
++    assert np.array_equal(result9.mask, result10.mask), "Mask propagation should be commutative"
++    
++    # The result mask should be the same as nd1's mask (since nd2 has no mask)
++    assert np.array_equal(result9.mask, nd1.mask), "Result mask should match the operand with mask"
++
++def test_edge_cases():
++    """Test edge cases in mask propagation."""
++    
++    # Test with empty masks
++    data = np.array([1, 2, 3])
++    nd1 = NDDataRef(data, mask=np.array([True, False, True]))
++    nd2 = NDDataRef(data, mask=None)
++    
++    result = nd1.add(nd2)
++    expected = np.array([True, False, True])
++    assert np.array_equal(result.mask, expected), "Mask propagation failed"
++    
++    # Test with all True mask
++    nd3 = NDDataRef(data, mask=np.array([True, True, True]))
++    result = nd1.add(nd3)
++    expected = np.array([True, True, True])
++    assert np.array_equal(result.mask, expected), "Mask propagation failed"
++    
++    # Test with all False mask
++    nd4 = NDDataRef(data, mask=np.array([False, False, False]))
++    result = nd1.add(nd4)
++    expected = np.array([True, False, True])
++    assert np.array_equal(result.mask, expected), "Mask propagation failed"
++
++if __name__ == "__main__":
++    test_mask_commutativity()
++    test_edge_cases()
++    print("\n✅ All tests passed!")
+\ No newline at end of file
+diff --git a/test_mask_propagation.py b/test_mask_propagation.py
+new file mode 100755
+index 000000000..c1559cdb8
+--- /dev/null
++++ b/test_mask_propagation.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python
++"""Test to reproduce the mask propagation issue from the GitHub issue."""
++
++import numpy as np
++from astropy.nddata import NDDataRef
++
++def test_mask_propagation():
++    """Test mask propagation when one operand does not have a mask."""
++    
++    array = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
++    mask = np.array([[0, 1, 64], [8, 0, 1], [2, 1, 0]])
++
++    nref_nomask = NDDataRef(array)
++    nref_mask = NDDataRef(array, mask=mask)
++
++    print("Testing mask propagation with bitwise_or...")
++    
++    # Test 1: multiply no mask by constant (no mask * no mask)
++    result1 = nref_nomask.multiply(1., handle_mask=np.bitwise_or)
++    print(f"1. no mask * constant: {result1.mask}")
++    
++    # Test 2: multiply no mask by itself (no mask * no mask)
++    result2 = nref_nomask.multiply(nref_nomask, handle_mask=np.bitwise_or)
++    print(f"2. no mask * no mask: {result2.mask}")
++    
++    # Test 3: multiply mask by constant (mask * no mask)
++    try:
++        result3 = nref_mask.multiply(1., handle_mask=np.bitwise_or)
++        print(f"3. mask * constant: {result3.mask}")
++    except Exception as e:
++        print(f"3. mask * constant FAILED: {e}")
++    
++    # Test 4: multiply mask by itself (mask * mask)
++    result4 = nref_mask.multiply(nref_mask, handle_mask=np.bitwise_or)
++    print(f"4. mask * mask: {result4.mask}")
++    
++    # Test 5: multiply mask by no mask (mask * no mask)
++    try:
++        result5 = nref_mask.multiply(nref_nomask, handle_mask=np.bitwise_or)
++        print(f"5. mask * no mask: {result5.mask}")
++    except Exception as e:
++        print(f"5. mask * no mask FAILED: {e}")
++    
++    # Additional test from the issue
++    print("\nTesting commutativity...")
++    data = np.arange(4).reshape(2, 2)
++    mask = np.array([[1, 0], [0, 1]])
++    
++    nd1 = NDDataRef(data, mask=mask)
++    nd2 = NDDataRef(data, mask=None)
++    
++    try:
++        result6 = nd1.multiply(nd2, handle_mask=np.bitwise_or)
++        print(f"6. nd1 * nd2 (with mask): {result6.mask}")
++    except Exception as e:
++        print(f"6. nd1 * nd2 (with mask) FAILED: {e}")
++    
++    try:
++        result7 = nd2.multiply(nd1, handle_mask=np.bitwise_or)
++        print(f"7. nd2 * nd1 (no mask): {result7.mask}")
++    except Exception as e:
++        print(f"7. nd2 * nd1 (no mask) FAILED: {e}")
++    
++    # Test with boolean masks
++    print("\nTesting with boolean masks...")
++    bool_mask = mask.astype(bool)
++    nd1_bool = NDDataRef(data, mask=bool_mask)
++    nd2_bool = NDDataRef(data, mask=None)
++    
++    result8 = nd1_bool.multiply(nd2_bool, handle_mask=np.bitwise_or)
++    print(f"8. bool mask * no mask: {result8.mask}")
++    
++    result9 = nd2_bool.multiply(nd1_bool, handle_mask=np.bitwise_or)
++    print(f"9. no mask * bool mask: {result9.mask}")
++
++if __name__ == "__main__":
++    test_mask_propagation()
+\ No newline at end of file

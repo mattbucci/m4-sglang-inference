@@ -18,6 +18,13 @@ is how many of them were answered with a call outside the cycle or with the
 end of the turn.
 
     python3 evals/swebench/replay_cycles.py --carried --min-period 1 runs/<cell>
+
+`--repeats K` asks a looser question the proxy does not: where a request ends
+in K turns that each repeat a call the session already made, with the same
+result, in whatever order. A session that prints the same three line ranges in
+changing order is not a cycle of any period and is found this way.
+
+    python3 evals/swebench/replay_cycles.py --repeats 6 runs/<cell>
 """
 from __future__ import annotations
 
@@ -90,6 +97,36 @@ def replay(messages: list[dict], carried: bool = False) -> tuple[list[tuple[int,
     return fires, turn, left
 
 
+def repeat_runs(messages: list[dict], k: int) -> tuple[list[int], int, int]:
+    """(turn of each request that ends in k or more turns repeating an earlier
+    call and result, assistant turns, the longest such run). Turns since the
+    last user message count, as in find_cycle; a turn is compared once its
+    results are in, with durations masked the same way."""
+    results, seen, pending = {}, set(), None
+    hits, turn, run, longest = [], 0, 0, 0
+    for i, m in enumerate(messages):
+        if m["role"] == "assistant":
+            turn += 1
+            pending = m if m.get("tool_calls") else None
+            if pending is None:
+                run = 0
+        elif m["role"] == "tool":
+            results[m.get("tool_call_id")] = proxy.VOLATILE.sub("~", json.dumps(m.get("content"), sort_keys=True))
+            answer = messages[i + 1] if i + 1 < len(messages) else None
+            if pending is None or (answer is not None and answer["role"] == "tool"):
+                continue
+            key = proxy._turn_key(pending, results)
+            run = run + 1 if key in seen else 0
+            seen.add(key)
+            longest = max(longest, run)
+            pending = None
+            if run >= k and (answer is None or answer["role"] == "assistant"):
+                hits.append(turn)
+        else:
+            seen, run, pending = set(), 0, None
+    return hits, turn, longest
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("runs", nargs="+")
@@ -98,8 +135,32 @@ def main():
     ap.add_argument("--min-period", type=int, default=proxy.CYCLE_MIN_PERIOD,
                     help="CYCLE_MIN_PERIOD of the replay (1 also counts one call repeated)")
     ap.add_argument("--laps", type=int, default=proxy.CYCLE_LAPS, help="CYCLE_LAPS of the replay")
+    ap.add_argument("--repeats", type=int, metavar="K",
+                    help="instead: requests that end in K turns each repeating an earlier call and result")
     a = ap.parse_args()
     proxy.CYCLE_MIN_PERIOD, proxy.CYCLE_LAPS = a.min_period, a.laps
+    if a.repeats:
+        print("| Cell | Instance | turns | first at turn | requests | longest run | resolved |")
+        print("|---|---|--:|--:|--:|--:|:-:|")
+        for run in a.runs:
+            run = Path(run)
+            try:
+                scores = aggregate_bakeoff.local_scores(str(run.resolve().relative_to(HERE))) or {}
+            except ValueError:
+                scores = {}
+            sessions = found = 0
+            for d in sorted((run / "sessions").iterdir()) if (run / "sessions").is_dir() else []:
+                files = sorted(d.glob("*.jsonl"))
+                if not files:
+                    continue
+                sessions += 1
+                hits, turns, longest = repeat_runs(messages_of(files[-1]), a.repeats)
+                if hits:
+                    found += 1
+                    verdict = {True: "yes", False: "no"}.get(scores.get(d.name, {}).get("resolved"), "·")
+                    print(f"| `{run.name}` | `{d.name}` | {turns} | {hits[0]} | {len(hits)} | {longest} | {verdict} |")
+            print(f"| `{run.name}` | {found} of {sessions} sessions | | | | | |")
+        return
     fires_head = "requests with the interrupt" if a.carried else "fires"
     print(f"| Cell | Instance | turns | first fire at turn | period | {fires_head} | left the cycle | resolved |")
     print("|---|---|--:|--:|--:|--:|--:|:-:|")

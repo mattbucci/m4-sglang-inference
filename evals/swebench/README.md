@@ -412,7 +412,8 @@ evals/swebench/
 ├── session_stats.py         # what a cell's sessions did: turns, tool calls and what came back, test runs, loops
 ├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions;
 │                            # --carried: the requests it went out on in a cell run with it, and how many
-│                            # the model answered by leaving the cycle
+│                            # the model answered by leaving the cycle; --repeats K: requests ending in
+│                            # K turns that each repeat an earlier call and result, in any order
 ├── probe_cycle_break.py     # samples a served model's next turn inside an archived call cycle: as sent,
 │                            # with an interrupt appended, with the repeated laps taken out; --summarize
 ├── capture_request.py       # stub endpoint that records what a scaffold sends (omp-request-18.12.2.json)

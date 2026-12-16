@@ -92,8 +92,16 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   28 of 32, a quarter of them by ending the turn. One repeated call is harder: 3 of 16 samples
   make it again, 6 a near-copy and 7 a different step, and omp's own interrupt is followed by
   the same call in 31 of 32. Without the MTP draft and the fused kernels the same requests
-  repeat as often (46 of 48), so the cycles are not this rig's decode path. The interrupt has
-  been sampled, not yet run in a cell.
+  repeat as often (46 of 48), so the cycles are not this rig's decode path. In a cell
+  (`evals/swebench/runs/qwen4-omp-cycleint-26inst-2026-12-16/`) the interrupt goes out on 25
+  requests in five sessions and 22 are answered with another call, but Qwen4 is back at the
+  call a turn or two later: one session has a cycle of ten turns or more where seven do without
+  it (12 turns against 952), and 8 sessions still reach the cap against 10, with 11 resolved
+  against 10 (McNemar 3 against 2). The sessions at the cap are not cycles: three read for
+  the whole session without an edit, one opens 13 turns with "I've been stuck in a loop" over
+  the same three reads in changing order, two run near-copies of one script. The interrupt
+  stays opt-in; what does not end is the model with thinking off, not a pattern a proxy can
+  name.
   The cycles
   come with thinking off: the R9700 rig's FP8 build has none in 736 thinking sessions and 19
   in 300 thinking-off ones. On these 26 instances its thinking-off lane has one session in a

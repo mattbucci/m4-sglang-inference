@@ -1,0 +1,15 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..a9e5dfd5d 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -251,6 +251,10 @@ def _print_For(self, expr):
+     def _print_sign(self, func):
+         return '((({0}) > 0) - (({0}) < 0))'.format(self._print(func.args[0]))
+ 
++    def _print_sinc(self, expr):
++        # Note: sinc(x) = sin(x)/x for x != 0, and 1 for x = 0
++        # In C, we express this as sin(x)/x, which has the correct limit at x=0
++        return "sin(%s)/(%s)" % (self._print(expr.args[0]), self._print(expr.args[0]))
+     def indent_code(self, code):
+         """Accepts a string of code or a list of code lines"""
+ 

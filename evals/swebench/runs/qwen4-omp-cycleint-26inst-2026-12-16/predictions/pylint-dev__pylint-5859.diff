@@ -1,0 +1,21 @@
+diff --git a/pylint/checkers/misc.py b/pylint/checkers/misc.py
+index 69149e61..98d5beff 100644
+--- a/pylint/checkers/misc.py
++++ b/pylint/checkers/misc.py
+@@ -120,10 +120,14 @@ class EncodingChecker(BaseChecker):
+         super().open()
+ 
+         notes = "|".join(re.escape(note) for note in self.config.notes)
++        # ``\b`` does not match at the end of a note tag when the tag ends
++        # with punctuation (e.g. "???") because there is no word/non-word
++        # transition. Require the tag to be followed by the end of the string
++        # or by a non-word character instead.
+         if self.config.notes_rgx:
+-            regex_string = rf"#\s*({notes}|{self.config.notes_rgx})\b"
++            regex_string = rf"#\s*({notes}|{self.config.notes_rgx})($|(?!\w))"
+         else:
+-            regex_string = rf"#\s*({notes})\b"
++            regex_string = rf"#\s*({notes})($|(?!\w))"
+ 
+         self._fixme_pattern = re.compile(regex_string, re.I)
+ 

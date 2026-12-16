@@ -1,0 +1,77 @@
+diff --git a/astropy/modeling/separable.py b/astropy/modeling/separable.py
+index a308e2729..75ff1be91 100644
+--- a/astropy/modeling/separable.py
++++ b/astropy/modeling/separable.py
+@@ -102,31 +102,6 @@ def separability_matrix(transform):
+     return separable_matrix
+ 
+ 
+-def _compute_n_outputs(left, right):
+-    """
+-    Compute the number of outputs of two models.
+-
+-    The two models are the left and right model to an operation in
+-    the expression tree of a compound model.
+-
+-    Parameters
+-    ----------
+-    left, right : `astropy.modeling.Model` or ndarray
+-        If input is of an array, it is the output of `coord_matrix`.
+-
+-    """
+-    if isinstance(left, Model):
+-        lnout = left.n_outputs
+-    else:
+-        lnout = left.shape[0]
+-    if isinstance(right, Model):
+-        rnout = right.n_outputs
+-    else:
+-        rnout = right.shape[0]
+-    noutp = lnout + rnout
+-    return noutp
+-
+-
+ def _arith_oper(left, right):
+     """
+     Function corresponding to one of the arithmetic operators
+@@ -231,20 +206,29 @@ def _cstack(left, right):
+         Result from this operation.
+ 
+     """
+-    noutp = _compute_n_outputs(left, right)
+-
+     if isinstance(left, Model):
+-        cleft = _coord_matrix(left, 'left', noutp)
+-    else:
+-        cleft = np.zeros((noutp, left.shape[1]))
+-        cleft[: left.shape[0], : left.shape[1]] = left
++        left = _coord_matrix(left, 'left', left.n_outputs)
+     if isinstance(right, Model):
+-        cright = _coord_matrix(right, 'right', noutp)
+-    else:
+-        cright = np.zeros((noutp, right.shape[1]))
+-        cright[-right.shape[0]:, -right.shape[1]:] = 1
++        right = _coord_matrix(right, 'right', right.n_outputs)
++
++    # The '&' (join) operator assigns the left model the first inputs and the
++    # right model the remaining inputs, with matching outputs.  The coordinate
++    # matrix is therefore a block-diagonal matrix:
++    #
++    #     [[M_L, 0],
++    #      [0, M_R]]
++    #
++    # where M_L has shape (n_l_out, n_l_in) and M_R has shape (n_r_out, n_r_in).
++    n_l_out, n_l_in = left.shape
++    n_r_out, n_r_in = right.shape
++    noutp = n_l_out + n_r_out
++    ninp = n_l_in + n_r_in
++
++    result = np.zeros((noutp, ninp))
++    result[:n_l_out, :n_l_in] = left
++    result[n_l_out:, n_l_in:] = right
+ 
+-    return np.hstack([cleft, cright])
++    return result
+ 
+ 
+ def _cdot(left, right):

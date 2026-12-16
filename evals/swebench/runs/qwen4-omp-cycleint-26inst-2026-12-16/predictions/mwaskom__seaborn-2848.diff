@@ -1,0 +1,21 @@
+diff --git a/seaborn/axisgrid.py b/seaborn/axisgrid.py
+index 8526f44..c8fe6e6 100644
+--- a/seaborn/axisgrid.py
++++ b/seaborn/axisgrid.py
+@@ -1565,10 +1565,13 @@ class PairGrid(Grid):
+         else:
+             hue = data.get(self._hue_var)
+ 
++        # Only set hue-related kwargs if they weren't already provided
+         if "hue" not in kwargs:
+-            kwargs.update({
+-                "hue": hue, "hue_order": self._hue_order, "palette": self._orig_palette,
+-            })
++            kwargs["hue"] = hue
++        if "hue_order" not in kwargs:
++            kwargs["hue_order"] = self._hue_order
++        if "palette" not in kwargs:
++            kwargs["palette"] = self._orig_palette
+         func(x=x, y=y, **kwargs)
+ 
+         self._update_legend_data(ax)
