@@ -25,10 +25,11 @@
 #   OUTPUT_BUDGET    per-completion output cap handed to omp (default: 8192,
 #                    the opencode.json limit.output the archived cells ran with)
 #   THINKING         off (default): the proxy forces enable_thinking=false on
-#                    every request. on: the proxy leaves thinking to the served
-#                    chat template (its other rewrites still apply), omp runs
-#                    with --thinking high and the output budget defaults to
-#                    32000, the sister rigs' policy for their omp lanes
+#                    every request. on (default for PRESET=flint): the proxy
+#                    leaves thinking to the served chat template (its other
+#                    rewrites still apply), omp runs with --thinking high and
+#                    the output budget defaults to 32000, the sister rigs'
+#                    policy for their omp lanes
 #   OMP_THINKING     omp --thinking level (default: off, or high with
 #                    THINKING=on; reasoning_effort is never put on the wire)
 #   INSTANCES        how many SWE-bench Lite instances to run (default: 1)
@@ -41,6 +42,9 @@
 #                    evals/swebench/runs/qwen36-django10914-N3-STABLE-RESOLVED-2026-05-21/perf-investigation.md)
 #   CTX              context length passed to launch.sh (default: 131072)
 #   EXTRA_LAUNCH     extra args to launch.sh (default: long-context recipe)
+#   PRESET=flint     changes the defaults to its lane's: THINKING=on,
+#                    OUTPUT_BUDGET=16384, TIMEOUT=1200, CTX=65536,
+#                    MAX_TOTAL_TOKENS=$CTX, EXTRA_LAUNCH="--chunked-prefill-size 1024"
 #   OUT              output directory for predictions/logs (default: /tmp/swebench-smoke)
 #   PROMPT_EXTRA     text appended to every task prompt (passed to run_rollouts.py
 #                    --prompt-extra); use for model-specific tool-call rules
@@ -90,6 +94,18 @@ activate_venv
 PRESET="${PRESET:-coder-30b}"
 SCAFFOLD="${SCAFFOLD:-omp}"
 MODEL_KEY="${MODEL_KEY:-$PRESET}"
+# Flint's lane: thinking left to the chat template (with it forced off the
+# checkpoint never ends a turn: 0/26, every session at the cap), a 64K context
+# with a pool of the same size, 1024-token prefill chunks, a 16K output budget
+# and a 1200 s session cap. Each is still overridable from the environment.
+if [ "$PRESET" = flint ]; then
+    THINKING="${THINKING:-on}"
+    OUTPUT_BUDGET="${OUTPUT_BUDGET:-16384}"
+    TIMEOUT="${TIMEOUT:-1200}"
+    CTX="${CTX:-65536}"
+    export MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-$CTX}"
+    EXTRA_LAUNCH="${EXTRA_LAUNCH:---chunked-prefill-size 1024}"
+fi
 THINKING="${THINKING:-off}"
 if [ "$THINKING" = on ]; then
     OUTPUT_BUDGET="${OUTPUT_BUDGET:-32000}"

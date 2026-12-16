@@ -49,7 +49,7 @@ chat-completion POST (omp's `--thinking off` puts the same on the wire, so
 under omp it is a guard that every cell is served the same way).
 `THINKING=on` in `smoke.sh` leaves thinking to the served chat template: the
 proxy keeps its other rewrites, omp runs with `--thinking high` and the
-output budget defaults to 32,000 tokens.
+output budget defaults to 32,000 tokens. `PRESET=flint` turns it on.
 
 Which to use is per model:
 
@@ -62,7 +62,8 @@ Which to use is per model:
   whatever the load, which at this host's 80 tok/s does not fit a 900 s cap.
 - **Flint: on.** Its 26-instance cell resolves 11 with thinking on
   (`runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`: `THINKING=on
-  OUTPUT_BUDGET=16384 TIMEOUT=1200` at `CTX=65536`); with thinking forced
+  OUTPUT_BUDGET=16384 TIMEOUT=1200` at `CTX=65536`, the defaults `smoke.sh`
+  takes for `PRESET=flint`); with thinking forced
   off every session of its cell ran to the cap and none resolved. The
   three-instance smoke that changes thinking alone goes from three sessions
   at the cap to two that end on their own
@@ -266,7 +267,7 @@ bash evals/swebench/perinst.sh \
 python evals/swebench/build_envs.py          # no model; one row per instance, exit 1 on a failure
 PRESET=qwen4 TIMEOUT=900 INSTANCE_IDS=scorecard \
     OUT=evals/swebench/runs/<cell> bash evals/swebench/smoke.sh
-#    THINKING=on leaves thinking to the served chat template (default: forced off)
+#    THINKING=on leaves thinking to the served chat template (default: forced off; on for PRESET=flint)
 
 # 5. Score predictions locally (no Docker)
 python evals/swebench/score_local.py \
