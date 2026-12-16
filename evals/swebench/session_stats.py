@@ -27,6 +27,7 @@ and the rollout log:
 
     python3 evals/swebench/session_stats.py runs/<cell> [runs/<cell> ...]
     python3 evals/swebench/session_stats.py runs/<cell> --instances   # one row per session
+    python3 evals/swebench/session_stats.py runs/<cell> --rejected edit   # why a tool's calls were rejected
     python3 evals/swebench/session_stats.py runs/<cell> --json
 """
 from __future__ import annotations
@@ -70,6 +71,17 @@ def result_text(message) -> str:
     return "".join(b.get("text") or "" for b in (message.get("content") or []) if isinstance(b, dict)).strip()
 
 
+def rejection_kind(text: str) -> str:
+    """A rejection's first line without what varies call to call: the quoted
+    input after "got", file names, numbers."""
+    line = (text.splitlines() or [""])[0]
+    line = re.split(r"[;.,]?\s+got\b", line, maxsplit=1, flags=re.I)[0]
+    line = re.sub(r"[\[`'\"]?[\w./-]*\w\.(?:py|pyx|txt|rst|cfg|toml|md|ini)\b(?::[\d-]+)?(?:#\w+)?[\]`'\"]?", "<path>", line)
+    line = re.sub(r"#(?!HASH\b|TAG\b)[0-9A-Z]{3,}\b", "#TAG", line)
+    line = re.sub(r"\d+(?:-\d+)?(?:, \d+(?:-\d+)?)*", "N", line)
+    return line.strip()[:110]
+
+
 def longest_cycle(turns: list[str]) -> tuple[int, int]:
     """(turns, period) of the longest stretch in which every turn's calls equal
     those `period` turns earlier, for the shortest such period up to MAX_PERIOD.
@@ -89,6 +101,7 @@ def session(path: Path) -> dict:
     turns = out = thinking_turns = ctx = tests = commits = 0
     tools, bash, calls = collections.Counter(), collections.Counter(), collections.Counter()
     missing, rejected = collections.Counter(), collections.Counter()
+    kinds = collections.defaultdict(collections.Counter)
     stop, redirects, per_turn = None, 0, []
     for line in path.open(errors="replace"):
         if REDIRECT in line and line.startswith('{"type":"custom_message"'):
@@ -100,7 +113,12 @@ def session(path: Path) -> dict:
         except ValueError:
             continue
         if isinstance(m, dict) and m.get("role") == "toolResult" and m.get("isError"):
-            (missing if NOT_FOUND.match(result_text(m)) else rejected)[m.get("toolName") or "?"] += 1
+            tool, text = m.get("toolName") or "?", result_text(m)
+            if NOT_FOUND.match(text):
+                missing[tool] += 1
+            else:
+                rejected[tool] += 1
+                kinds[tool][rejection_kind(text)] += 1
         if not isinstance(m, dict) or m.get("role") != "assistant":
             continue
         turns += 1
@@ -128,6 +146,7 @@ def session(path: Path) -> dict:
             "tools": dict(tools), "bash": dict(bash), "repeat": max(calls.values(), default=0), "stop": stop,
             "cycle": cycle, "period": period, "redirects": redirects,
             "missing": dict(missing), "rejected": dict(rejected), "commits": commits,
+            "rejections": {tool: dict(c) for tool, c in kinds.items()},
             "first_reply": turns == 1 and not tools}
 
 
@@ -218,6 +237,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--instances", action="store_true", help="one row per session")
+    ap.add_argument("--rejected", nargs="+", metavar="TOOL", default=[],
+                    help="for these tools, the rejected calls grouped by the first line of the reply")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     cells = {r.rstrip("/"): cell(Path(r)) for r in a.runs}
@@ -246,6 +267,13 @@ def main():
                   + ", ".join(f"`{k}` {v} of {t['tools'].get(k, 0)}" for k, v in t["rejected"].items()))
         print(f"sessions that end in their first reply, with no tool call: {t['first_reply']}; on the output "
               f"cap: {t['output_cap']}; that run `git commit`: {t['commit_sessions']}")
+        for tool in a.rejected:
+            kinds = collections.Counter()
+            for s in rows.values():
+                kinds.update(s["rejections"].get(tool, {}))
+            print(f"`{tool}` calls rejected: {sum(kinds.values())} of {t['tools'].get(tool, 0)}")
+            for kind, n in kinds.most_common():
+                print(f"  {n:4d}  {kind}")
         if a.instances:
             print("\n| Instance | env | end | s | turns | out tok | ctx | tests | repeat | cycle (period) |")
             print("|---|:-:|:-:|--:|--:|--:|--:|--:|--:|--:|")

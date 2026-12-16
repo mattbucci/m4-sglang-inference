@@ -128,6 +128,19 @@ try:
     check("a reply at the output cap ends the session as length", sd["end"] == "length" and not sd["first_reply"], sd["end"])
     check("a lone reply with no call is a first-reply end", se["first_reply"] and se["end"] == "own", se)
     check("a session with calls is not", not sa["first_reply"] and not cells["repo__c-3"]["first_reply"])
+    check("a rejection is grouped by its first line, without the quoted input",
+          sd["rejections"] == {"edit": {'input must begin with "[PATH#HASH]"': 1}}, sd["rejections"])
+    check("rejection_kind drops the input, file names and numbers",
+          (st.rejection_kind('line 12: payload line has no preceding hunk header. Got "+ x = 1".\nmore'),
+           st.rejection_kind("File not found: trigsimp.py. Use the write tool to create new files."),
+           st.rejection_kind('input must begin with "[PATH#HASH]" on the first non-blank line; got: "+ y"'),
+           st.rejection_kind("This edit anchors to lines 34-36, 40 of xarray/core/concat.py that "
+                             "[xarray/core/concat.py#BDF1] never displayed (it showed a partial range)"),
+           st.rejection_kind("Edit rejected for docs/ref/settings.txt: hash #9E2F is not from this session."))
+          == ("line N: payload line has no preceding hunk header", "File not found: <path>. Use the write tool to create new files.",
+              'input must begin with "[PATH#HASH]" on the first non-blank line',
+              "This edit anchors to lines N of <path> that <path> never displayed (it showed a partial range)",
+              "Edit rejected for <path>: hash #TAG is not from this session."), "see rejection_kind")
     t = st.totals(cells)
     check("totals of the call outcomes", (t["first_reply"], t["output_cap"], t["commit_sessions"],
                                           sum(t["missing"].values()), t["rejected"]) == (1, 1, 1, 2, {"edit": 1}), t)

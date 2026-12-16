@@ -270,7 +270,7 @@ python evals/swebench/score_local.py \
 # an environment that fails to build exits 2 instead of reporting a score
 
 # 6. Read the cell: what the sessions did, the leak audit, a paired comparison
-python evals/swebench/session_stats.py evals/swebench/runs/<cell> --instances
+python evals/swebench/session_stats.py evals/swebench/runs/<cell> --instances   # --rejected edit: why omp rejected calls
 python evals/swebench/audit_rollouts.py --runs evals/swebench/runs/<cell>
 python evals/swebench/compare_cells.py evals/swebench/runs/<baseline> evals/swebench/runs/<cell>
 
