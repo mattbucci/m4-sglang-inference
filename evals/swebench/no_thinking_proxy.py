@@ -28,7 +28,8 @@ calls that already carry `description` pass through untouched.
 
 CYCLE_INTERRUPT=1 adds an interrupt to a request whose conversation ends in
 the same two to four tool calls made three times over with the same results
-(see the comment at the flag). Off by default.
+(see the comment at the flag); CYCLE_MIN_PERIOD=1 counts one repeated call
+too. Off by default.
 
 Usage:
     python evals/swebench/no_thinking_proxy.py           # listen on 23335, upstream 23334
@@ -90,6 +91,11 @@ SAMPLING_DEFAULTS = json.loads(os.environ.get("SAMPLING_DEFAULTS") or "{}")
 # run with it is a different harness from the sister rigs' cells.
 CYCLE_INTERRUPT = os.environ.get("CYCLE_INTERRUPT", "0") == "1"
 CYCLE_LAPS = int(os.environ.get("CYCLE_LAPS", "3"))
+# CYCLE_MIN_PERIOD=1 also counts one call made over and over. The default leaves that to the
+# scaffold's guard, which fires at five. Sampled on archived Qwen4 sessions
+# (probe_cycle_break.py), an interrupt after three laps ends such a repeat in 13 of 16
+# samples and one after twelve laps, with the scaffold's own already in the context, in none.
+CYCLE_MIN_PERIOD = int(os.environ.get("CYCLE_MIN_PERIOD", "2"))
 CYCLE_MAX_PERIOD = 4
 # What differs between two runs of the same command with the same outcome: a duration
 # (`4 passed in 1.34s`, `Wall time: 1.64 seconds`) and omp's output-artifact number.
@@ -320,11 +326,11 @@ def _turn_key(message: dict, results: dict) -> str | None:
 
 def find_cycle(messages: list) -> tuple[int, int, list] | None:
     """(period, laps, the assistant messages of one lap) when the conversation
-    ends in a cycle: the last `period` assistant turns (2 to CYCLE_MAX_PERIOD,
-    not all the same call) repeated CYCLE_LAPS times or more with identical
-    results (a duration in the output aside). Only turns after the last user
-    or system message count, so an interrupt (the scaffold's or this one)
-    starts the count again."""
+    ends in a cycle: the last `period` assistant turns (CYCLE_MIN_PERIOD to
+    CYCLE_MAX_PERIOD; a lap of two or more is not all the same call) repeated
+    CYCLE_LAPS times or more with identical results (a duration in the output
+    aside). Only turns after the last user or system message count, so an
+    interrupt (the scaffold's or this one) starts the count again."""
     results = {m.get("tool_call_id"): VOLATILE.sub("~", json.dumps(m.get("content"), sort_keys=True))
                for m in messages if isinstance(m, dict) and m.get("role") == "tool"}
     turns = []
@@ -338,9 +344,9 @@ def find_cycle(messages: list) -> tuple[int, int, list] | None:
     turns.reverse()
     keys = [k for k, _ in turns]
     n = len(keys)
-    for period in range(2, CYCLE_MAX_PERIOD + 1):
+    for period in range(max(1, CYCLE_MIN_PERIOD), CYCLE_MAX_PERIOD + 1):
         lap = keys[n - period:]
-        if n < period * CYCLE_LAPS or len(set(lap)) == 1:
+        if n < period * CYCLE_LAPS or (period > 1 and len(set(lap)) == 1):
             continue
         laps = 1
         while n - (laps + 1) * period >= 0 and keys[n - (laps + 1) * period:n - laps * period] == lap:
@@ -357,12 +363,16 @@ def cycle_interrupt_text(period: int, laps: int, lap: list) -> str:
             fn = call.get("function") or {}
             args = str(fn.get("arguments") or "")
             calls.append(f"- `{fn.get('name')}` {args[:200]}{'...' if len(args) > 200 else ''}")
+    if len(calls) == 1:
+        made = f"You made the same tool call {laps} times in a row and got the same result each time:\n"
+        never = "NEVER make this call again this turn: its result will not change. "
+    else:
+        made = f"You made the same {len(calls)} tool calls {laps} times in a row and got the same results each time:\n"
+        never = "NEVER make these calls again this turn: their results will not change. "
     return ("<system-interrupt reason=\"tool_call_cycle_detected\">\n"
-            f"You made the same {period} tool calls {laps} times in a row and got the same results each time:\n"
-            + "\n".join(calls) + "\n\n"
-            "NEVER make these calls again this turn: their results will not change. If your change is "
-            "complete, stop calling tools and say what you changed. Otherwise take a step you have not "
-            "taken: edit the file, run a test, or read code you have not read.\n"
+            + made + "\n".join(calls) + "\n\n" + never +
+            "If your change is complete, stop calling tools and say what you changed. Otherwise take a step "
+            "you have not taken: edit the file, run a test, or read code you have not read.\n"
             "</system-interrupt>")
 
 

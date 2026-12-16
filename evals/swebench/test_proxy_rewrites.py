@@ -24,7 +24,7 @@ def check(name, cond, detail=""):
 
 
 def proxy(**env):
-    for k in ("KEEP_THINKING", "INTENT_LAST", "SAMPLING_DEFAULTS", "CYCLE_INTERRUPT", "CYCLE_LAPS"):
+    for k in ("KEEP_THINKING", "INTENT_LAST", "SAMPLING_DEFAULTS", "CYCLE_INTERRUPT", "CYCLE_LAPS", "CYCLE_MIN_PERIOD"):
         os.environ.pop(k, None)
     os.environ.update(env)
     import no_thinking_proxy
@@ -121,6 +121,16 @@ check("CYCLE_INTERRUPT=1: the forwarded body carries it", out["messages"][-1]["r
 out = json.loads(proxy()._inject_no_thinking(json.dumps({"messages": loop}).encode()))
 check("default: the conversation is forwarded as sent", out["messages"] == loop)
 check("CYCLE_LAPS raises the bar", proxy(CYCLE_INTERRUPT="1", CYCLE_LAPS="4").find_cycle(loop) is None)
+p1 = proxy(CYCLE_INTERRUPT="1", CYCLE_MIN_PERIOD="1")
+found = p1.find_cycle(same)
+check("CYCLE_MIN_PERIOD=1: one call repeated is a cycle of period 1", found and found[:2] == (1, 8), found and found[:2])
+check("two repeats of one call are not", p1.find_cycle(conversation(diff(1), diff(2))) is None)
+check("one call whose result changes is not",
+      p1.find_cycle(conversation(sed(1, "x = 1"), sed(2, "x = 2"), sed(3, "x = 3"))) is None)
+check("a two-call cycle is still found as period 2", (p1.find_cycle(loop) or (0, 0))[:2] == (2, 3))
+text = p1.cycle_interrupt_text(*found)
+check("the interrupt names the one call", "the same tool call 8 times" in text and "NEVER make this call again" in text, text[:160])
+check("and the plural for a longer lap", "the same 2 tool calls 3 times" in p1.cycle_interrupt_text(*p1.find_cycle(loop)))
 
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:
