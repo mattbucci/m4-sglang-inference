@@ -1,4 +1,17 @@
-# qwen4, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 8/26 resolved, 19/26 non-empty, 10 at the cap
+# qwen4, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 10/26 resolved, 19/26 non-empty, 10 at the cap
+
+> **Rescored 2026-12-16.** Three instances were scored again after two host defects in the local scorer
+> were fixed (issue #64): httpbin.org answered the requests test suite with HTTP 429, and the editable
+> install kept pylint from registering its checkers, so the dataset's own patch failed all three.
+> `scores.jsonl` holds the new rows, `scores.before-host-fixes.jsonl` the old ones. The cell resolves
+> **10/26** (8 before). The counts, comparisons and per-instance verdicts below are from before
+> the rescoring.
+>
+> | Instance | Before | Now |
+> |---|---|---|
+> | `psf__requests-1963` | fail-to-pass 6/7, pass-to-pass 110/112 | resolved |
+> | `psf__requests-2148` | fail-to-pass 9/10, pass-to-pass 118/118 | resolved |
+> | `pylint-dev__pylint-6506` | fail-to-pass 0/2, pass-to-pass 5/6 | fail-to-pass 0/2, pass-to-pass 6/6 |
 
 The scorecard's 26 instances on the production preset `qwen4` (`mlx-community/Qwen4-35B-A3B-4bit`, MTP head
 drafting, context 131072): `PRESET=qwen4 MODEL_KEY=qwen4 TIMEOUT=900 INSTANCE_IDS=scorecard bash

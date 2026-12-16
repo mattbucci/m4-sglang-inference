@@ -5,29 +5,34 @@ The 26-instance sealed cells behind the README chart. Cell summaries:
 
 ![SWE-bench Lite, 26 sealed instances per cell](../benchmarks/bakeoff_swebench_lite.png)
 
-**`qwen36` resolves 9 of 26 sealed instances in 113 minutes**, the most per hour on this rig.
-Inkling-2-Mini resolves 12 in 441 minutes, Flint 11 in 372, stock Qwen3.8-27B 9 in 476, the
-production `qwen4` 8 in 242. Two cells of 26 sampled sessions differ by chance: a gap of two or three instances is
+**`qwen36` resolves 10 of 26 sealed instances in 113 minutes**, the most per hour on this rig.
+Inkling-2-Mini resolves 14 in 441 minutes, Flint 12 in 372, stock Qwen3.8-27B 11 in 476, the
+production `qwen4` 10 in 242. Two cells of 26 sampled sessions differ by chance: a gap of two or three instances is
 not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a pair).
 
 - **What a resolved count is:** `evals/swebench/score_local.py` runs the gold tests in the
-  session's own environment. On the two exports the 3090 rig scored in Docker it gives Docker's
-  verdict on all 52 instances (7/26 for the `qwen4` cell, 9/26 for a qwen36 export), so a local
-  count reads as a Docker count would; Docker stays the official harness. A pass-to-pass test
-  that fails on this host with no patch applied is not charged to a patch, and a patch that
-  breaks the install is scored on the environment built without it.
+  session's own environment. Its own check is the dataset's patches, and it resolves all 26
+  (`score_local.py --gold`, `evals/swebench/runs/gold-26inst-2026-12-15/`). On the two exports
+  the 3090 rig scored in Docker it gives Docker's verdict on 50 of 52 instances
+  (`aggregate_bakeoff.py --docker`); the two are `requests-1963` and `requests-2148` of the
+  `qwen4` export, local 9/26 against Docker's 7/26. The requests tests call httpbin.org, which
+  answers a test run from this host with HTTP 429, so the dataset's own patch failed them too;
+  the scorer serves an httpbin of its own and both Qwen4 patches pass every fail-to-pass test
+  against it. Docker stays the official harness. A pass-to-pass test that fails on this host
+  with no patch applied is not charged to a patch, and a patch that breaks the install is
+  scored on the environment built without it.
 - **The Docker 9/26 = 34.6 %** ([`exports/qwen36-docker-summary.json`](../evals/swebench/exports/qwen36-docker-summary.json))
   belongs to qwen36 sessions from before the harness was sealed: six of its nine resolving
   patches come from runs whose session logs were not kept, and the other three were written
-  again byte for byte by audited sessions. The sealed cells give the same level: 9/26 and
-  10/26 under omp (with every test environment and with five), 8/26 under opencode.
+  again byte for byte by audited sessions. The sealed cells give the same level: 10/26 and
+  12/26 under omp (with every test environment and with five), 9/26 under opencode.
 - **Patch engagement 26/26** for qwen36 on both scaffolds: a non-empty patch on every instance,
   25 of them on the same file under omp and opencode.
 - **Harness:** one scaffold lane, omp (oh-my-pi) 18.12.2, the 3090's pin; the 3090's
   scaffold bake-off puts every opencode / pi-family pair within noise (McNemar ties on 300
-  isolated instances), so harness variants are not a lever. The qwen36 cells agree: 10/26 in
+  isolated instances), so harness variants are not a lever. The qwen36 cells agree: 12/26 in
   81 min under omp (`evals/swebench/runs/qwen36-omp-final-26inst-2026-11-12/`, served decode
-  72 tok/s pooled over 1124 turns) against 8/26 in 87 min under opencode. opencode stays
+  72 tok/s pooled over 1124 turns) against 9/26 in 87 min under opencode. opencode stays
   selectable (`SCAFFOLD=opencode`) to reproduce the archived cells, which ran on it.
 - **Sealed harness:** web tools off, an ancestor-only checkout (no branch, tag or commit past the
   base commit; the tags on its own history stay, so a package versioned from `git describe`
@@ -38,11 +43,12 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   archive for each channel, and a resolved instance from a session that got an answer back does
   not count: three were rolled out again under the copy seal (Qwen4's `pylint-5859` session wrote
   the same patch byte for byte and resolves; the Inkling LoopCD `flask-4045` and Qwen3.8
-  `sympy-11400` sessions do not), and six are left out of their cells. One of the six read the
+  `sympy-11400` sessions do not), and seven are left out of their cells. One of the seven read the
   upstream fix from git history (`pytest-11148`, opencode qwen36, before the checkout was
   ancestor-only); the others read it from a second copy before the copy seal: `sphinx-10325` from
   a sibling checkout (opencode Qwen3.8), and in the Inkling cells `matplotlib-18869` from the
-  host's installed matplotlib and two `astropy` instances from other trees. CI runs the cross
+  host's installed matplotlib, `requests-2148` from the serving environment's installed requests
+  and two `astropy` instances from other trees. CI runs the cross
   check (`aggregate_bakeoff.py --audit`).
 - **Environments:** a session gets the repository's pinned dependencies in an environment of
   its own, so the model can run tests between edits, and all 26 build on this host
@@ -52,16 +58,16 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   eight specs did not build (a GNU-only `sed -i` in their setup, clang's current default
   errors, Python 3.6 pins). Those cells are comparable with each other. The
   environments change what a session does, not the count. Qwen4 with none, 18 and all 26 built
-  resolves 7, 9 and 8 of 26 on the same command, and sessions running a test runner go from 8
+  resolves 9, 11 and 10 of 26 on the same command, and sessions running a test runner go from 8
   to 21 (`evals/swebench/runs/qwen4-omp-allenvs-26inst-2026-12-15/`). qwen36 with 5 and all 26
-  built resolves 10 and 9: every session runs tests where 9 did (190 runs against 56), and three
+  built resolves 12 and 10: every session runs tests where 9 did (190 runs against 56), and three
   keep testing until the cap where none did
-  (`evals/swebench/runs/qwen36-omp-allenvs-26inst-2026-12-15/`). nemotron-30b resolves 3 and 2. One instance shows what a test
+  (`evals/swebench/runs/qwen36-omp-allenvs-26inst-2026-12-15/`). nemotron-30b resolves 3 and 3. One instance shows what a test
   loop is worth, `astropy-12907`: without an environment a 2 KB patch that fails both target
   tests, with one the upstream one-line change in 275 s. The scorer builds all 26 either way.
 - **Dense 27B comparators on the same 26 instances, sealed, 1800 s cap:** stock Qwen3.8-27B
-  resolves 9/26 under omp (24 non-empty) and 9/26 under opencode (22); the
-  Qwopus3.8-27B-Coder-Flash build 8/26 on both (23 non-empty). The two builds trade instances
+  resolves 11/26 under omp (24 non-empty) and 11/26 under opencode (22); the
+  Qwopus3.8-27B-Coder-Flash build 9/26 and 10/26 (23 non-empty). The two builds trade instances
   and neither leads; each cell takes 6 to 10 h where qwen36's takes under 2 h, at 13 against
   57 tok/s decode
   (`evals/swebench/runs/{qwen38-27b-26inst-omp-2026-11-13,qwopus38-coder-flash-26inst-omp-2026-11-30}/`,
@@ -82,7 +88,7 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   `evals/swebench/probe_cycle_break.py` is the check of whether Qwen4 heeds one. The cycles
   come with thinking off: the R9700 rig's FP8 build has none in 736 thinking sessions and 19
   in 300 thinking-off ones. On these 26 instances its thinking-off lane has one session in a
-  cycle and resolves 11, against seven sessions and 8 here (paired on the instance 7 against
+  cycle and resolves 11, against seven sessions and 10 here (paired on the instance 7 against
   1, McNemar p = 0.07), so this rig's 4-bit build gets into a cycle more often than FP8 does;
   the probe samples any server on the same cut conversations (`--base-url`).
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
@@ -99,7 +105,7 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   `truncate_history_thinking: false`, so their handoffs keep the agent prompt up to its
   generation tail (`scripts/eval/test_preserve_thinking_templates_unit.py`).
 - **Calibration:** the engagement-to-resolve gap is the model characterization. qwen36
-  writes a patch on every instance and 9 of the 26 pass the gold tests: the rest look right
+  writes a patch on every instance and 10 of the 26 pass the gold tests: the rest look right
   (correct file, valid syntax, usually no regressions) and miss the semantic intent. Its own
   test runs do not close the gap: `astropy-6938` runs the existing tests seven times, all
   passing, on a one-line patch that changes nothing. Trust it for first-pass exploration;
@@ -111,13 +117,13 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
 
 | Rank | Preset | Why | Agentic verdict |
 |:----:|--------|-----|-----------------|
-| **1** | **`qwen36`** (Qwen3.6-35B-A3B-4bit) | The most resolved per hour: every session writes a patch, 23 of 26 end on their own, median 96 s. MoE 3B-active decode speed is what makes the loop cheap. Use with [`no_thinking_proxy`](../evals/swebench/no_thinking_proxy.py). | 26/26 non-empty; **9/26 in 113 min** (10/26 in 81 min with five test environments) |
-| 2 | `inkling2` (Inkling-2-Mini, DSpark) | The most resolved, at four times the wall: looped MoE on native caches, 441 min at an 1800 s cap (9 sessions at the cap). DSpark keeps 2.26 tokens per forward under sampled decoding, and the native prefix cache serves 1,149 of 1,177 turns. Thinking runs at its default effort (`enable_thinking` does not switch it). Its sessions go looking for the answer: four resolving instances across its three cells came from a second copy and are not counted. The R9700 scores it 179/300 on the full Lite set, level with Qwen3.8-27B. | 19/26 non-empty; 12/26 in 441 min (LoopCD 10/26, LoopCD-Hidden 12/26) |
-| 3 | `flint` (Recursive Flint 40B-A2.5B oQ8e), thinking on | Resolves the nine qwen36 resolves and two more, in three times the wall: every turn reasons first (575 output tokens a turn, 86 % of them reasoning), 15 of 26 sessions end on their own and 10 reach the 1200 s cap at 64K. Runs with `THINKING=on` (the `smoke.sh` default for the preset): with thinking forced off the same checkpoint never ends a turn (5/26 non-empty, 0/26, every session at the cap). 62 of 111 `edit` calls miss omp's hashline format and are retried. | 21/26 non-empty; 11/26 in 372 min |
-| 4 | `qwen36-27b` + stock Qwen3.8-27B or Qwopus3.8-27B-Coder-Flash | Dense DeltaNet 27B at 13 tok/s: resolves as many as qwen36 within noise, in three to four times the wall, with 11 of 26 sessions at the 30-minute cap. The coding fine-tune and its base trade instances rather than one dominating. | stock: 9/26 in 476 min (omp), 9/26 (opencode); Qwopus: 8/26 on both |
-| 5 | `qwen4` (Qwen4-35B-A3B-4bit, MTP head) | The production model decodes at 66 tok/s flat to 113K but cycles between tool calls where qwen36 ends its turn: 7 of 26 sessions in a cycle, 10 at the 900 s cap, 3,262 turns against qwen36's 1,328. Test environments do not move the count: 7, 9 and 8 of 26 with none, 18 and all 26 built. | 19/26 non-empty; 8/26 in 242 min (without environments 7/26, **Docker 7/26**) |
-| 6 | `coder-30b` (Qwen3-Coder-30B-A3B-DWQ) | Best static HumanEval (95) and decode speed; use for direct chat-completion codegen. Under omp it writes 25/26 patches (24 on the file qwen36 patches) and four resolve; under opencode the loop gives up after one `glob`. | 25/26 non-empty; 4/26 in 147 min |
-| 7 | `nemotron-30b`, `qwen3-moe` | Fast decode, poor fit to omp's tools. `nemotron-30b` names a tool omp does not have in 1,097 of 2,505 calls (`str_replace_editor`, none carried out; `submit`, 734 times in one session), edits through bash, and ends seven sessions in a first reply with no tool call: 18/26 non-empty with the intent field moved last (the cell default), 10/26 without. `qwen3-moe` fails omp's hashline edit format on 113 of 247 edit calls and then ends the session: 11/26 non-empty patches. | 2/26 and 1/26 |
+| **1** | **`qwen36`** (Qwen3.6-35B-A3B-4bit) | The most resolved per hour: every session writes a patch, 23 of 26 end on their own, median 96 s. MoE 3B-active decode speed is what makes the loop cheap. Use with [`no_thinking_proxy`](../evals/swebench/no_thinking_proxy.py). | 26/26 non-empty; **10/26 in 113 min** (12/26 in 81 min with five test environments) |
+| 2 | `inkling2` (Inkling-2-Mini, DSpark) | The most resolved, at four times the wall: looped MoE on native caches, 441 min at an 1800 s cap (9 sessions at the cap). DSpark keeps 2.26 tokens per forward under sampled decoding, and the native prefix cache serves 1,149 of 1,177 turns. Thinking runs at its default effort (`enable_thinking` does not switch it). Its sessions go looking for the answer: five resolving instances across its three cells came from a second copy and are not counted. The R9700 scores it 179/300 on the full Lite set, level with Qwen3.8-27B. | 19/26 non-empty; 14/26 in 441 min (LoopCD 12/26, LoopCD-Hidden 13/26) |
+| 3 | `flint` (Recursive Flint 40B-A2.5B oQ8e), thinking on | Resolves nine of the ten qwen36 resolves and three more, in three times the wall: every turn reasons first (575 output tokens a turn, 86 % of them reasoning), 15 of 26 sessions end on their own and 10 reach the 1200 s cap at 64K. Runs with `THINKING=on` (the `smoke.sh` default for the preset): with thinking forced off the same checkpoint never ends a turn (5/26 non-empty, 0/26, every session at the cap). 62 of 111 `edit` calls miss omp's hashline format and are retried. | 21/26 non-empty; 12/26 in 372 min |
+| 4 | `qwen36-27b` + stock Qwen3.8-27B or Qwopus3.8-27B-Coder-Flash | Dense DeltaNet 27B at 13 tok/s: resolves as many as qwen36 within noise, in three to four times the wall, with 11 of 26 sessions at the 30-minute cap. The coding fine-tune and its base trade instances rather than one dominating. | stock: 11/26 in 476 min (omp), 11/26 (opencode); Qwopus: 9/26 (omp), 10/26 (opencode) |
+| 5 | `qwen4` (Qwen4-35B-A3B-4bit, MTP head) | The production model decodes at 66 tok/s flat to 113K but cycles between tool calls where qwen36 ends its turn: 7 of 26 sessions in a cycle, 10 at the 900 s cap, 3,262 turns against qwen36's 1,328. Test environments do not move the count: 9, 11 and 10 of 26 with none, 18 and all 26 built. | 19/26 non-empty; 10/26 in 242 min (without environments 9/26, **Docker 7/26**: the two requests instances) |
+| 6 | `coder-30b` (Qwen3-Coder-30B-A3B-DWQ) | Best static HumanEval (95) and decode speed; use for direct chat-completion codegen. Under omp it writes 25/26 patches (24 on the file qwen36 patches) and five resolve; under opencode the loop gives up after one `glob`. | 25/26 non-empty; 5/26 in 147 min |
+| 7 | `nemotron-30b`, `qwen3-moe` | Fast decode, poor fit to omp's tools. `nemotron-30b` names a tool omp does not have in 1,097 of 2,505 calls (`str_replace_editor`, none carried out; `submit`, 734 times in one session), edits through bash, and ends seven sessions in a first reply with no tool call: 18/26 non-empty with the intent field moved last (the cell default), 10/26 without. `qwen3-moe` fails omp's hashline edit format on 113 of 247 edit calls and then ends the session: 11/26 non-empty patches. | 3/26 and 1/26 |
 | 8 | `qwen35` (Qwen3.5-27B-4bit) | Capability-equivalent to qwen36 at ~15× the wall time on a 3-instance smoke: same patches where qwen36 succeeds, same misses where it fails. | 1/3, no cell |
 | 9 | `gemma4-31b`, `gemma4` | Top MMLU (92). Both pass their gates on patch 042 (32K, radix cache on); no omp cell on this rig. | no cell |
 

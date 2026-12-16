@@ -60,7 +60,7 @@ Which to use is per model:
   thinking sessions 60 % longer (1,009 s against 632 s) and 82 against 53 of
   them ended by the wall. A thinking session there writes 57K to 72K tokens
   whatever the load, which at this host's 80 tok/s does not fit a 900 s cap.
-- **Flint: on.** Its 26-instance cell resolves 11 with thinking on
+- **Flint: on.** Its 26-instance cell resolves 12 with thinking on
   (`runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`: `THINKING=on
   OUTPUT_BUDGET=16384 TIMEOUT=1200` at `CTX=65536`, the defaults `smoke.sh`
   takes for `PRESET=flint`); with thinking forced
@@ -192,24 +192,24 @@ or this table no longer matches the runs):
 <!-- cells:begin -->
 | Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
 |---|:-:|:-:|:-:|:-:|--:|---|
-| qwen36, omp, test environments | 26/26 | 26/26 | 9/26 | · | 113 min | `runs/qwen36-omp-allenvs-26inst-2026-12-15` |
-| qwen36, omp | · | 26/26 | 10/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
-| coder-30b, omp | · | 25/26 | 4/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
-| Qwen3.8-27B, omp | · | 24/26 | 9/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
+| qwen36, omp, test environments | 26/26 | 26/26 | 10/26 | · | 113 min | `runs/qwen36-omp-allenvs-26inst-2026-12-15` |
+| qwen36, omp | · | 26/26 | 12/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
+| coder-30b, omp | · | 25/26 | 5/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
+| Qwen3.8-27B, omp | · | 24/26 | 11/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
 | qwen3-moe, omp | · | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
-| nemotron-30b, omp, test environments | 26/26 | 18/26 | 2/26 | · | 119 min | `runs/nemotron-30b-omp-allenvs-26inst-2026-12-15` |
-| qwen36, opencode | · | 26/26 | 8/26 (1 read the fix, not counted) | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
+| nemotron-30b, omp, test environments | 26/26 | 18/26 | 3/26 | · | 119 min | `runs/nemotron-30b-omp-allenvs-26inst-2026-12-15` |
+| qwen36, opencode | · | 26/26 | 9/26 (1 read the fix, not counted) | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
 | qwen36, opencode, before the seal (Docker-scored export) | · | 21/26 | 9/26 | 9/26 | · | `exports/qwen36-predictions.jsonl` |
-| Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | 8/26 | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
-| Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 8/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
-| Qwen3.8-27B, opencode | · | 22/26 | 9/26 (1 read the fix, not counted) | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
+| Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | 10/26 | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |
+| Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 9/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
+| Qwen3.8-27B, opencode | · | 22/26 | 11/26 (1 read the fix, not counted) | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
 | Flint oQ8e, omp bash-only | · | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
-| Inkling-2-Mini, omp | · | 19/26 | 12/26 (1 read the fix, not counted) | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD, omp | · | 20/26 | 10/26 (1 rerun sealed) (1 read the fix, not counted) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
-| Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 12/26 (2 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
-| Qwen4-35B-A3B, omp | · | 21/26 | 7/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
-| Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 8/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
-| Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 11/26 | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
+| Inkling-2-Mini, omp | · | 19/26 | 14/26 (1 read the fix, not counted) | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD, omp | · | 20/26 | 12/26 (1 rerun sealed) (1 read the fix, not counted) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
+| Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 13/26 (3 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
+| Qwen4-35B-A3B, omp | · | 21/26 | 9/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
+| Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 10/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
+| Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 12/26 | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
 <!-- cells:end -->
 
 How to read it:
@@ -225,8 +225,12 @@ How to read it:
   applying it, as the official harness does, and rewrites
   `tox --current-env` to tox 4's `--runner current-env` with `-rA` (sphinx).
   Every cell is scored by the current scorer (`rescore/` in a run that
-  predates it). On the two exports that have a Docker score it gives Docker's
-  verdict on all 52 instances. Docker stays the official harness: the
+  predates it). `score_local.py --gold` scores the dataset's own patches,
+  the scorer's own check: all 26 resolve (`runs/gold-26inst-2026-12-15/`).
+  On the two exports that have a Docker score it gives Docker's verdict on
+  50 of 52 instances (`aggregate_bakeoff.py --docker`); the two are the
+  requests instances of the `qwen4` export, whose tests call httpbin.org
+  (see Environments). Docker stays the official harness: the
   interpreter and platform differ from its images, so a pass-to-pass test
   that fails here with no patch applied is not charged to a patch, and a
   patch that breaks the install is scored on the environment built without it.
@@ -275,6 +279,7 @@ python evals/swebench/score_local.py \
     --out evals/swebench/runs/<cell>/scores.jsonl
 # mirrors and venvs live under ~/.cache/m4-swebench (macOS empties old files in /tmp);
 # an environment that fails to build exits 2 instead of reporting a score
+python evals/swebench/score_local.py --gold --out <dir>/scores.jsonl   # the dataset's own patches: 26/26, or the host is in the way
 
 # 6. Read the cell: what the sessions did, the leak audit, a paired comparison
 python evals/swebench/session_stats.py evals/swebench/runs/<cell> --instances   # --rejected edit: why omp rejected calls
@@ -364,6 +369,18 @@ instances build (`build_envs.py`):
   1.2.12 from redefining it against the SDK. matplotlib links Homebrew's
   FreeType (`MPLSETUPCFG`, `system_freetype`) in place of the 2.6.1 it
   bundles. A session inherits both, so an extension it rebuilds compiles.
+- **Editable install.** A checkout with no `pyproject.toml` is installed
+  with `PIP_CONFIG_SETTINGS=editable_mode=compat`, a path entry for the
+  checkout, which is what the `setup.py develop` of the Docker images' pip
+  made. A current pip builds an editable wheel instead and setuptools gives
+  a flat layout an import hook with no path entry; pylint maps its checker
+  files to modules through `sys.path`, registers none under the hook, and
+  every test of `pylint-6506` fails for any patch.
+- **httpbin.** The requests test suite gets `HTTPBIN_URL` for an httpbin
+  served on a loopback port (`eval_env.LocalHttpbin`, started on the first
+  requests instance), in the session and in the scorer. httpbin.org answers
+  a test run from this host with HTTP 429, and a sealed session cannot reach
+  it at all.
 - **Starting point.** After the install, tracked files the setup edited
   (`pyproject.toml`, `setup.py`, `tox.ini`) are committed and untracked
   files the build left go to `.git/info/exclude`, as the Docker image

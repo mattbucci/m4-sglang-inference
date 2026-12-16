@@ -1,4 +1,16 @@
-# nemotron-30b, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 2/26 resolved, 18/26 non-empty, 7 sessions end in their first reply
+# nemotron-30b, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 3/26 resolved, 18/26 non-empty, 7 sessions end in their first reply
+
+> **Rescored 2026-12-16.** Three instances were scored again after two host defects in the local scorer
+> were fixed (issue #64): httpbin.org answered the requests test suite with HTTP 429, and the editable
+> install kept pylint from registering its checkers, so the dataset's own patch failed all three.
+> `scores.jsonl` holds the new rows, `scores.before-host-fixes.jsonl` the old ones. The cell resolves
+> **3/26** (2 before). The counts, comparisons and per-instance verdicts below are from before
+> the rescoring.
+>
+> | Instance | Before | Now |
+> |---|---|---|
+> | `psf__requests-1963` | fail-to-pass 6/7, pass-to-pass 110/112 | resolved |
+> | `pylint-dev__pylint-6506` | fail-to-pass 0/2, pass-to-pass 0/6 | fail-to-pass 0/2, pass-to-pass 6/6 |
 
 The scorecard's 26 instances on the preset `nemotron-30b`: `PRESET=nemotron-30b MODEL_KEY=nemotron-30b
 TIMEOUT=900 INSTANCE_IDS=scorecard bash evals/swebench/smoke.sh`, omp 18.12.2, thinking off, the intent

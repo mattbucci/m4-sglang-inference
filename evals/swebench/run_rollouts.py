@@ -631,6 +631,9 @@ def main():
                 pass
 
     empty_streak = 0
+    import atexit
+    httpbin = eval_env.LocalHttpbin()
+    atexit.register(httpbin.stop)
     with predictions_path.open("a") as fp:
         for i, row in enumerate(ds):
             iid = row["instance_id"]
@@ -757,6 +760,9 @@ def main():
                         out / "sandbox" / f"{iid}.sb", instance_id=iid, checkout=inst_dir,
                         workdir=workdir, venv=venv, venvdir=args.venvdir, keep=keep)
                 extra_env = eval_env.session_env(venv) if venv else {}
+                if venv:
+                    # The requests test suite reaches an httpbin on this host, inside the seal.
+                    extra_env.update(httpbin.env(row["repo"]))
                 # The session's own clock: checkout and environment build (up to four
                 # minutes for a Python 3.6 astropy under Rosetta) are counted apart.
                 t_session = time.time()

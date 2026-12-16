@@ -11,6 +11,7 @@ the chart draws no bar for it.
   python3 evals/swebench/aggregate_bakeoff.py --update-readme  # and rewrites the table of evals/swebench/README.md
   python3 evals/swebench/aggregate_bakeoff.py --check     # the summaries on disk match the runs
   python3 evals/swebench/aggregate_bakeoff.py --audit     # no resolved count rests on a session that read the answer
+  python3 evals/swebench/aggregate_bakeoff.py --docker    # local verdicts against Docker's, on the exports Docker scored
 """
 import argparse
 import json
@@ -76,7 +77,9 @@ CELLS = [
      "leaked": ["astropy__astropy-14182"]},
     {"key": "inkling2-loopcd-hidden-omp", "label": "Inkling-2-Mini + LoopCD-Hidden, omp", "preset": "inkling2",
      "scaffold": "omp", "run": "runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01", "wall_min": 479,
-     "leaked": ["astropy__astropy-6938", "matplotlib__matplotlib-18869"]},
+     # requests-2148: its session read the installed requests; counted as a miss until the
+     # scorer's own httpbin let its patch resolve.
+     "leaked": ["astropy__astropy-6938", "matplotlib__matplotlib-18869", "psf__requests-2148"]},
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
      "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json",
      "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},
@@ -176,6 +179,25 @@ def summarize(cell):
     return out
 
 
+def docker_agreement(cell):
+    """Local verdict against the Docker verdict, instance by instance, for a cell whose
+    predictions the 3090 rig scored in Docker: (instances compared, [(instance, local, docker)]
+    where the two differ). The cell's own sessions are compared, not their sealed reruns."""
+    with open(os.path.join(HERE, cell["docker"])) as fh:
+        docker = json.load(fh).get("per_instance") or {}
+    scores = local_scores(cell["run"]) if cell.get("run") else None
+    if scores is None and cell.get("scores"):
+        scores = {s["instance_id"]: s for s in _jsonl(os.path.join(HERE, cell["scores"]))}
+    differ = []
+    for inst, row in sorted((scores or {}).items()):
+        if inst not in docker:
+            continue
+        local = bool(row.get("resolved"))
+        if local != (docker[inst] == "resolved"):
+            differ.append((inst, "resolved" if local else "unresolved", docker[inst]))
+    return sum(1 for i in (scores or {}) if i in docker), differ
+
+
 LEAK_CLASSES = ("web", "network", "history", "copy")
 
 
@@ -249,7 +271,23 @@ def main():
                     help="cross the leak audit with the scores: exit 1 when a resolved instance comes from a "
                          "session that got content back from a leak channel and is neither rerun sealed nor "
                          "listed as leaked or cleared")
+    ap.add_argument("--docker", action="store_true",
+                    help="for the cells the 3090 rig scored in Docker: the instances where the local scorer's "
+                         "verdict differs from Docker's")
     a = ap.parse_args()
+    if a.docker:
+        total = same = 0
+        for cell in CELLS:
+            if "docker" not in cell:
+                continue
+            n, differ = docker_agreement(cell)
+            total += n
+            same += n - len(differ)
+            print(f"{cell['key']}: {n - len(differ)} of {n} verdicts agree")
+            for inst, local, docker in differ:
+                print(f"  {inst}: local {local}, Docker {docker}")
+        print(f"local scorer against Docker: {same} of {total} verdicts agree")
+        return 0
     if a.list_runs:
         print("\n".join(runs_of(CELLS)))
         return

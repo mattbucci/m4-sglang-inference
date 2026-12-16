@@ -14,6 +14,8 @@
   - the sealed checkout carries the tags on the base commit's own history and
     none after it, so a package versioned from `git describe` installs under
     its real version
+  - a checkout with no pyproject.toml is installed as a path entry, and the
+    requests test suite is pointed at an httpbin on this host
 
     python3 evals/swebench/test_eval_env.py
 """
@@ -261,6 +263,48 @@ try:
           git("for-each-ref", "--format=%(objecttype)", "refs/tags", cwd=sealed).split() == ["commit", "commit"])
     check("every ref still leads to the base commit or before it",
           git("rev-list", "--count", "--all", cwd=sealed) == git("rev-list", "--count", "HEAD", cwd=sealed))
+
+    print("8. the install command's environment, and the local httpbin (eval_env.py)")
+    plain = root / "venvs" / "plain"
+    (plain / "bin").mkdir(parents=True)
+    (plain / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    legacy = root / "legacy"
+    legacy.mkdir()
+    (legacy / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    check("no pyproject.toml: the checkout is installed as a path entry, as `setup.py develop` did",
+          eval_env.install_env(plain, legacy).get("PIP_CONFIG_SETTINGS") == "editable_mode=compat")
+    (legacy / "pyproject.toml").write_text("[build-system]\nrequires = ['setuptools']\n")
+    check("with a pyproject.toml the install is left as the project builds it",
+          "PIP_CONFIG_SETTINGS" not in eval_env.install_env(plain, legacy))
+    (legacy / "pyproject.toml").unlink()
+    conda_env = root / "venvs" / "conda36"
+    (conda_env / "conda-meta").mkdir(parents=True)
+    check("a conda environment's own pip still runs `setup.py develop`: nothing to set",
+          "PIP_CONFIG_SETTINGS" not in eval_env.install_env(conda_env, legacy))
+
+    started = []
+
+    class Bin(eval_env.LocalHttpbin):
+        def start(self):
+            started.append(1)
+            self.url = "http://127.0.0.1:1/"
+            return True
+
+    hb = Bin(root / "httpbin")
+    check("a repository that does not call httpbin gets nothing, and none is started",
+          hb.env("django/django") == {} and not started)
+    check("requests gets HTTPBIN_URL", hb.env("psf/requests") == {"HTTPBIN_URL": "http://127.0.0.1:1/"})
+    hb.env("psf/requests")
+    check("one server for the run", len(started) == 1, started)
+
+    class NoBin(eval_env.LocalHttpbin):
+        def start(self):
+            started.append(2)
+            return False
+
+    nb = NoBin(root / "httpbin")
+    check("a host that cannot start one goes on without", nb.env("psf/requests") == {} and nb.env("psf/requests") == {})
+    check("and does not try again for every instance", started.count(2) == 1, started)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

@@ -140,10 +140,10 @@ Turn 2 of a 13.4K-token conversation starts in 0.6 s instead of 19 s
 - **Agentic cell:** SWE-bench Lite, the 26-instance scorecard set on the omp harness with
   thinking on (`THINKING=on`, the `smoke.sh` default for the preset: the proxy leaves reasoning to the template), omp's nine
   tools, every test environment built, sealed, 64K with the radix cache, 1200 s per
-  instance: **21/26 non-empty patches, 11/26 resolved** on the local scorer, 15 sessions
+  instance: **21/26 non-empty patches, 12/26 resolved** on the local scorer, 15 sessions
   end on their own, 372 min wall
-  (`evals/swebench/runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`). The eleven are the nine
-  qwen36 resolves on the same harness, `astropy-6938` and `pytest-11148`. Every turn reasons first: 86 % of the characters
+  (`evals/swebench/runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`). The twelve are nine of the ten
+  qwen36 resolves on the same harness, `astropy-6938`, `pytest-11148` and `requests-1963`. Every turn reasons first: 86 % of the characters
   written are reasoning, 575 output tokens a turn, 40 turns a session, no call repeated
   more than six times. 62 of 111 `edit` calls are rejected by omp's hashline format (36
   carry no `[PATH#HASH]` header) and retried; 17 sessions are compacted at 64K; one session

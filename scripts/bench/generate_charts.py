@@ -594,9 +594,10 @@ SWEBENCH_SERIES = (
 )
 SWEBENCH_NOTE = (
     "26 SWE-bench Lite instances across 12 repositories, one attempt each, SGLang + MLX on an M4 Pro 64 GB. "
-    "The local scorer gives Docker's verdict on every instance of both exports the 3090 rig scored. A resolved "
-    "count leaves out an instance whose session read the answer; the Docker-scored qwen36 export is from sessions "
-    "before the harness was sealed. Per-cell summaries: benchmarks/quality/bakeoff-*.json.")
+    "The local scorer resolves the dataset's own patch on all 26 and gives Docker's verdict on 50 of the 52 "
+    "instances the 3090 rig scored (the two are requests tests that call httpbin.org; the local scorer serves its "
+    "own). A resolved count leaves out an instance whose session read the answer; the Docker-scored qwen36 export "
+    "is from sessions before the harness was sealed. Per-cell summaries: benchmarks/quality/bakeoff-*.json.")
 
 
 def swebench_cells(bench_dir=BENCH_DIR):

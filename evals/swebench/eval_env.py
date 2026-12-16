@@ -145,6 +145,89 @@ def session_env(venv: Path) -> dict:
     return env
 
 
+# Repositories whose test suite talks to httpbin, and the packages that serve one here.
+HTTPBIN_REPOS = ("psf/requests",)
+HTTPBIN_PACKAGES = ("httpbin==0.10.4", "gunicorn==27.0.1")
+
+
+class LocalHttpbin:
+    """An httpbin on a loopback port, for the test suite of `psf/requests`.
+
+    Its tests go to httpbin.org unless `HTTPBIN_URL` names another server. The
+    public service answers a test run from this host with HTTP 429, so two
+    fail-to-pass tests of the scorecard's two requests instances failed for
+    every patch, the dataset's own included, and a sealed session cannot reach
+    it at all. Started on the first instance that needs it; a host where it
+    cannot be built or started goes on without one, and says so.
+    """
+
+    def __init__(self, root: Path | None = None):
+        self.root = Path(root) if root else Path.home() / ".cache" / "m4-swebench" / "httpbin"
+        self.proc = None
+        self.url = None
+        self.failed = False
+
+    def env(self, repo: str) -> dict:
+        """`{"HTTPBIN_URL": ...}` for a repository that needs it, else `{}`."""
+        if repo not in HTTPBIN_REPOS or self.failed:
+            return {}
+        if self.url is None and not self.start():
+            self.failed = True
+            print("  httpbin: no local server; the requests tests go to httpbin.org", flush=True)
+            return {}
+        return {"HTTPBIN_URL": self.url}
+
+    def start(self) -> bool:
+        import socket
+        import time
+        import urllib.request
+        venv = self.root / "venv"
+        gunicorn = venv / "bin" / "gunicorn"
+        try:
+            if not gunicorn.exists():
+                self.root.mkdir(parents=True, exist_ok=True)
+                shutil.rmtree(venv, ignore_errors=True)
+                if sh(["uv", "venv", "--quiet", "--python", "3.11", str(venv)], timeout=300).returncode != 0:
+                    return False
+                if sh(["uv", "pip", "install", "--quiet", "--python", str(venv / "bin" / "python"),
+                       *HTTPBIN_PACKAGES], timeout=600).returncode != 0:
+                    return False
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            log = open(self.root / "httpbin.log", "w")
+            self.proc = subprocess.Popen(
+                [str(gunicorn), "-b", f"127.0.0.1:{port}", "-w", "2", "--threads", "8",
+                 "--log-level", "warning", "httpbin:app"],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            url = f"http://127.0.0.1:{port}/"
+            for _ in range(100):
+                if self.proc.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(url + "get", timeout=2) as r:
+                        if r.status == 200:
+                            self.url = url
+                            print(f"  httpbin: local server at {url}", flush=True)
+                            return True
+                except OSError:
+                    time.sleep(0.2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.stop()
+        return False
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+        self.url = None
+
+
 def _env(venv: Path) -> dict:
     extra = session_env(venv)
     env = {**os.environ, **extra,
@@ -154,6 +237,24 @@ def _env(venv: Path) -> dict:
     if not is_conda_env(venv):
         # nor to the base interpreter (pip does not count a conda environment as a virtualenv).
         env["PIP_REQUIRE_VIRTUALENV"] = "1"
+    return env
+
+
+def install_env(venv: Path, repo_dir: Path) -> dict:
+    """The environment of the spec's install command.
+
+    A checkout with no pyproject.toml was installed by the pip of the Docker
+    images with `setup.py develop`, which puts the checkout itself on
+    `sys.path`. A current pip builds an editable wheel for it instead, and
+    setuptools gives a flat layout an import hook that serves the packages
+    without the path entry. pylint loads its checkers by file path and maps
+    each back to a module through `sys.path`: under the hook none registers,
+    and every test of `pylint-6506` fails on an unknown message for any patch,
+    the dataset's own included. `editable_mode=compat` is the path entry.
+    """
+    env = _env(venv)
+    if not is_conda_env(venv) and not (repo_dir / "pyproject.toml").is_file():
+        env["PIP_CONFIG_SETTINGS"] = "editable_mode=compat"
     return env
 
 
@@ -220,7 +321,7 @@ def install_deps(venv: Path, repo_dir: Path, spec: dict, log_path: Path, pre: bo
 
     # Main install command (e.g. "python -m pip install -e .[test] --verbose")
     install_cmd = spec.get("install", "pip install -e .")
-    r = sh(["bash", "-c", install_cmd], cwd=repo_dir, env=_env(venv), timeout=1800)
+    r = sh(["bash", "-c", install_cmd], cwd=repo_dir, env=install_env(venv, repo_dir), timeout=1800)
     _log(log_path, f"# install: {install_cmd}\nrc={r.returncode}\n{r.stdout}\n{r.stderr}")
     if r.returncode != 0:
         return False

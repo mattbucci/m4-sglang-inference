@@ -1,4 +1,4 @@
-# qwen36, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 9/26 resolved, 26/26 non-empty, 3 at the cap
+# qwen36, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 10/26 resolved, 26/26 non-empty, 3 at the cap
 
 The scorecard's 26 instances on the preset `qwen36` (`mlx-community/Qwen3.6-35B-A3B-4bit`, context 131072):
 `PRESET=qwen36 TIMEOUT=900 INSTANCE_IDS=scorecard bash evals/swebench/smoke.sh`, omp 18.12.2, thinking off,
@@ -12,7 +12,7 @@ session, the patch captured against that commit, binary files left out of the pa
 |---|--:|--:|
 | Sessions with a test environment | 5 | 26 |
 | Non-empty patches | 26 | 26 |
-| **Resolved** | 10 | **9** |
+| **Resolved** | 12 | **10** |
 | Sessions that end on their own | 26 | 23 |
 | At the 900 s cap | 0 | 3 |
 | Assistant turns | 1,124 | 1,328 |
@@ -26,19 +26,23 @@ session, the patch captured against that commit, binary files left out of the pa
 
 (`session_stats.py <both runs> --instances --rejected edit`, `compare_cells.py`; both scored by the current
 `score_local.py`, the November 12 cell from its `rescore/`. No session of either cell ends in its first
-reply, on the output cap, or runs `git commit`.)
+reply, on the output cap, or runs `git commit`. The scorer serves its own httpbin for the requests tests and
+installs a checkout that has no `pyproject.toml` as a path entry (issue #64); the three rows that changed
+when it was fixed are in `scores.before-host-fixes.jsonl` as they were, and added one to this cell and two
+to the November one.)
 
-**Test environments do not move qwen36's count.** 10 and 9 of 26 are one result: this cell resolves
-`sphinx-10325` and loses `astropy-6938` and `pytest-11148` (McNemar 1 against 2, p = 1.0). What the
+**Test environments do not move qwen36's count.** 12 and 10 of 26 are one result: this cell resolves
+`sphinx-10325` and loses `astropy-6938`, `pytest-11148` and `requests-1963` (McNemar 1 against 3,
+p = 0.62). What the
 environments change is the session: every one of the 26 runs a test runner where 9 did, 190 runs against
 56, and three sessions keep testing until the cap where none did. The 20 minutes of extra session wall are
 those three.
 
 Resolved: `astropy-12907`, `astropy-14995`, `django-10914`, `django-11001`, `django-11039`,
-`pylint-5859`, `pytest-11143`, `scikit-learn-10297`, `sphinx-10325`. Each is among the 11 that
-`../flint-oQ8e-thinking-omp-26inst-2026-12-15/` resolves on this harness (McNemar 0 against 2, p = 0.5);
-against Qwen4 on this harness (8/26) 3 against 2, p = 1.0. The wall separates them: 113 min with setup
-against Flint's 372 and Qwen4's 242.
+`pylint-5859`, `pytest-11143`, `requests-2148`, `scikit-learn-10297`, `sphinx-10325`. Nine are among the 12
+that `../flint-oQ8e-thinking-omp-26inst-2026-12-15/` resolves on this harness (McNemar 1 against 3,
+p = 0.62); against Qwen4 on this harness (10/26) 3 against 3, p = 1.0. The wall separates them: 113 min
+with setup against Flint's 372 and Qwen4's 242.
 
 Setup took 12 min on top of the sessions (733 s), so the cell's wall is 113 min.
 
@@ -96,11 +100,11 @@ cell is from before that change.
 | `matplotlib__matplotlib-18869` | own | 96 | 1 | 517 | fail-to-pass 0/4, pass-to-pass 3/3 |
 | `mwaskom__seaborn-2848` | own | 287 | 5 | 1,507 | fail-to-pass 0/1, pass-to-pass 50/50 |
 | `pallets__flask-4045` | own | 83 | 7 | 529 | fail-to-pass 0/2, pass-to-pass 50/50 |
-| `psf__requests-1963` | own | 43 | 1 | 410 | fail-to-pass 5/7, pass-to-pass 110/112 |
-| `psf__requests-2148` | own | 91 | 5 | 1,542 | fail-to-pass 9/10, pass-to-pass 118/118 |
+| `psf__requests-1963` | own | 43 | 1 | 410 | fail-to-pass 6/7, pass-to-pass 110/112 |
+| `psf__requests-2148` | own | 91 | 5 | 1,542 | resolved |
 | `pydata__xarray-3364` | own | 223 | 4 | 4,127 | fail-to-pass 0/2, pass-to-pass 110/110 |
 | `pylint-dev__pylint-5859` | own | 126 | 2 | 650 | resolved |
-| `pylint-dev__pylint-6506` | own | 92 | 3 | 1,259 | fail-to-pass 0/2, pass-to-pass 0/6 |
+| `pylint-dev__pylint-6506` | own | 92 | 3 | 1,259 | fail-to-pass 0/2, pass-to-pass 6/6 |
 | `pytest-dev__pytest-11143` | own | 71 | 14 | 586 | resolved |
 | `pytest-dev__pytest-11148` | cap | 900 | 42 | 3,728 | fail-to-pass 0/2, pass-to-pass 128/129 |
 | `scikit-learn__scikit-learn-10297` | own | 53 | 3 | 930 | resolved |
@@ -118,6 +122,6 @@ sessions ran a git history command (an ancestor-only checkout shows nothing past
 
 ## Files
 
-`predictions.jsonl`, `predictions/`, `scores.jsonl` (the current scorer), `sessions/`, `sandbox/` (the
-profile each session ran under), `seal.txt`. The rollout log and the per-instance scaffold, environment
+`predictions.jsonl`, `predictions/`, `scores.jsonl` (the current scorer), `scores.before-host-fixes.jsonl`
+(three rows as first scored), `sessions/`, `sandbox/` (the profile each session ran under), `seal.txt`. The rollout log and the per-instance scaffold, environment
 and scorer logs stay on the rig (`*.log` is not in git).

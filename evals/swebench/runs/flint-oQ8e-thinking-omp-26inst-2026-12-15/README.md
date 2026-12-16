@@ -1,4 +1,16 @@
-# Flint oQ8e with thinking on, 26-instance sealed SWE-bench Lite cell on omp: 11/26 resolved, 21/26 non-empty, 15 sessions end on their own
+# Flint oQ8e with thinking on, 26-instance sealed SWE-bench Lite cell on omp: 12/26 resolved, 21/26 non-empty, 15 sessions end on their own
+
+> **Rescored 2026-12-16.** Three instances were scored again after two host defects in the local scorer
+> were fixed (issue #64): httpbin.org answered the requests test suite with HTTP 429, and the editable
+> install kept pylint from registering its checkers, so the dataset's own patch failed all three.
+> `scores.jsonl` holds the new rows, `scores.before-host-fixes.jsonl` the old ones. The cell resolves
+> **12/26** (11 before). The counts, comparisons and per-instance verdicts below are from before
+> the rescoring.
+>
+> | Instance | Before | Now |
+> |---|---|---|
+> | `psf__requests-1963` | fail-to-pass 6/7, pass-to-pass 110/112 | resolved |
+> | `pylint-dev__pylint-6506` | fail-to-pass 0/2, pass-to-pass 0/6 | fail-to-pass 0/2, pass-to-pass 6/6 |
 
 The scorecard's 26 instances on the preset `flint` (`RecursiveSI/flint-oQ8e`, context 65536): `PRESET=flint
 CTX=65536 MAX_TOTAL_TOKENS=65536 EXTRA_LAUNCH="--chunked-prefill-size 1024" THINKING=on OUTPUT_BUDGET=16384

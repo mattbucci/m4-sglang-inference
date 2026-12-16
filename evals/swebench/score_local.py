@@ -18,6 +18,9 @@ For each prediction:
      tests run with it, as in the Docker harness (`patch_breaks_install`).
   6. Run the per-repo `test_cmd` on `get_test_directives(instance)`. Parse
      PASSED/FAILED markers from the output.
+     The requests test suite gets `HTTPBIN_URL` for an httpbin served on this
+     host (`eval_env.LocalHttpbin`): httpbin.org answers a run from here with
+     HTTP 429, which failed two fail-to-pass tests under any patch.
   7. Score: FAIL_TO_PASS all PASS  AND  PASS_TO_PASS all PASS. When only
      pass-to-pass failures keep a patch from resolving, the same tests run
      once more without the model patch: a test that fails there too fails on
@@ -28,6 +31,8 @@ Usage:
     python evals/swebench/score_local.py \\
         --predictions evals/swebench/runs/<cell>/predictions.jsonl \\
         --out evals/swebench/runs/<cell>/scores.jsonl
+    python evals/swebench/score_local.py --gold --out <dir>/scores.jsonl
+        # the scorer's own check: the dataset's patch for each of the 26 instances
 
 Mirrors and venvs default to ~/.cache/m4-swebench: macOS's periodic cleaner
 empties old files under /tmp, which leaves bare mirrors without HEAD (every
@@ -60,7 +65,11 @@ KNOWN_ENV_FAILURES = 0
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--predictions", required=True)
+    p.add_argument("--predictions", default=None)
+    p.add_argument("--gold", action="store_true",
+                   help="Score the dataset's own patch for --instance-ids (default: the scorecard's 26) "
+                        "in place of --predictions: an instance that does not resolve here cannot be "
+                        "resolved by a session's patch either")
     p.add_argument("--dataset", default="princeton-nlp/SWE-bench_Lite")
     p.add_argument("--split", default="test")
     p.add_argument("--workdir", default=str(CACHE_ROOT / "work"))
@@ -75,7 +84,10 @@ def parse_args():
                    help="Charge every failing pass-to-pass test to the patch (no run without it)")
     p.add_argument("--skip-existing", action="store_true",
                    help="Skip instances already in scores.jsonl")
-    return p.parse_args()
+    args = p.parse_args()
+    if bool(args.predictions) == args.gold:
+        p.error("give --predictions or --gold, one of the two")
+    return args
 
 
 def sh(cmd, cwd=None, env=None, timeout=None, check=False, capture=True):
@@ -270,11 +282,12 @@ def parse_test_output(out: str, instance: dict, test_ids: list[str]) -> dict[str
 
 
 def run_tests(venv: Path, repo_dir: Path, test_cmd: str, directives: list[str],
-              test_ids: list[str], instance: dict, log: Path, timeout: int) -> dict[str, str]:
+              test_ids: list[str], instance: dict, log: Path, timeout: int,
+              services: dict | None = None) -> dict[str, str]:
     if not test_ids:
         return {}
     extra = eval_env.session_env(venv)
-    env = {**os.environ, **extra, "PATH": extra["PATH"] + ":" + os.environ.get("PATH", "")}
+    env = {**os.environ, **extra, "PATH": extra["PATH"] + ":" + os.environ.get("PATH", ""), **(services or {})}
     full_cmd = f"{test_cmd} " + " ".join(directives)
     log.write_text(f"# {full_cmd}\n")
     try:
@@ -297,9 +310,14 @@ def main():
     ds = load_dataset(args.dataset, split=args.split)
     ds_by_id = {row["instance_id"]: row for row in ds}
 
-    preds = [json.loads(line) for line in Path(args.predictions).read_text().splitlines() if line.strip()]
-    if args.instance_ids:
-        preds = [p for p in preds if p["instance_id"] in args.instance_ids]
+    if args.gold:
+        ids = args.instance_ids or (Path(__file__).resolve().parent / "scorecard_instances.txt").read_text().split()
+        preds = [{"instance_id": i, "model_name_or_path": "gold", "model_patch": ds_by_id[i]["patch"]}
+                 for i in ids if i in ds_by_id]
+    else:
+        preds = [json.loads(line) for line in Path(args.predictions).read_text().splitlines() if line.strip()]
+        if args.instance_ids:
+            preds = [p for p in preds if p["instance_id"] in args.instance_ids]
 
     workdir = Path(args.workdir); workdir.mkdir(parents=True, exist_ok=True)
     venvdir = Path(args.venvdir); venvdir.mkdir(parents=True, exist_ok=True)
@@ -314,6 +332,10 @@ def main():
                 existing.add(json.loads(line)["instance_id"])
             except Exception:
                 pass
+
+    import atexit
+    httpbin = eval_env.LocalHttpbin()
+    atexit.register(httpbin.stop)
 
     mode = "a" if args.skip_existing else "w"
     with out_path.open(mode) as fp:
@@ -412,8 +434,13 @@ def main():
                 f2p = json.loads(inst["FAIL_TO_PASS"]) if isinstance(inst["FAIL_TO_PASS"], str) else inst["FAIL_TO_PASS"]
                 p2p = json.loads(inst["PASS_TO_PASS"]) if isinstance(inst["PASS_TO_PASS"], str) else inst["PASS_TO_PASS"]
                 tlog = log_dir / f"{iid}.test.log"
+                # A test suite that calls httpbin gets a local one (eval_env.LocalHttpbin).
+                services = httpbin.env(inst["repo"])
+                if services:
+                    row["httpbin"] = "local"
                 # Run all directives once; parse for both f2p and p2p
-                statuses = run_tests(venv, repo_dir, test_cmd, directives, f2p + p2p, inst, tlog, args.timeout)
+                statuses = run_tests(venv, repo_dir, test_cmd, directives, f2p + p2p, inst, tlog, args.timeout,
+                                     services=services)
                 f2p_status = {t: statuses.get(t, "NOT_RUN") for t in f2p}
                 p2p_status = {t: statuses.get(t, "NOT_RUN") for t in p2p}
 
@@ -436,7 +463,7 @@ def main():
                         if any(t.endswith(COMPILED_SUFFIXES) for t in touched):
                             eval_env.install_deps(venv, repo_dir, spec, ilog, pre=False)
                         base = run_tests(venv, repo_dir, test_cmd, directives, failing, inst,
-                                         log_dir / f"{iid}.baseline.log", args.timeout)
+                                         log_dir / f"{iid}.baseline.log", args.timeout, services=services)
                         host_failing = [t for t in failing if base.get(t) != "PASSED"]
                         p2p_ok = len(host_failing) == len(failing)
                 resolved = bool(f2p_ok and p2p_ok)
