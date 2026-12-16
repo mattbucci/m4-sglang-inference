@@ -505,6 +505,9 @@ def main() -> int:
         print(f"  sets {json.dumps(SAMPLING_DEFAULTS)} on requests that do not send those fields", file=sys.stderr)
     if INTENT_LAST:
         print("  moves `i` and other metadata keys last in every tool schema (request side)", file=sys.stderr)
+    if CYCLE_INTERRUPT:
+        print(f"  interrupts a cycle of {max(1, CYCLE_MIN_PERIOD)} to {CYCLE_MAX_PERIOD} tool calls repeated "
+              f"{CYCLE_LAPS} times with the same results", file=sys.stderr)
     web.run_app(app, host="127.0.0.1", port=PORT, access_log=None, print=None)
     return 0
 
