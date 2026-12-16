@@ -1,0 +1,60 @@
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 7649c39262..947ff5fa0f 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -353,6 +353,7 @@ class SQLCompiler:
+             # not taken into account so we strip it. When this entire method
+             # is refactored into expressions, then we can check each part as we
+             # generate it.
++            sql = " ".join(sql.split())
+             without_ordering = self.ordering_parts.search(sql).group(1)
+             params_hash = make_hashable(params)
+             if (without_ordering, params_hash) in seen:
+@@ -366,6 +367,7 @@ class SQLCompiler:
+         if self.query.distinct and not self.query.distinct_fields:
+             select_sql = [t[1] for t in select]
+             for expr, (sql, params, is_ref) in order_by:
++                sql = " ".join(sql.split())
+                 without_ordering = self.ordering_parts.search(sql).group(1)
+                 if not is_ref and (without_ordering, params) not in select_sql:
+                     extra_select.append((expr, (without_ordering, params), None))
+diff --git a/tests/ordering/tests.py b/tests/ordering/tests.py
+index 16e5cc9b2d..7c1a925936 100644
+--- a/tests/ordering/tests.py
++++ b/tests/ordering/tests.py
+@@ -405,7 +405,35 @@ class OrderingTests(TestCase):
+             attrgetter('headline')
+         )
+ 
++
++    def test_order_by_rawsql_multiline_no_false_duplicates(self):
++        """
++        Multiple RawSQL expressions with the same ending text but different
++        content are correctly treated as different order by expressions (#11001).
++        """
++        from django.db.models.expressions import RawSQL
++
++        qs = Article.objects.order_by(
++            RawSQL(
++                """
++                case when status = 'accepted'
++                    then 2 else 1 end""",
++                [],
++            ).desc(),
++            RawSQL(
++                """
++                case when status = 'pending'
++                    then 2 else 1 end""",
++                [],
++            ).asc(),
++        )
++        sql = str(qs.query).upper()
++        order_by_part = sql[sql.find('ORDER BY'):]
++        # Both RawSQL clauses should appear in the ORDER BY, not deduplicated.
++        self.assertEqual(order_by_part.count('CASE'), 2)
++
+     def test_deprecated_values_annotate(self):
++
+         msg = (
+             "Article QuerySet won't use Meta.ordering in Django 3.1. Add "
+             ".order_by('-pub_date', 'headline') to retain the current query."

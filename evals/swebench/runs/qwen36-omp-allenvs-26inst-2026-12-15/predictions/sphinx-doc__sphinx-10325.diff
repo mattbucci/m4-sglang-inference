@@ -1,0 +1,67 @@
+diff --git a/doc/usage/extensions/autodoc.rst b/doc/usage/extensions/autodoc.rst
+index e3d551dd4..a66ba35a2 100644
+--- a/doc/usage/extensions/autodoc.rst
++++ b/doc/usage/extensions/autodoc.rst
+@@ -252,15 +252,23 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+      This can be combined with ``undoc-members`` to document *all* available
+      members of the class or module.
+ 
+-     It can take an ancestor class not to document inherited members from it.
+-     By default, members of ``object`` class are not documented.  To show them
+-     all, give ``None`` to the option.
++     It can take one or more ancestor class names not to document inherited members from them.
++       By default, members of ``object`` class are not documented.  To show them
++       all, give ``None`` to the option.
+ 
+      For example; If your class ``Foo`` is derived from ``list`` class and
+      you don't want to document ``list.__len__()``, you should specify a
+      option ``:inherited-members: list`` to avoid special members of list
+      class.
+ 
++     If your class inherits from multiple base classes and you want to filter
++     members from several of them, you can specify multiple class names separated
++     by commas::
++
++        .. autoclass:: MyClass
++           :members:
++           :inherited-members: list, set, tuple
++
+      Another example; If your class Foo has ``__str__`` special method and
+      autodoc directive has both ``inherited-members`` and ``special-members``,
+      ``__str__`` will be documented as in the past, but other special method
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..9604838fe 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -110,11 +110,14 @@ def exclude_members_option(arg: Any) -> Union[object, Set[str]]:
+ 
+ 
+ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+-    """Used to convert the :members: option to auto directives."""
++    """Convert the :inherited-members: option to a set of class names.
++
++    ``None`` or ``True`` returns the special marker 'object' (filter at object class).
++    A comma-separated string of class names is parsed into a set.
++    """
+     if arg in (None, True):
+         return 'object'
+-    else:
+-        return arg
++    return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -682,7 +685,12 @@ class Documenter:
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
+                 for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
++                    inherited_members = self.options.inherited_members
++                    if isinstance(inherited_members, set):
++                        skip_names = inherited_members
++                    else:
++                        skip_names = {inherited_members}
++                    if cls.__name__ in skip_names and cls != self.object:
+                         # given member is a member of specified *super class*
+                         return True
+                     elif name in cls.__dict__:

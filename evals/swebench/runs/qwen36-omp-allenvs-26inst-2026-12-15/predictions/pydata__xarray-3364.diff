@@ -1,0 +1,92 @@
+diff --git a/xarray/core/concat.py b/xarray/core/concat.py
+index ecae2566..06fd45e8 100644
+--- a/xarray/core/concat.py
++++ b/xarray/core/concat.py
+@@ -36,6 +36,8 @@ def concat(
+         These data variables will be concatenated together:
+           * 'minimal': Only data variables in which the dimension already
+             appears are included.
++            Variables that are present in some datasets but not all will be
++            silently skipped (GH3364).
+           * 'different': Data variables which are not equal (ignoring
+             attributes) across all datasets are also concatenated (as well as
+             all for which dimension already appears). Beware: this option may
+@@ -309,23 +311,43 @@ def _dataset_concat(
+ 
+     result_vars = {}
+     if variables_to_merge:
+-        to_merge = {var: [] for var in variables_to_merge}
+-
+-        for ds in datasets:
+-            absent_merge_vars = variables_to_merge - set(ds.variables)
+-            if absent_merge_vars:
+-                raise ValueError(
+-                    "variables %r are present in some datasets but not others. "
+-                    % absent_merge_vars
+-                )
++        if data_vars == "minimal":
++            # When data_vars=='minimal', skip variables not present in all
++            # datasets (GH3364). Filter to only variables that exist in every
++            # dataset.
++            for ds in datasets:
++                variables_to_merge -= (variables_to_merge - set(ds.variables))
++            if variables_to_merge:
++                to_merge = {var: [] for var in variables_to_merge}
++                for ds in datasets:
++                    for var in variables_to_merge:
++                        to_merge[var].append(ds.variables[var])
++                for var in variables_to_merge:
++                    result_vars[var] = unique_variable(
++                        var, to_merge[var], compat=compat,
++                        equals=equals.get(var, None)
++                    )
++            else:
++                result_vars = {}
++        else:
++            to_merge = {var: [] for var in variables_to_merge}
+ 
+-            for var in variables_to_merge:
+-                to_merge[var].append(ds.variables[var])
++            for ds in datasets:
++                absent_merge_vars = variables_to_merge - set(ds.variables)
++                if absent_merge_vars:
++                    raise ValueError(
++                        "variables %r are present in some datasets but not others. "
++                        % absent_merge_vars
++                    )
++
++                for var in variables_to_merge:
++                    to_merge[var].append(ds.variables[var])
+ 
+-        for var in variables_to_merge:
+-            result_vars[var] = unique_variable(
+-                var, to_merge[var], compat=compat, equals=equals.get(var, None)
+-            )
++            for var in variables_to_merge:
++                result_vars[var] = unique_variable(
++                    var, to_merge[var], compat=compat,
++                    equals=equals.get(var, None)
++                )
+     else:
+         result_vars = {}
+     result_vars.update(dim_coords)
+@@ -361,6 +383,10 @@ def _dataset_concat(
+             try:
+                 vars = ensure_common_dims([ds.variables[k] for ds in datasets])
+             except KeyError:
++                # When data_vars=='minimal', skip variables not present in all
++                # datasets (GH3364). Don't concatenate missing variables.
++                if data_vars == "minimal":
++                    continue
+                 raise ValueError("%r is not present in all datasets." % k)
+             combined = concat_vars(vars, dim, positions)
+             assert isinstance(combined, Variable)
+@@ -368,7 +394,7 @@ def _dataset_concat(
+ 
+     result = Dataset(result_vars, attrs=result_attrs)
+     absent_coord_names = coord_names - set(result.variables)
+-    if absent_coord_names:
++    if absent_coord_names and data_vars != "minimal":
+         raise ValueError(
+             "Variables %r are coordinates in some datasets but not others."
+             % absent_coord_names

@@ -1,0 +1,132 @@
+diff --git a/sphinx/ext/autodoc/typehints.py b/sphinx/ext/autodoc/typehints.py
+index d912cd7d5..a9b92c320 100644
+--- a/sphinx/ext/autodoc/typehints.py
++++ b/sphinx/ext/autodoc/typehints.py
+@@ -89,7 +89,7 @@ def insert_field_list(node: Element) -> nodes.field_list:
+ def modify_field_list(node: nodes.field_list, annotations: Dict[str, str],
+                       suppress_rtype: bool = False) -> None:
+     arguments: Dict[str, Dict[str, bool]] = {}
+-    fields = cast(Iterable[nodes.field], node)
++    fields = list(cast(Iterable[nodes.field], node))
+     for field in fields:
+         field_name = field[0].astext()
+         parts = re.split(' +', field_name)
+@@ -116,16 +116,31 @@ def modify_field_list(node: nodes.field_list, annotations: Dict[str, str],
+             continue
+ 
+         arg = arguments.get(name, {})
+-        if not arg.get('type'):
+-            field = nodes.field()
+-            field += nodes.field_name('', 'type ' + name)
+-            field += nodes.field_body('', nodes.paragraph('', annotation))
+-            node += field
+-        if not arg.get('param'):
++        if not arg.get('type') and not arg.get('param'):
++            # Neither param nor type is documented — inject both
+             field = nodes.field()
+             field += nodes.field_name('', 'param ' + name)
+             field += nodes.field_body('', nodes.paragraph('', ''))
+             node += field
++            field = nodes.field()
++            field += nodes.field_name('', 'type ' + name)
++            field += nodes.field_body('', nodes.paragraph('', annotation))
++            node += field
++        elif arg.get('param') and not arg.get('type'):
++            # Already has a param but no type — inject type into existing param field
++            for field in fields:
++                field_name = field[0].astext()
++                parts = re.split(' +', field_name)
++                if parts[0] == 'param':
++                    if len(parts) == 2:
++                        # :param xxx: — no type, need to inject type
++                        if parts[1].rstrip(':') == name:
++                            field[0] += nodes.literal('', annotation)
++                            break
++                    elif len(parts) > 2:
++                        # :param xxx yyy: — has type, skip
++                        break
++        # else: param and type both documented — do nothing
+ 
+     if 'return' in annotations and 'return' not in arguments:
+         annotation = annotations['return']
+@@ -192,7 +207,6 @@ def setup(app: Sphinx) -> Dict[str, Any]:
+     app.connect('object-description-transform', merge_typehints)
+ 
+     return {
+-        'version': 'builtin',
++        'version': 'sphinx.ext.autodoc.typehints',
+         'parallel_read_safe': True,
+-        'parallel_write_safe': True,
+     }
+diff --git a/tests/roots/test-ext-autodoc/target/typehints.py b/tests/roots/test-ext-autodoc/target/typehints.py
+index 6b0d6142c..d04a2e2b8 100644
+--- a/tests/roots/test-ext-autodoc/target/typehints.py
++++ b/tests/roots/test-ext-autodoc/target/typehints.py
+@@ -99,3 +99,15 @@ class _ClassWithDocumentedInit:
+ 
+         :param x: Some integer
+         """
++
++
++class _ClassWithDocumentedInitAndStarArgs:
++    """Class docstring."""
++
++    def __init__(self, x: int, *args: int, **kwargs: int) -> None:
++        """Init docstring.
++
++        :param x: Some integer
++        :param *args: Some integer
++        :param **kwargs: Some integer
++        """
+diff --git a/tests/test_ext_autodoc_configs.py b/tests/test_ext_autodoc_configs.py
+index c075a8e2d..474660c4d 100644
+--- a/tests/test_ext_autodoc_configs.py
++++ b/tests/test_ext_autodoc_configs.py
+@@ -1101,6 +1101,47 @@ def test_autodoc_typehints_description_with_documented_init_no_undoc_doc_rtype(a
+             '         **x** (*int*) -- Some integer\n' == context)
+ 
+ 
++@pytest.mark.sphinx('text', testroot='ext-autodoc',
++                    confoverrides={'autodoc_typehints': "description"})
++def test_autodoc_typehints_description_with_documented_init_and_star_args(app):
++    (app.srcdir / 'index.rst').write_text(
++        '.. autoclass:: target.typehints._ClassWithDocumentedInitAndStarArgs\n'
++        '   :special-members: __init__\n',
++        encoding='utf8'
++    )
++    app.build()
++    context = (app.outdir / 'index.txt').read_text(encoding='utf8')
++    assert ('class target.typehints._ClassWithDocumentedInitAndStarArgs(x, *args, **kwargs)\n'
++            '\n'
++            '   Class docstring.\n'
++            '\n'
++            '   Parameters:\n'
++            '      * **x** (*int*) --\n'
++            '\n'
++            '      * ***args** (*int*) --\n'
++            '\n'
++            '      * ****kwargs** (*int*) --\n'
++            '\n'
++            '   Return type:\n'
++            '      None\n'
++            '\n'
++            '   __init__(x, *args, **kwargs)\n'
++            '\n'
++            '      Init docstring.\n'
++            '\n'
++            '      Parameters:\n'
++            '         * **x** (*int*) -- Some integer\n'
++            '\n'
++            '         * ***args** (*int*) --\n'
++            '\n'
++            '         * ****kwargs** (*int*) --\n'
++            '\n'
++            '           Some integer\n'
++            '\n'
++            '      Return type:\n'
++            '         None\n' == context)
++
++
+ @pytest.mark.sphinx('text', testroot='ext-autodoc',
+                     confoverrides={'autodoc_typehints': "description"})
+ def test_autodoc_typehints_description_for_invalid_node(app):

@@ -1,0 +1,82 @@
+diff --git a/sympy/core/mul.py b/sympy/core/mul.py
+index 2e12ddc60..f8682ee62 100644
+--- a/sympy/core/mul.py
++++ b/sympy/core/mul.py
+@@ -1615,6 +1615,37 @@ def _eval_as_leading_term(self, x):
+     def _eval_conjugate(self):
+         return self.func(*[t.conjugate() for t in self.args])
+ 
++    def _eval_rewrite_as_sinc(self, *args):
++        from sympy import sinc, sin
++        # Match sin(x)/x -> sinc(x), preserving other factors
++        # Recursively rewrite sub-expressions first
++        rewritten_args = [a._eval_rewrite_as_sinc() if hasattr(a, '_eval_rewrite_as_sinc') else a for a in args]
++        # After rewrite, collect remaining factors (non-sinc)
++        sinc_arg = None
++        rest = S.One
++        for arg in rewritten_args:
++            if arg.func == sinc:
++                sinc_arg = arg.args[0]
++            else:
++                rest *= arg
++        if sinc_arg is not None and rest.is_Pow and rest.base == sinc_arg and rest.exp == -1:
++            # Exact sin(x)/x -> sinc(x)
++            return sinc(sinc_arg)
++        if sinc_arg is not None:
++            # Try to extract sin_arg**(-1) from rest if it's a Mul
++            if rest.is_Mul:
++                sin_inv = S.One
++                other_coeffs = S.One
++                for factor in rest.args:
++                    if factor.is_Pow and factor.base == sinc_arg and factor.exp == -1:
++                        sin_inv = factor
++                    else:
++                        other_coeffs *= factor
++                if sin_inv is not S.One:
++                    # sin(x)/x * other -> sinc(x) * other
++                    return sinc(sinc_arg) * other_coeffs
++        return self.func(*rewritten_args)
++
+     def _eval_transpose(self):
+         return self.func(*[t.transpose() for t in self.args[::-1]])
+ 
+diff --git a/sympy/functions/elementary/trigonometric.py b/sympy/functions/elementary/trigonometric.py
+index b2a3f3d6a..2bf198ae0 100644
+--- a/sympy/functions/elementary/trigonometric.py
++++ b/sympy/functions/elementary/trigonometric.py
+@@ -408,6 +408,9 @@ def _eval_rewrite_as_csc(self, arg):
+     def _eval_rewrite_as_sec(self, arg):
+         return 1 / sec(arg - S.Pi / 2, evaluate=False)
+ 
++    def _eval_rewrite_as_sinc(self, arg):
++        return sinc(arg)
++
+     def _eval_conjugate(self):
+         return self.func(self.args[0].conjugate())
+ 
+diff --git a/sympy/simplify/trigsimp.py b/sympy/simplify/trigsimp.py
+index 34a3bab3f..6d61d904e 100644
+--- a/sympy/simplify/trigsimp.py
++++ b/sympy/simplify/trigsimp.py
+@@ -510,7 +510,20 @@ def traverse(e):
+         'old': lambda x: trigsimp_old(x, **opts),
+                    }[method]
+ 
+-    return trigsimpfunc(expr)
++    result = trigsimpfunc(expr)
++
++    # If the result still contains exp with imaginary arguments,
++    # try rewriting as trig functions and pick the simpler result.
++    if result.has(exp) and expr.has(exp):
++        if any(a.has(I) for e in expr.find(exp) for a in [e.args[0]]):
++            result_cos = result.rewrite(cos)
++            if not result_cos.has(exp):
++                from sympy.simplify.simplify import simplify as _simp
++                simp_result = _simp(result_cos)
++                if count_ops(simp_result) <= count_ops(result):
++                    return simp_result
++
++    return result
+ 
+ 
+ def exptrigsimp(expr):

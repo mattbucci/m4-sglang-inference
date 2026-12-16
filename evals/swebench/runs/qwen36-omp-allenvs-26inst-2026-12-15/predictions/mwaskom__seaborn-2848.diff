@@ -1,0 +1,34 @@
+diff --git a/seaborn/axisgrid.py b/seaborn/axisgrid.py
+index 8526f44..319cf02 100644
+--- a/seaborn/axisgrid.py
++++ b/seaborn/axisgrid.py
+@@ -1463,6 +1463,13 @@ class PairGrid(Grid):
+                 vector = vector[not_na]
+                 if hue is not None:
+                     hue = hue[not_na]
++            if hue is not None and self._hue_order is not None:
++                # Filter hue to only include values in _hue_order, so that
++                # axes-level functions receiving hue don't see values not in
++                # the specified hue_order (which would cause errors).
++                mask = hue.isin(self._hue_order)
++                hue = hue[mask]
++                vector = vector[mask]
+ 
+             plot_kwargs.setdefault("hue", hue)
+             plot_kwargs.setdefault("hue_order", self._hue_order)
+@@ -1564,7 +1571,14 @@ class PairGrid(Grid):
+             hue = None
+         else:
+             hue = data.get(self._hue_var)
+-
++        if hue is not None and self._hue_order is not None:
++            # Filter hue to only include values in _hue_order, so that
++            # axes-level functions receiving hue don't see values not in
++            # the specified hue_order (which would cause errors).
++            mask = hue.isin(self._hue_order)
++            hue = hue[mask]
++            x = x[mask]
++            y = y[mask]
+         if "hue" not in kwargs:
+             kwargs.update({
+                 "hue": hue, "hue_order": self._hue_order, "palette": self._orig_palette,

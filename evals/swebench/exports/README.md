@@ -75,7 +75,11 @@ predictions.jsonl    ────────►   score_docker.py --predictions
 - `qwen36-omp-final-26inst-predictions.jsonl` — the same 26 instances on qwen36
   under omp with the fused-decode preset defaults (`runs/qwen36-omp-final-26inst-2026-11-12/`,
   26/26 non-empty, local scorer 10/26, model name `sglang/qwen36-omp-final`): the qwen36
-  cell of the bake-off table.
+  cell with five test environments.
+- `qwen36-omp-allenvs-26inst-predictions.jsonl` — the same command on the harness that builds
+  every test environment (`runs/qwen36-omp-allenvs-26inst-2026-12-15/`, 26/26 non-empty, local
+  scorer 9/26, model name `sglang/qwen36-omp-allenvs`): the qwen36 cell of the README table.
+  Patches are diffs against the checkout after the spec's `pre_install`.
 - `qwen36-omp-p033-26inst-predictions.jsonl` — the same 26 instances on qwen36
   under omp on the 25-patch tree (`runs/qwen36-26inst-omp-p033-2026-11-11/`,
   26/26 non-empty, model name `sglang/qwen36-omp-p033`); a second rollout of the omp cell.

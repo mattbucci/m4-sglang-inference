@@ -1,0 +1,85 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index a4139a5c0..ada5aca7f 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -10,7 +10,6 @@ build-backend = "setuptools.build_meta"
+ write_to = "src/_pytest/_version.py"
+ 
+ [tool.pytest.ini_options]
+-minversion = "2.0"
+ addopts = "-rfEX -p pytester --strict-markers"
+ python_files = ["test_*.py", "*_test.py", "testing/python/*.py"]
+ python_classes = ["Test", "Acceptance"]
+diff --git a/src/_pytest/pathlib.py b/src/_pytest/pathlib.py
+index e43310ef0..2528cf4c3 100644
+--- a/src/_pytest/pathlib.py
++++ b/src/_pytest/pathlib.py
+@@ -535,6 +535,19 @@ def import_path(
+             raise ImportError(f"Can't find module {module_name} at location {path}")
+         mod = importlib.util.module_from_spec(spec)
+         sys.modules[module_name] = mod
++        # Pre-load sibling modules before exec_module. This ensures that when
++        # the module imports a sibling module (e.g., a test imports another
++        # module in the same package), the import finds the pre-loaded module
++        # in sys.modules rather than importing through sys.path, which would
++        # create a duplicate module object (#11148).
++        for child_path in path.parent.iterdir():
++            if child_path.suffix == '.py' and child_path != path:
++                try:
++                    child_module_name = module_name_from_path(child_path, root)
++                    if child_module_name not in sys.modules:
++                        import_path(child_path, mode=mode, root=root)
++                except ImportError:
++                    pass  # not importable through importlib
+         spec.loader.exec_module(mod)  # type: ignore[union-attr]
+         insert_missing_modules(sys.modules, module_name)
+         return mod
+diff --git a/testing/test_pathlib.py b/testing/test_pathlib.py
+index c15a81ea1..6acf409ef 100644
+--- a/testing/test_pathlib.py
++++ b/testing/test_pathlib.py
+@@ -604,3 +604,44 @@ class TestImportLibMode:
+         assert sorted(modules) == ["xxx", "xxx.tests", "xxx.tests.foo"]
+         assert modules["xxx"].tests is modules["xxx.tests"]
+         assert modules["xxx.tests"].foo is modules["xxx.tests.foo"]
++
++
++def test_importmode_importlib_preloads_sibling_modules(
++    tmp_path: Path, monkeypatch: MonkeyPatch
++) -> None:
++    """Sibling modules are pre-loaded before exec_module in importlib mode (#11148).
++
++    When using importlib mode, a module that imports a sibling module should find
++    the pre-loaded module in sys.modules rather than importing through sys.path,
++    which would create a duplicate module object.
++    """
++    # Create two sibling modules: foo.py and bar.py
++    # bar.py imports from foo.py
++    foo_path = tmp_path / "src" / "tests" / "foo.py"
++    foo_path.parent.mkdir(parents=True)
++    foo_path.write_text("value = 42\n", encoding="utf-8")
++
++    bar_path = tmp_path / "src" / "tests" / "bar.py"
++    bar_path.write_text(
++        "from src.tests.foo import value\n"
++        "def get_value():\n"
++        "    return value\n",
++        encoding="utf-8",
++    )
++
++    # Import bar.py via importlib mode. This should pre-load foo.py before
++    # bar's exec_module runs, so the import of foo.py finds the pre-loaded
++    # module in sys.modules.
++    monkeypatch.chdir(tmp_path)
++    mod = import_path(bar_path, mode="importlib", root=tmp_path)
++
++    # The pre-loaded foo module should be in sys.modules
++    assert "src.tests.foo" in sys.modules
++
++    # The module's get_value() should return 42 (from the pre-loaded foo)
++    assert mod.get_value() == 42
++
++    # Importing foo again should return the same module object
++    import importlib
++    foo_mod = importlib.import_module("src.tests.foo")
++    assert foo_mod.value == 42

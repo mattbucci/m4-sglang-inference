@@ -27,7 +27,11 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 # run dirs whose instances replace the cell's own (see summarize); leaked are
 # instances whose session read the upstream fix and has no sealed rerun: they
 # do not count as resolved (`--audit` finds them from the archived sessions).
+# A label with "test environments" is a cell from the harness that builds every instance's test
+# environment (issue #56); the other cells ran most sessions without one.
 CELLS = [
+    {"key": "qwen36-omp-allenvs", "label": "qwen36, omp, test environments", "preset": "qwen36", "scaffold": "omp",
+     "run": "runs/qwen36-omp-allenvs-26inst-2026-12-15", "wall_min": 113},
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
     {"key": "coder-30b-omp", "label": "coder-30b, omp", "preset": "coder-30b", "scaffold": "omp",
@@ -76,8 +80,6 @@ CELLS = [
     {"key": "qwen4-omp", "label": "Qwen4-35B-A3B, omp", "preset": "qwen4", "scaffold": "omp",
      "run": "runs/qwen4-omp-26inst-2026-12-05", "wall_min": 226, "docker": "exports/qwen4-omp-docker-summary.json",
      "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},
-    # The harness that builds every instance's test environment (issue #56); the cells above ran
-    # most sessions without one.
     {"key": "qwen4-omp-allenvs", "label": "Qwen4-35B-A3B, omp, test environments", "preset": "qwen4",
      "scaffold": "omp", "run": "runs/qwen4-omp-allenvs-26inst-2026-12-15", "wall_min": 242},
     # Thinking left to the chat template, omp's nine tools, a 1200 s session cap (issue #31).
