@@ -82,10 +82,19 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   "NEVER call ... again" in the conversation 47 times. Seven sessions end without a patch. The
   card's non-thinking sampling profile makes the loops worse (its presence penalty counts one
   reply, the loops run across turns). `CYCLE_INTERRUPT=1` on the eval proxy interrupts a
-  two-to-four-call cycle with unchanged results; replayed over the archive it fires in 3 to 5
-  sessions of each Qwen4 cell and in none of qwen36, the dense 27B builds, nemotron-30b or
-  Inkling (`evals/swebench/replay_cycles.py`). It has not been run against a served model;
-  `evals/swebench/probe_cycle_break.py` is the check of whether Qwen4 heeds one. The cycles
+  two-to-four-call cycle with unchanged results (`CYCLE_MIN_PERIOD=1`: one repeated call as
+  well); replayed over the archive it fires in 3 to 5 sessions of each Qwen4 cell and in none
+  of qwen36, the dense 27B builds, nemotron-30b or Inkling (`evals/swebench/replay_cycles.py`).
+  Sampled on the six cycle sessions of the all-environments cell
+  (`evals/swebench/probe_cycle_break.py`,
+  [receipt](../benchmarks/quality/qwen4-cycle-probe-2026-12-15/README.md)), Qwen4 goes on with
+  the cycle in 44 of 48 samples as sent, and with the interrupt leaves a several-call cycle in
+  28 of 32, a quarter of them by ending the turn. One repeated call is harder: 3 of 16 samples
+  make it again, 6 a near-copy and 7 a different step, and omp's own interrupt is followed by
+  the same call in 31 of 32. Without the MTP draft and the fused kernels the same requests
+  repeat as often (46 of 48), so the cycles are not this rig's decode path. The interrupt has
+  been sampled, not yet run in a cell.
+  The cycles
   come with thinking off: the R9700 rig's FP8 build has none in 736 thinking sessions and 19
   in 300 thinking-off ones. On these 26 instances its thinking-off lane has one session in a
   cycle and resolves 11, against seven sessions and 10 here (paired on the instance 7 against
