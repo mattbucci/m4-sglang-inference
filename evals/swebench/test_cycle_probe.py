@@ -99,6 +99,22 @@ try:
     call = lambda name, **args: {"tool_calls": [{"function": {"name": name, "arguments": json.dumps(args)}}]}  # noqa: E731
     check("the cycle's call again, with another intent", probe.classify(call("bash", command="git diff", i="once more"), "tool_calls", keys) == "repeat")
     check("another call", probe.classify(call("bash", command="pytest -q"), "tool_calls", keys) == "other")
+    script = "python3 - <<'EOF'\nimport re\nnotes = ['FIXME', 'XXX', 'TODO']\nnotes_joined = '|'.join(notes)\n"
+    skeys = {probe.session_stats.call_key("bash", {"command": "cd /work/x && " + script + "print(1)\nEOF"})}
+    check("the same script with a line changed is a variant",
+          probe.classify(call("bash", command="cd /work/x && " + script + "print(2)\nEOF"), "tool_calls", skeys) == "variant")
+    check("another command after the same cd is another call",
+          probe.classify(call("bash", command="cd /work/x && sed -n '120,130p' misc.py"), "tool_calls", skeys) == "other")
+    check("a short command with an argument added is another call",
+          probe.classify(call("bash", command="git diff lib/x.py"), "tool_calls", keys) == "other")
+    receipt = {"calls": sorted(skeys), "variants": {"append": {"samples": [
+        {"next": "other", "call": ["bash", json.dumps({"command": "cd /work/x && " + script + "print(3)\nEOF"})[:200]]},
+        {"next": "other", "call": ["bash", json.dumps({"command": "git status"})]},
+        {"next": "repeat", "call": ["bash", "{}"]}, {"next": "length", "call": None}]}}}
+    got = probe.reclassified(receipt)["append"]
+    check("a receipt's samples are told apart from the 200 characters it keeps",
+          dict(got) == {"variant": 1, "other": 1, "repeat": 1, "length": 1}, dict(got))
+    check("a row reads repeat / variant / other / end", probe.cells_of(got) == "1 / 1 / 1 / 1", probe.cells_of(got))
     check("no call ends the turn", probe.classify({"content": "Done."}, "stop", keys) == "end")
     check("a reply cut at the output cap", probe.classify({"content": "Let me think"}, "length", keys) == "length")
 

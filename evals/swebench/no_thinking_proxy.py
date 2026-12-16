@@ -93,9 +93,10 @@ CYCLE_INTERRUPT = os.environ.get("CYCLE_INTERRUPT", "0") == "1"
 CYCLE_LAPS = int(os.environ.get("CYCLE_LAPS", "3"))
 # CYCLE_MIN_PERIOD=1 also counts one call made over and over. The default leaves that to the
 # scaffold's guard, which fires at five. Sampled on the two archived Qwen4 sessions that
-# repeat one call (probe_cycle_break.py), this interrupt after three laps is followed by
-# another call in 13 of 16 samples; at twelve laps, where the conversation ends in the
-# scaffold's own interrupt and this one is not added, the same call follows in 31 of 32.
+# repeat one call (probe_cycle_break.py, 16 samples), the same call follows three laps in
+# 13 samples; with this interrupt, in 3, a near-copy of it in 6 and a different step in 7.
+# At twelve laps, where the conversation ends in the scaffold's own interrupt and this one
+# is not added, the same call follows in 31 of 32.
 # The interrupt goes into the request, not into the scaffold's history: it is added again
 # on every request for as long as the cycle is the end of the conversation.
 CYCLE_MIN_PERIOD = int(os.environ.get("CYCLE_MIN_PERIOD", "2"))

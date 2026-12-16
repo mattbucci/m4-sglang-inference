@@ -16,8 +16,10 @@ next turn N times for each way of presenting that conversation:
   collapse_quiet  the first lap only, no interrupt: the model's own rate of
                   starting the second lap
 
-and counts what the next turn is: a call of the cycle again (`repeat`), another
-call (`other`), or no call (`end`). A model whose repeats come from the repeats
+and counts what the next turn is: a call of the cycle again (`repeat`), a call
+that opens like one of them (`variant`: the same tool and the same first 60
+characters of command, code or input, a `cd <dir> &&` aside, which is the same
+script with a line changed), another call (`other`), or no call (`end`). A model whose repeats come from the repeats
 it reads in its own context stops under `collapse` and not under `append`; one
 that repeats from the first lap on does not stop under any of them.
 
@@ -28,6 +30,7 @@ server's generation config decodes them, as in a cell.
     python3 evals/swebench/probe_cycle_break.py runs/<cell> --dry-run     # no server: what would be sent
     python3 evals/swebench/probe_cycle_break.py runs/<cell> --out probe.json
         [--port 23334] [--samples 10] [--laps 6] [--instances a b ...]
+    python3 evals/swebench/probe_cycle_break.py --summarize probe.json [...]  # no server: the tables of receipts
 
 The server must hold the session's context (launch it at the cell's CTX).
 
@@ -41,6 +44,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -149,11 +153,30 @@ def variants(meta: dict, turns: list[dict], start: int, period: int, laps: int) 
             "collapse_quiet": head + flatten(lap, keep_interrupts=False)}
 
 
+PAYLOAD = re.compile(r'"(?:command|code|input|content|pattern|path)":\s*"((?:[^"\\]|\\.)*)')
+CD_PREFIX = re.compile(r"^cd \S+\s*&&\s*")
+STEM_CHARS = 60
+
+
+def call_stem(name: str, arguments: str) -> str:
+    """How a call opens: the tool and the first STEM_CHARS characters of what it
+    runs or writes, read from the argument text (a receipt keeps 200 characters
+    of it, so it may not parse) and without a leading `cd <dir> &&`."""
+    m = PAYLOAD.search(arguments or "")
+    body = CD_PREFIX.sub("", m.group(1) if m else (arguments or ""))
+    return f"{name} {body[:STEM_CHARS]}"
+
+
+def cycle_stems(cycle_keys) -> set:
+    """The stems of a cycle's calls, from their `session_stats.call_key` strings."""
+    return {call_stem(*key.split(" ", 1)) for key in cycle_keys if " " in key}
+
+
 def classify(message: dict, finish: str, cycle_keys: set) -> str:
     calls = message.get("tool_calls") or []
     if not calls:
         return "length" if finish == "length" else "end"
-    keys = set()
+    keys, stems = set(), set()
     for c in calls:
         fn = c.get("function") or {}
         try:
@@ -161,7 +184,63 @@ def classify(message: dict, finish: str, cycle_keys: set) -> str:
         except ValueError:
             args = {}
         keys.add(session_stats.call_key(fn.get("name") or "?", args))
-    return "repeat" if keys & cycle_keys else "other"
+        stems.add(call_stem(fn.get("name") or "?", fn.get("arguments") or ""))
+    if keys & cycle_keys:
+        return "repeat"
+    return "variant" if stems & cycle_stems(cycle_keys) else "other"
+
+
+KINDS = ("repeat", "variant", "other", "end")
+
+
+def cells_of(counts) -> str:
+    """`repeat / variant / other / end` of one arm (a reply cut at the output cap counts as an end)."""
+    return " / ".join(str(counts.get(k, 0) + (counts.get("length", 0) if k == "end" else 0)) for k in KINDS)
+
+
+def reclassified(session: dict) -> dict:
+    """arm -> counts for one session of a receipt, with `variant` told apart from
+    `other` on the stored first call (receipts written before that class have none)."""
+    stems = cycle_stems(session["calls"])
+    out = {}
+    for arm, entry in session["variants"].items():
+        counts = collections.Counter()
+        for sample in entry["samples"]:
+            kind = sample.get("next") or "error"
+            call = sample.get("call")
+            if kind == "other" and call and call_stem(call[0] or "?", call[1] or "") in stems:
+                kind = "variant"
+            counts[kind] += 1
+        out[arm] = counts
+    return out
+
+
+def summarize(paths: list[str]) -> None:
+    """Tables from receipts: one row per session, then the sessions grouped by
+    whether the cycle is one call or several."""
+    for path in paths:
+        data = json.loads(Path(path).read_text())
+        sessions = [s for s in data["sessions"] if "variants" in s]
+        arms = list(sessions[0]["variants"]) if sessions else []
+        print(f"\n{path}: {len(sessions)} sessions, {data.get('samples')} samples an arm, "
+              f"cut after {sessions[0]['cut_after_laps'] if sessions else '?'} laps")
+        print("| Session | period | " + " | ".join(f"{a}: repeat / variant / other / end" for a in arms) + " |")
+        print("|---|--:|" + ":-:|" * len(arms))
+        groups = {"cycles of two to four calls": collections.defaultdict(collections.Counter),
+                  "one call repeated": collections.defaultdict(collections.Counter)}
+        for s in sessions:
+            counts = reclassified(s)
+            group = groups["one call repeated" if s["period"] == 1 else "cycles of two to four calls"]
+            row = []
+            for a in arms:
+                group[a].update(counts[a])
+                same = " (= as_sent)" if a != "as_sent" and s["variants"][a]["messages"] == s["variants"]["as_sent"]["messages"] \
+                    and s["variants"][a]["chars"] == s["variants"]["as_sent"]["chars"] else ""
+                row.append(cells_of(counts[a]) + same)
+            print(f"| `{s['instance']}` | {s['period']} | " + " | ".join(row) + " |")
+        for name, group in groups.items():
+            if group:
+                print(f"| {name} | | " + " | ".join(cells_of(group[a]) for a in arms) + " |")
 
 
 def request_body(fixture: dict, messages: list, max_tokens: int, model: str | None = None,
@@ -192,7 +271,9 @@ def ask(base_url: str, fixture: dict, messages: list, max_tokens: int, timeout: 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run")
+    ap.add_argument("run", nargs="?")
+    ap.add_argument("--summarize", nargs="+", default=None, metavar="RECEIPT",
+                    help="no server: print the tables of receipts written with --out, with `variant` counted apart")
     ap.add_argument("--instances", nargs="*", default=None, help="default: every session with a cycle of --min-cycle turns")
     ap.add_argument("--min-cycle", type=int, default=10)
     ap.add_argument("--laps", type=int, default=6, help="how many laps into the cycle the cut is")
@@ -210,6 +291,11 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--dry-run", action="store_true", help="build the requests and print their sizes; send nothing")
     a = ap.parse_args()
+    if a.summarize:
+        summarize(a.summarize)
+        return
+    if not a.run:
+        ap.error("a run directory, or --summarize RECEIPT")
     fixture = json.loads(Path(a.fixture).read_text())
     base_url = a.base_url or f"http://127.0.0.1:{a.port}"
     run = Path(a.run)
@@ -267,7 +353,7 @@ def main():
         if a.out and not a.dry_run:
             Path(a.out).write_text(json.dumps({"run": str(run), "samples": a.samples, "sessions": results}, indent=1) + "\n")
     if not a.dry_run and results:
-        print("\n| Instance | period | " + " | ".join(f"{v}: repeat / other / end" for v in a.variants) + " |")
+        print("\n| Instance | period | " + " | ".join(f"{v}: repeat / variant / other / end" for v in a.variants) + " |")
         print("|---|--:|" + ":-:|" * len(a.variants))
         total = {v: collections.Counter() for v in a.variants}
         for r in results:
@@ -275,12 +361,9 @@ def main():
             for v in a.variants:
                 c = r["variants"][v]["next"]
                 total[v].update(c)
-                cells.append(f"{c.get('repeat', 0)} / {c.get('other', 0)} / {c.get('end', 0) + c.get('length', 0)}"
-                             + (" (= as_sent)" if r["variants"][v].get("same_request_as") else ""))
+                cells.append(cells_of(c) + (" (= as_sent)" if r["variants"][v].get("same_request_as") else ""))
             print(f"| `{r['instance']}` | {r['period']} | " + " | ".join(cells) + " |")
-        print("| all | | " + " | ".join(
-            f"{total[v].get('repeat', 0)} / {total[v].get('other', 0)} / {total[v].get('end', 0) + total[v].get('length', 0)}"
-            for v in a.variants) + " |")
+        print("| all | | " + " | ".join(cells_of(total[v]) for v in a.variants) + " |")
 
 
 if __name__ == "__main__":
