@@ -398,21 +398,21 @@ evals/swebench/
 ├── smoke.sh                 # one preset: serve, proxy, rollout, teardown
 ├── run_rollouts.py          # scaffold driver (omp default, opencode) + SWE-bench loader
 ├── sandbox.py               # the per-instance seatbelt profile (network, second copies)
-├── eval_env.py              # per-instance environment builder (rollout and scorer)
+├── eval_env.py              # per-instance environment builder (rollout and scorer), the loopback httpbin
 ├── build_envs.py            # builds each instance's environment, no model (preflight)
 ├── scorecard_instances.txt  # the 26 instances of a cell
 ├── no_thinking_proxy.py     # proxy on 23335: thinking off (or left alone), tool-schema reorder,
-│                            # opt-in interrupt for tool-call cycles (CYCLE_INTERRUPT=1)
+│                            # opt-in interrupt for tool-call cycles (CYCLE_INTERRUPT=1, CYCLE_MIN_PERIOD)
 ├── vendor_omp.sh            # installs the sha-pinned omp binary into bin/ (gitignored)
 ├── opencode.json            # opencode provider config, the archived lane only
-├── score_local.py           # local-venv scoring
+├── score_local.py           # local-venv scoring; --gold scores the dataset's own patches
 ├── audit_rollouts.py        # leak-channel audit of archived sessions
-├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above
+├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above; --audit, --docker
 ├── compare_cells.py         # paired comparison of two cells
 ├── session_stats.py         # what a cell's sessions did: turns, tool calls and what came back, test runs, loops
 ├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions
 ├── probe_cycle_break.py     # samples a served model's next turn inside an archived call cycle: as sent,
-│                            # with an interrupt appended, with the repeated laps taken out
+│                            # with an interrupt appended, with the repeated laps taken out; --summarize
 ├── capture_request.py       # stub endpoint that records what a scaffold sends (omp-request-18.12.2.json)
 ├── aggregate.py             # per-model totals over every archived run (engagement only)
 ├── perinst.sh, bakeoff.sh   # fresh server per instance; one instance across presets
