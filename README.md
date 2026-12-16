@@ -90,7 +90,7 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `qwen4` (MTP head) | omp | 19/26 | 8/26 | 242 min |
 | `qwen4`, no test environments | omp | 21/26 | 7/26, Docker 7/26 | 226 min |
 | `coder-30b` | omp | 25/26 | 4/26 | 147 min |
-| `nemotron-30b` | omp | 16/26 | 3/26 | 123 min |
+| `nemotron-30b` | omp | 18/26 | 2/26 | 119 min |
 | `qwen3-moe` | omp | 11/26 | 1/26 | 58 min |
 | `qwen36` | opencode | 26/26 | 8/26 | 87 min |
 

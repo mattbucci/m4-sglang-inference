@@ -1,0 +1,72 @@
+diff --git a/test_conf.py b/test_conf.py
+new file mode 100644
+index 000000000..b533671da
+--- /dev/null
++++ b/test_conf.py
+@@ -0,0 +1,2 @@
++extensions = ['sphinx.ext.autodoc']
++autodoc_typehints = 'description'
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 000000000..be09d9843
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,16 @@
++"""Test issue with *args and **kwargs documentation."""
++
++class _ClassWithDocumentedInitAndStarArgs:
++    """Class docstring."""
++
++    def __init__(self, x: int, *args: int, **kwargs: int) -> None:
++        """Init docstring.
++        
++        :param x: Some integer
++        :param *args: Some integer
++        :param **kwargs: Some integer
++        """
++        pass
++
++if __name__ == "__main__":
++    obj = _ClassWithDocumentedInitAndStarArgs(1, 2, 3)
+diff --git a/test_project/index.rst b/test_project/index.rst
+new file mode 100644
+index 000000000..edfb15698
+--- /dev/null
++++ b/test_project/index.rst
+@@ -0,0 +1,6 @@
++.. test documentation
++
++Test of the issue with *args and **kwargs documentation.
++
++.. automodule:: test_module
++   :members:
+diff --git a/test_project/src/__init__.py b/test_project/src/__init__.py
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/test_project/test_conf.py b/test_project/test_conf.py
+new file mode 100644
+index 000000000..b533671da
+--- /dev/null
++++ b/test_project/test_conf.py
+@@ -0,0 +1,2 @@
++extensions = ['sphinx.ext.autodoc']
++autodoc_typehints = 'description'
+diff --git a/test_project/test_module.py b/test_project/test_module.py
+new file mode 100644
+index 000000000..39ed54f3a
+--- /dev/null
++++ b/test_project/test_module.py
+@@ -0,0 +1,13 @@
++"""Test module."""
++
++class _ClassWithDocumentedInitAndStarArgs:
++    """Class docstring."""
++
++    def __init__(self, x: int, *args: int, **kwargs: int) -> None:
++        """Init docstring.
++        
++        :param x: Some integer
++        :param *args: Some integer
++        :param **kwargs: Some integer
++        """
++        pass

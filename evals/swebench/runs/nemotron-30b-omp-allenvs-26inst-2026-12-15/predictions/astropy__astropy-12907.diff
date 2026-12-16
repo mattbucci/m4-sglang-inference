@@ -1,0 +1,37 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..c15c41e72
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++
++from astropy.modeling import models as m
++from astropy.modeling.separable import separability_matrix
++
++print("=== Testing separability matrix for nested CompoundModels ===")
++
++# Simple case 1: Two Linear1D models connected with &
++cm = m.Linear1D(10) & m.Linear1D(5)
++print("\n1. Simple compound model (Linear1D & Linear1D):")
++result1 = separability_matrix(cm)
++print(result1)
++print("Expected: diagonal matrix with True on diagonal")
++
++# More complex case: Pix2Sky_TAN with Linear1D models
++print("\n2. Complex model (Pix2Sky_TAN & Linear1D & Linear1D):")
++complex_cm = m.Pix2Sky_TAN() & m.Linear1D(10) & m.Linear1D(5)
++result2 = separability_matrix(complex_cm)
++print(result2)
++print("Expected: block diagonal matrix")
++
++# Nested case: Pix2Sky_TAN with the compound model
++print("\n3. Nested model (Pix2Sky_TAN & (Linear1D & Linear1D)):")
++nested_cm = m.Pix2Sky_TAN() & cm
++result3 = separability_matrix(nested_cm)
++print(result3)
++print("Actual result shows unexpected dependencies")
++
++print("\nAnalyzing the issue...")
++print("In case 3, we expect the output to show that the Linear1D models are still separable")
++print("but the current result shows dependencies that shouldn't exist.")

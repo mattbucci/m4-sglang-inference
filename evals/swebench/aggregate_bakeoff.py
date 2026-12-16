@@ -37,8 +37,8 @@ CELLS = [
      "sealed_reruns": ["runs/qwen38-27b-omp-sealed-rerun-2026-12-14"]},
     {"key": "qwen3-moe-omp", "label": "qwen3-moe, omp", "preset": "qwen3-moe", "scaffold": "omp",
      "run": "runs/qwen3-moe-26inst-omp-2026-11-13", "wall_min": 58},
-    {"key": "nemotron-30b-omp", "label": "nemotron-30b, omp", "preset": "nemotron-30b", "scaffold": "omp",
-     "run": "runs/nemotron-30b-intent-last-omp-26inst-2026-12-06", "wall_min": 123},
+    {"key": "nemotron-30b-omp", "label": "nemotron-30b, omp, test environments", "preset": "nemotron-30b",
+     "scaffold": "omp", "run": "runs/nemotron-30b-omp-allenvs-26inst-2026-12-15", "wall_min": 119},
     {"key": "qwen36-opencode", "label": "qwen36, opencode", "preset": "qwen36", "scaffold": "opencode",
      "run": "runs/qwen36-26inst-p023-2026-10-31", "wall_min": 87,
      # `git -C <checkout> log --all --grep=11148`, then `git show` of the fix commit: the patch is

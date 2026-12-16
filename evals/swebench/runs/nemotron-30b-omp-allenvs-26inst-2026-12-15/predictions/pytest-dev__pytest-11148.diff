@@ -1,0 +1,155 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100755
+index 000000000..a8b975262
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""
++Script to reproduce the issue with duplicate module imports when using importlib mode.
++"""
++
++import sys
++import os
++
++# Simulate the problematic scenario
++def simulate_duplicate_import():
++    """Simulate having two versions of the same module loaded"""
++    
++    # Create a mock module structure in sys.modules
++    if 'pmxbot.logging' not in sys.modules:
++        # Create a mock logging module
++        class MockLogger:
++            def __init__(self):
++                pass
++        
++        # Add it to sys.modules to simulate one version
++        sys.modules['pmxbot.logging'] = type('Module', (), {'Logger': MockLogger()})()
++        
++        # Now simulate another import creating a second version
++        import types
++        if 'pmxbot.logging' in sys.modules:
++            # Create a second instance and replace it
++            new_module = types.ModuleType('pmxbot.logging')
++            new_module.Logger = type('Logger', (), {'store': type('store', (), {})()})()
++            sys.modules['pmxbot.logging'] = new_module
++            
++        # Check what we have
++        print("pmxbot.logging in sys.modules:", 'pmxbot.logging' in sys.modules)
++        if 'pmxbot.logging' in sys.modules:
++            current = sys.modules['pmxbot.logging']
++            print("Current Logger type:", type(current.Logger))
++            print("Has store attribute:", hasattr(current.Logger, 'store'))
++            
++            # Try to access store
++            try:
++                if hasattr(current.Logger, 'store'):
++                    print("SUCCESS: Logger.store exists")
++                else:
++                    print("ERROR: Logger.store missing")
++                    return False
++            except Exception as e:
++                print(f"ERROR accessing store: {e}")
++                return False
++        return True
++    
++    return True
++
++if __name__ == "__main__":
++    print("Testing duplicate import scenario...")
++    success = simulate_duplicate_import()
++    if not success:
++        print("Reproduction successful - issue reproduced")
++        sys.exit(1)
++    else:
++        print("Issue not reproduced")
++        sys.exit(0)
+diff --git a/test_namespace_conflict.py b/test_namespace_conflict.py
+new file mode 100644
+index 000000000..32f624ed7
+--- /dev/null
++++ b/test_namespace_conflict.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""
++Test to reproduce the namespace package import conflict issue.
++"""
++
++import sys
++import tempfile
++import os
++import shutil
++from unittest.mock import patch
++
++def test_namespace_conflict():
++    """Test that demonstrates the conflict with namespace packages"""
++    
++    # Create temporary directories to simulate the issue
++    with tempfile.TemporaryDirectory() as temp_dir:
++        # Create a structure that mimics namespace packages
++        pkg_dir = os.path.join(temp_dir, 'pmxbot')
++        subpkg_dir = os.path.join(pkg_dir, 'logging')
++        test_dir = os.path.join(pkg_dir, 'unit', 'test_commands', 'logging')
++        
++        os.makedirs(subpkg_dir, exist_ok=True)
++        os.makedirs(test_dir, exist_ok=True)
++        
++        # Create __init__.py files to make them packages
++        with open(os.path.join(pkg_dir, '__init__.py'), 'w') as f:
++            f.write('')
++        with open(os.path.join(subpkg_dir, '__init__.py'), 'w') as f:
++            f.write('')
++        with open(os.path.join(test_dir, '__init__.py'), 'w') as f:
++            f.write('')
++            
++        # Add the main package to sys.path
++        if pkg_dir not in sys.path:
++            sys.path.insert(0, pkg_dir)
++            
++        # Import the logging module from the main package
++        try:
++            import pmxbot.logging as main_logging
++            main_logger = main_logging.Logger
++        except ImportError as e:
++            print(f"Failed to import main logging: {e}")
++            return False
++            
++        # Now simulate importing from the test directory
++        test_pkg_dir = os.path.join(temp_dir, 'pmxbot', 'unit', 'test_commands')
++        if test_pkg_dir not in sys.path:
++            sys.path.insert(0, test_pkg_dir)
++            
++        # This might cause conflicts
++        try:
++            import pmxbot.logging as test_logging_override
++        except ImportError as e:
++            print(f"Failed to import test logging: {e}")
++            
++        # Check if we have conflicts
++        if 'pmxbot.logging' in sys.modules:
++            logging_module = sys.modules['pmxbot.logging']
++            print(f"Main logging module: {main_logging}")
++            if hasattr(logging_module, 'Logger'):
++                logger_class = logging_module.Logger
++                print(f"Logger class: {logger_class}")
++                if hasattr(logger_class, 'store'):
++                    print("SUCCESS: Logger has store attribute")
++                    return True
++                else:
++                    print("ERROR: Logger missing store attribute")
++                    return False
++        else:
++            print("pmxbot.logging not found in sys.modules")
++            return False
++            
++        return True
++
++if __name__ == "__main__":
++    print("Testing namespace conflict...")
++    success = test_namespace_conflict()
++    if success:
++        print("Test passed")
++        sys.exit(0)
++    else:
++        print("Test failed")
++        sys.exit(1)

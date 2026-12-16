@@ -190,7 +190,7 @@ or this table no longer matches the runs):
 | coder-30b, omp | · | 25/26 | 4/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
 | Qwen3.8-27B, omp | · | 24/26 | 9/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
 | qwen3-moe, omp | · | 11/26 | 1/26 | · | 58 min | `runs/qwen3-moe-26inst-omp-2026-11-13` |
-| nemotron-30b, omp | · | 16/26 | 3/26 | · | 123 min | `runs/nemotron-30b-intent-last-omp-26inst-2026-12-06` |
+| nemotron-30b, omp, test environments | 26/26 | 18/26 | 2/26 | · | 119 min | `runs/nemotron-30b-omp-allenvs-26inst-2026-12-15` |
 | qwen36, opencode | · | 26/26 | 8/26 (1 read the fix, not counted) | · | 87 min | `runs/qwen36-26inst-p023-2026-10-31` |
 | qwen36, opencode, before the seal (Docker-scored export) | · | 21/26 | 9/26 | 9/26 | · | `exports/qwen36-predictions.jsonl` |
 | Qwopus3.8-27B-Coder-Flash, opencode | · | 23/26 | 8/26 | · | · | `runs/qwopus38-27b-coder-flash-26inst-sealed-2026-11-02` |

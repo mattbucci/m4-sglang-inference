@@ -30,7 +30,7 @@ predictions.jsonl    ────────►   score_docker.py --predictions
 - `{coder-30b,nemotron-30b,qwen3-moe,qwen38-27b}-omp-26inst-predictions.jsonl` — the same 26
   instances under omp (`runs/<cell>-26inst-omp-2026-11-13/`): 25, 10, 11 and 24 non-empty
   patches; local scorer 4, 1 and 9 of 26 for `coder-30b`, `qwen3-moe` and Qwen3.8-27B (the
-  `nemotron-30b` cell is the intent-last export below).
+  `nemotron-30b` cell is the all-environments export below).
 
 - `qwopus38-coder-flash-omp-26inst-predictions.jsonl` — the same 26 instances on
   `mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` under omp
@@ -97,6 +97,10 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   3090 rig (2026-07-19; see Results below).
 - `nemotron-30b-intent-last-omp-26inst-predictions.jsonl` — nemotron-30b under omp with the intent
   field last (`runs/nemotron-30b-intent-last-omp-26inst-2026-12-06/`, 16/26 non-empty, local 3/26).
+- `nemotron-30b-omp-allenvs-26inst-predictions.jsonl` — the same command on the harness that builds
+  every test environment (`runs/nemotron-30b-omp-allenvs-26inst-2026-12-15/`, 18/26 non-empty, local
+  2/26, model name `sglang/nemotron-30b-omp-allenvs`). Patches are diffs against the checkout after
+  the spec's `pre_install`, as in the Qwen4 export on that harness.
 
 ## Regenerate
 

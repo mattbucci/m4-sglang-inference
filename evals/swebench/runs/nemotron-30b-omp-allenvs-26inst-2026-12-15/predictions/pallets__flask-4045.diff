@@ -1,0 +1,144 @@
+diff --git a/simple_test.py b/simple_test.py
+new file mode 100644
+index 00000000..a3d06c45
+--- /dev/null
++++ b/simple_test.py
+@@ -0,0 +1,18 @@
++import sys
++sys.path.insert(0, './src')
++
++from flask import Flask, Blueprint
++
++app = Flask('test')
++print("Creating blueprint with dot...")
++bp = Blueprint('contains.dot', __name__)
++print("Registering blueprint...")
++try:
++    app.register_blueprint(bp)
++    print("ERROR: Should have failed!")
++except ValueError as e:
++    print(f"Got expected error: {e}")
++    if "cannot contain dots" in str(e):
++        print("SUCCESS: Validation working!")
++    else:
++        print("ERROR: Wrong error message")
+diff --git a/src/flask/app.py b/src/flask/app.py
+index f0f31486..946c73a9 100644
+--- a/src/flask/app.py
++++ b/src/flask/app.py
+@@ -1020,6 +1020,9 @@ class Flask(Scaffold):
+ 
+         .. versionadded:: 0.7
+         """
++        # Validate that blueprint names do not contain dots
++        if "." in blueprint.name:
++            raise ValueError(f"Blueprint name '{blueprint.name}' cannot contain dots.")
+         blueprint.register(self, options)
+ 
+     def iter_blueprints(self) -> t.ValuesView["Blueprint"]:
+diff --git a/test_my_validation.py b/test_my_validation.py
+new file mode 100644
+index 00000000..00c6fa50
+--- /dev/null
++++ b/test_my_validation.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, './src')
++
++from flask import Flask, Blueprint
++
++def test_validation():
++    print("Testing blueprint name validation...")
++    
++    app = Flask('test')
++    
++    # Test 1: Valid names should work
++    print("\n1. Testing valid blueprint names...")
++    try:
++        bp1 = Blueprint('normal', __name__)
++        bp2 = Blueprint('valid_name', __name__)
++        app.register_blueprint(bp1)
++        app.register_blueprint(bp2)
++        print("✓ Valid names work correctly")
++        return True
++    except Exception as e:
++        print(f"✗ Valid names failed: {e}")
++        return False
++    
++    # Test 2: Invalid names should fail
++    print("\n2. Testing invalid blueprint names...")
++    bp_invalid = Blueprint('contains.dot', __name__)
++    try:
++        app.register_blueprint(bp_invalid)
++        print("✗ Should have failed but didn't")
++        return False
++    except ValueError as e:
++        if "cannot contain dots" in str(e):
++            print("✓ Correctly rejected name with dot")
++        else:
++            print(f"✗ Wrong error message: {e}")
++            return False
++    except Exception as e:
++        print(f"✗ Unexpected exception: {e}")
++        return False
++    
++    # Test 3: Edge cases
++    print("\n3. Testing edge cases...")
++    edge_cases = ['.starts', 'ends.', '..double..']
++    for name in edge_cases:
++        bp = Blueprint(name, __name__)
++        try:
++            app.register_blueprint(bp)
++            print(f"✗ Should have failed for '{name}'")
++            return False
++        except ValueError as e:
++            if "cannot contain dots" in str(e):
++                print(f"✓ Correctly rejected '{name}'")
++            else:
++                print(f"✗ Wrong error for '{name}': {e}")
++                return False
++    
++    print("\nAll tests passed! ✓")
++    return True
++
++if __name__ == '__main__':
++    success = test_validation()
++    sys.exit(0 if success else 1)
+diff --git a/test_validation.py b/test_validation.py
+new file mode 100644
+index 00000000..07b7d8e1
+--- /dev/null
++++ b/test_validation.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, '/src')
++
++from flask import Flask
++from flask.blueprints import Blueprint
++
++def test_blueprint_name_validation():
++    app = Flask('test')
++    
++    # Create a blueprint with a name containing a dot
++    bp = Blueprint('test.blueprint', __name__)
++    
++    try:
++        app.register_blueprint(bp)
++        print("ERROR: Should have raised ValueError for name with dot")
++        return False
++    except ValueError as e:
++        if "cannot contain dots" in str(e):
++            print("SUCCESS: Correctly raised ValueError for name with dot")
++            return True
++        else:
++            print(f"ERROR: Wrong ValueError message: {e}")
++            return False
++    except Exception as e:
++        print(f"ERROR: Unexpected exception: {e}")
++        return False
++
++if __name__ == '__main__':
++    success = test_blueprint_name_validation()
++    sys.exit(0 if success else 1)
