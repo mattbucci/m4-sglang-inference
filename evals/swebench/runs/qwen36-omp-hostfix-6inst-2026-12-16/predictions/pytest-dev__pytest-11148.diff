@@ -1,0 +1,17 @@
+diff --git a/src/_pytest/pathlib.py b/src/_pytest/pathlib.py
+index e43310ef0..6cfbac598 100644
+--- a/src/_pytest/pathlib.py
++++ b/src/_pytest/pathlib.py
+@@ -533,6 +533,12 @@ def import_path(
+ 
+         if spec is None:
+             raise ImportError(f"Can't find module {module_name} at location {path}")
++        existing_mod = sys.modules.get(module_name)
++        if (
++            existing_mod is not None
++            and getattr(existing_mod, "__file__", None) == str(path)
++        ):
++            return existing_mod
+         mod = importlib.util.module_from_spec(spec)
+         sys.modules[module_name] = mod
+         spec.loader.exec_module(mod)  # type: ignore[union-attr]

@@ -1,0 +1,16 @@
+diff --git a/requests/sessions.py b/requests/sessions.py
+index 425db22..54bc251 100644
+--- a/requests/sessions.py
++++ b/requests/sessions.py
+@@ -143,6 +143,11 @@ class SessionRedirectMixin(object):
+                     del prepared_request.headers['Content-Length']
+ 
+                 prepared_request.body = None
++            # Persist method and body changes to the original request
++            # so subsequent redirect iterations copy the updated state
++            req.method = method
++            req.body = prepared_request.body
++            req.headers = prepared_request.headers
+ 
+             headers = prepared_request.headers
+             try:
