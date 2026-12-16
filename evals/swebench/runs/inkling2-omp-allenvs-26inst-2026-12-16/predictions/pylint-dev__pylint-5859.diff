@@ -1,0 +1,30 @@
+diff --git a/pylint/checkers/misc.py b/pylint/checkers/misc.py
+index 69149e61..50276efd 100644
+--- a/pylint/checkers/misc.py
++++ b/pylint/checkers/misc.py
+@@ -119,11 +119,22 @@ class EncodingChecker(BaseChecker):
+     def open(self):
+         super().open()
+ 
+-        notes = "|".join(re.escape(note) for note in self.config.notes)
++        def _note_rgx(note):
++            escaped = re.escape(note)
++            # A trailing word boundary only matches after a word character,
++            # so it must not be added to tags that end with punctuation.
++            if re.search(r"\w$", note):
++                escaped += r"\b"
++            return escaped
++
++        notes = "|".join(_note_rgx(note) for note in self.config.notes)
+         if self.config.notes_rgx:
+-            regex_string = rf"#\s*({notes}|{self.config.notes_rgx})\b"
++            rgx = self.config.notes_rgx
++            if re.search(r"\w$", rgx):
++                rgx += r"\b"
++            regex_string = rf"#\s*({notes}|{rgx})"
+         else:
+-            regex_string = rf"#\s*({notes})\b"
++            regex_string = rf"#\s*({notes})"
+ 
+         self._fixme_pattern = re.compile(regex_string, re.I)
+ 

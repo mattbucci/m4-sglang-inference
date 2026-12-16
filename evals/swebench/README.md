@@ -225,6 +225,7 @@ or this table no longer matches the runs):
 | Qwopus3.8-27B-Coder-Flash, omp | · | 23/26 | 9/26 | · | 384 min | `runs/qwopus38-coder-flash-26inst-omp-2026-11-30` |
 | Qwen3.8-27B, opencode | · | 22/26 | 11/26 (1 read the fix, not counted) | · | · | `runs/qwen38-27b-community-26inst-sealed-2026-11-02` |
 | Flint oQ8e, omp bash-only | · | 5/26 | 0/26 | · | 780 min | `runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08` |
+| Inkling-2-Mini, omp, test environments | 26/26 | 22/26 | 13/26 | · | 357 min | `runs/inkling2-omp-allenvs-26inst-2026-12-16` |
 | Inkling-2-Mini, omp | · | 19/26 | 14/26 (1 read the fix, not counted) | · | 441 min | `runs/inkling2-26inst-omp-2026-11-29` |
 | Inkling-2-Mini + LoopCD, omp | · | 20/26 | 12/26 (1 rerun sealed) (1 read the fix, not counted) | · | 475 min | `runs/inkling2-loopcd-26inst-omp-2026-11-29` |
 | Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 13/26 (3 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |

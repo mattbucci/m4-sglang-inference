@@ -54,6 +54,11 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
   14/26, model name `sglang/inkling2`.
 
+- `inkling2-omp-allenvs-26inst-predictions.jsonl` — the same command on the harness that builds every
+  test environment (`runs/inkling2-omp-allenvs-26inst-2026-12-16/`, 22/26 non-empty, local scorer
+  13/26, model name `sglang/inkling2-omp-allenvs`). Patches are diffs against the checkout after the
+  spec's `pre_install`.
+
 - `inkling2-loopcd-hidden-omp-26inst-predictions.jsonl` — the same 26 instances with LoopCD-Hidden
   (`runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01/`, patch 074, strength 0.25): 20/26 non-empty,
   local scorer 13/26, model name `sglang/inkling2-loopcd-hidden`.

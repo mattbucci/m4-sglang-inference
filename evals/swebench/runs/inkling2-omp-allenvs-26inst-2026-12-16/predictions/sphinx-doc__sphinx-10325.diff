@@ -1,0 +1,60 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..1cce98bb6 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -110,11 +110,11 @@ def exclude_members_option(arg: Any) -> Union[object, Set[str]]:
+ 
+ 
+ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+-    """Used to convert the :members: option to auto directives."""
++    """Used to convert the :inherited-members: option to auto directives."""
+     if arg in (None, True):
+-        return 'object'
++        return {'object'}
+     else:
+-        return arg
++        return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -681,17 +681,30 @@ class Documenter:
+         """
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
+-                for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
+-                        # given member is a member of specified *super class*
+-                        return True
+-                    elif name in cls.__dict__:
++                inherited_members = self.options.inherited_members
++                if isinstance(inherited_members, str):
++                    inherited_members = {x.strip() for x in inherited_members.split(',') if x.strip()}
++                if inherited_members:
++                    for cls in self.object.__mro__:
++                        defining = name in cls.__dict__
++                        if not defining:
++                            defining = name in self.get_attr(cls, '__annotations__', {})
++                        if not defining and isinstance(obj, ObjectMember):
++                            defining = obj.class_ is cls
++                        if not defining:
++                            continue
++                        if cls is self.object:
++                            # the member is defined in the object itself
++                            return False
++                        # the member is inherited from *cls*; it is ignored
++                        # if *cls* is a specified super class or one of its ancestors
++                        for ignored_name in inherited_members:
++                            for ignored_cls in self.object.__mro__:
++                                if (ignored_cls.__name__ == ignored_name
++                                        and ignored_cls is not self.object
++                                        and issubclass(ignored_cls, cls)):
++                                    return True
+                         return False
+-                    elif name in self.get_attr(cls, '__annotations__', {}):
+-                        return False
+-                    elif isinstance(obj, ObjectMember) and obj.class_ is cls:
+-                        return False
+-
+             return False
+ 
+         ret = []

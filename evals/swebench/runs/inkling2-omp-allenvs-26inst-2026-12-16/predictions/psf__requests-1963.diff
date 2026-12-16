@@ -1,0 +1,34 @@
+diff --git a/requests/sessions.py b/requests/sessions.py
+index 425db22..c08e54d 100644
+--- a/requests/sessions.py
++++ b/requests/sessions.py
+@@ -87,9 +87,9 @@ class SessionRedirectMixin(object):
+ 
+         i = 0
+ 
+-        while resp.is_redirect:
+-            prepared_request = req.copy()
++        prepared_request = req.copy()
+ 
++        while resp.is_redirect:
+             resp.content  # Consume socket so it can be released
+ 
+             if i >= self.max_redirects:
+@@ -99,7 +99,7 @@ class SessionRedirectMixin(object):
+             resp.close()
+ 
+             url = resp.headers['location']
+-            method = req.method
++            method = prepared_request.method
+ 
+             # Handle redirection without scheme (see: RFC 1808 Section 4)
+             if url.startswith('//'):
+@@ -118,6 +118,8 @@ class SessionRedirectMixin(object):
+             else:
+                 url = requote_uri(url)
+ 
++            prepared_request = prepared_request.copy()
++
+             prepared_request.url = to_native_string(url)
+ 
+             # http://www.w3.org/Protocols/rfc2616/rfc2616-sec10.html#sec10.3.4

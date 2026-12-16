@@ -1,0 +1,92 @@
+diff --git a/repro/conftest.py b/repro/conftest.py
+new file mode 100644
+index 000000000..0f1c81d0d
+--- /dev/null
++++ b/repro/conftest.py
+@@ -0,0 +1,14 @@
++import sys, traceback
++import _pytest.python
++import _pytest.doctest
++
++def trace(name):
++    orig = getattr(sys.modules[name], "import_path")
++    def traced(path, **kwargs):
++        print(f"\nimport_path({path}, mode={kwargs.get('mode')})")
++        traceback.print_stack(limit=14)
++        return orig(path, **kwargs)
++    setattr(sys.modules[name], "import_path", traced)
++
++trace("_pytest.python")
++trace("_pytest.doctest")
+diff --git a/repro/pmxbot/__init__.py b/repro/pmxbot/__init__.py
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/repro/pmxbot/core.py b/repro/pmxbot/core.py
+new file mode 100644
+index 000000000..e9540bc33
+--- /dev/null
++++ b/repro/pmxbot/core.py
+@@ -0,0 +1,5 @@
++from pmxbot import logging
++
++def initialize(config):
++    logging.Logger.store = config
++    return object()
+diff --git a/repro/pmxbot/logging.py b/repro/pmxbot/logging.py
+new file mode 100644
+index 000000000..c9b5b44d5
+--- /dev/null
++++ b/repro/pmxbot/logging.py
+@@ -0,0 +1,12 @@
++"""Some module.
++
++>>> x = 1
++>>> x
++1
++"""
++
++class Logger:
++    pass
++
++def initialize():
++    Logger.store = "initialized"
+diff --git a/repro/pytest.ini b/repro/pytest.ini
+new file mode 100644
+index 000000000..d8638c35e
+--- /dev/null
++++ b/repro/pytest.ini
+@@ -0,0 +1,2 @@
++[pytest]
++addopts = --import-mode=importlib --doctest-modules
+diff --git a/repro/tests/unit/test_commands.py b/repro/tests/unit/test_commands.py
+new file mode 100644
+index 000000000..deea3eaaa
+--- /dev/null
++++ b/repro/tests/unit/test_commands.py
+@@ -0,0 +1,12 @@
++import sys
++from pmxbot import core
++from pmxbot import logging
++
++def test_commands():
++    for k, v in list(sys.modules.items()):
++        if "pmxbot" in k:
++            print(f"sys.modules[{k!r}] id={id(v)} name={v.__name__} file={getattr(v, '__file__', None)} path={getattr(v, '__path__', None)}")
++    print("test module's logging id:", id(logging), getattr(logging, "__file__", None))
++    print("core's logging attr id:", id(core.logging))
++    core.initialize("config-value")
++    print("logging.Logger.store:", getattr(logging.Logger, "store", "MISSING"))
+diff --git a/repro/tests/unit/test_doctest_in_test_module.py b/repro/tests/unit/test_doctest_in_test_module.py
+new file mode 100644
+index 000000000..9282e0485
+--- /dev/null
++++ b/repro/tests/unit/test_doctest_in_test_module.py
+@@ -0,0 +1,8 @@
++"""
++>>> x = 1
++>>> x
++1
++"""
++
++def test_foo():
++    assert True

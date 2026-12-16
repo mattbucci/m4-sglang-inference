@@ -65,6 +65,8 @@ CELLS = [
      "leaked": ["sphinx-doc__sphinx-10325"]},
     {"key": "flint-omp", "label": "Flint oQ8e, omp bash-only", "preset": "flint", "scaffold": "omp",
      "run": "runs/flint-oQ8e-26inst-omp-bashonly-remap-sealed-2026-11-08", "wall_min": 780},
+    {"key": "inkling2-omp-allenvs", "label": "Inkling-2-Mini, omp, test environments", "preset": "inkling2",
+     "scaffold": "omp", "run": "runs/inkling2-omp-allenvs-26inst-2026-12-16", "wall_min": 357},
     {"key": "inkling2-omp", "label": "Inkling-2-Mini, omp", "preset": "inkling2", "scaffold": "omp",
      "run": "runs/inkling2-26inst-omp-2026-11-29", "wall_min": 441,
      # The cells below ran before the copy seal. These sessions read the answer: the host's

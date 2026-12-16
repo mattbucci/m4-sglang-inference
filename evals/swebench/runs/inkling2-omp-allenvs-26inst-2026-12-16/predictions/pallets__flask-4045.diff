@@ -1,0 +1,25 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index d546dcab..4d775106 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -5,6 +5,7 @@ Version 2.0.1
+ 
+ Unreleased
+ 
++-   Raise a ``ValueError`` when the blueprint name contains a dot. :issue:`4045`
+ -   Re-add the ``filename`` parameter in ``send_from_directory``. The
+     ``filename`` parameter has been renamed to ``path``, the old name
+     is deprecated. :pr:`4019`
+diff --git a/src/flask/blueprints.py b/src/flask/blueprints.py
+index 5fb84d86..8a9ca7ea 100644
+--- a/src/flask/blueprints.py
++++ b/src/flask/blueprints.py
+@@ -188,6 +188,8 @@ class Blueprint(Scaffold):
+             template_folder=template_folder,
+             root_path=root_path,
+         )
++        if "." in name:
++            raise ValueError("The name of a blueprint cannot contain a dot")
+         self.name = name
+         self.url_prefix = url_prefix
+         self.subdomain = subdomain

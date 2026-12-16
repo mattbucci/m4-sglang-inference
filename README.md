@@ -83,7 +83,7 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | Cell | Scaffold | Non-empty | Resolved | Wall |
 |------|----------|:---------:|:--------:|-----:|
 | **`qwen36`** | omp | 26/26 | **10/26** | 113 min |
-| `inkling2` (Inkling-2-Mini, DSpark) | omp | 19/26 | 14/26 | 441 min |
+| `inkling2` (Inkling-2-Mini, DSpark) | omp | 22/26 | 13/26 | 357 min |
 | `flint` (oQ8e, thinking on) | omp | 21/26 | 12/26 | 372 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 11/26 | 476 min |
 | Qwopus3.8-27B-Coder-Flash | omp | 23/26 | 9/26 | 384 min |
