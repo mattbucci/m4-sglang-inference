@@ -74,7 +74,12 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   two-to-four-call cycle with unchanged results; replayed over the archive it fires in 3 to 5
   sessions of each Qwen4 cell and in none of qwen36, the dense 27B builds, nemotron-30b or
   Inkling (`evals/swebench/replay_cycles.py`). It has not been run against a served model;
-  `evals/swebench/probe_cycle_break.py` is the check of whether Qwen4 heeds one.
+  `evals/swebench/probe_cycle_break.py` is the check of whether Qwen4 heeds one. The cycles
+  come with thinking off: the R9700 rig's FP8 build has none in 736 thinking sessions and 19
+  in 300 thinking-off ones. On these 26 instances its thinking-off lane has one session in a
+  cycle and resolves 11, against seven sessions and 8 here (paired on the instance 7 against
+  1, McNemar p = 0.07), so this rig's 4-bit build gets into a cycle more often than FP8 does;
+  the probe samples any server on the same cut conversations (`--base-url`).
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
   (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
   keeps the tools in that prompt, and the `qwen36` / `qwen36-27b` presets pass
