@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -119,6 +120,22 @@ try:
     check("the next is a final reply, streamed when asked", '"content": "Done."' in stream and stream.rstrip().endswith("data: [DONE]"))
     saved = json.loads((root / "cap" / "request-000.json").read_text())
     check("each request body is saved in order", saved["messages"][0]["content"] == "hi" and (root / "cap" / "request-001.json").is_file())
+    server.shutdown()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), capture_request.handler(root / "err", tool_calls=3, error_at=(1, "too long")))
+    (root / "err").mkdir()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+    post({"model": "m", "messages": []})
+    try:
+        post({"model": "m", "messages": []})
+        refused = None
+    except urllib.error.HTTPError as e:
+        refused = (e.code, json.loads(e.read()))
+    check("--error-at answers that request with a 400 in the server's error shape",
+          refused is not None and refused[0] == 400 and refused[1] == {"object": "error", "message": "too long",
+                                                                       "type": "BadRequestError", "param": None, "code": 400}, refused)
+    check("and the requests after it as scripted", "tool_calls" in post({"model": "m", "messages": []}))
     server.shutdown()
 
     print("5. the captured omp request")

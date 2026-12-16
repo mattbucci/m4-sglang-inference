@@ -13,6 +13,14 @@ call, so a scaffold run against it ends after one turn. No model.
 the scaffold puts tool calls, tool results and its own loop interrupt on the
 wire.
 
+`--error-at N MESSAGE` answers request N with an HTTP 400 in the server's
+error shape, which shows what the scaffold does with that wording: end the
+session, or drop old tool results and send again. omp 18.12.2 does the
+second for "This model's maximum context length is 65536 tokens." and the
+first for "The input (66518 tokens) is longer than the model's context
+length (65536 tokens)." (give the tool calls output worth dropping, e.g.
+`--tool-calls 11 --call bash '{"command":"seq 1 3000"}' --error-at 8 ...`).
+
 `probe_cycle_break.py` builds its prompts from such a capture, so they carry
 the tools and system prompt a session's requests carried.
 """
@@ -33,16 +41,17 @@ def chunk(model: str, delta: dict, finish=None) -> bytes:
     return f"data: {json.dumps(body)}\n\n".encode()
 
 
-def handler(out: Path, tool_calls: int = 0, call=("bash", {"command": "echo hi", "i": "probe"})):
+def handler(out: Path, tool_calls: int = 0, call=("bash", {"command": "echo hi", "i": "probe"}), error_at=None):
+    """`error_at` is (request index, message): that request gets a 400."""
     count = {"n": 0}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def _json(self, body: dict):
+        def _json(self, body: dict, status: int = 200):
             data = json.dumps(body).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -65,6 +74,10 @@ def handler(out: Path, tool_calls: int = 0, call=("bash", {"command": "echo hi",
             (out / f"request-{n:03d}.json").write_text(json.dumps(body, indent=1))
             count["n"] += 1
             model = body.get("model") or "capture"
+            if error_at and n == error_at[0]:
+                self._json({"object": "error", "message": error_at[1], "type": "BadRequestError", "param": None,
+                            "code": 400}, status=400)
+                return
             if n < tool_calls:
                 message = {"role": "assistant", "content": None, "tool_calls": [
                     {"index": 0, "id": f"call_{n}", "type": "function",
@@ -93,12 +106,15 @@ def main():
     ap.add_argument("--out", required=True, help="directory for request-NNN.json")
     ap.add_argument("--tool-calls", type=int, default=0, help="answer the first N requests with one tool call")
     ap.add_argument("--call", nargs=2, metavar=("NAME", "JSON"), default=None, help="the tool call to answer with")
+    ap.add_argument("--error-at", nargs=2, metavar=("N", "MESSAGE"), default=None,
+                    help="answer request N with HTTP 400 and this error message")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     call = (a.call[0], json.loads(a.call[1])) if a.call else ("bash", {"command": "echo hi", "i": "probe"})
     print(f"capturing chat requests on 127.0.0.1:{a.port} into {out}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", a.port), handler(out, a.tool_calls, call)).serve_forever()
+    error_at = (int(a.error_at[0]), a.error_at[1]) if a.error_at else None
+    ThreadingHTTPServer(("127.0.0.1", a.port), handler(out, a.tool_calls, call, error_at)).serve_forever()
 
 
 if __name__ == "__main__":
