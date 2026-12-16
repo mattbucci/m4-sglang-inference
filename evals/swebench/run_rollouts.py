@@ -37,10 +37,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_rollouts  # noqa: E402
 import eval_env  # noqa: E402
 import sandbox  # noqa: E402
 
@@ -753,13 +755,20 @@ def main():
                 # spawn) reaches only this host and cannot read a second copy of the
                 # code under test or of its answer (sandbox.py). SWEBENCH_SANDBOX=0
                 # lifts it.
-                profile = None
+                profile = tmpdir = None
+                tmp_before = []
                 if sys.platform == "darwin" and os.environ.get("SWEBENCH_SANDBOX", "1") != "0":
                     keep = [omp_agent_dir, out / "sessions" / iid] if args.scaffold == "omp" else []
+                    # The session's own temp directory. Short, so a socket path under
+                    # it fits; what the shared ones hold now is closed to it.
+                    tmpdir = Path(tempfile.mkdtemp(prefix="m4s-", dir="/private/tmp"))
+                    tmp_before = sandbox.tmp_entries()
                     profile = sandbox.write_profile(
                         out / "sandbox" / f"{iid}.sb", instance_id=iid, checkout=inst_dir,
-                        workdir=workdir, venv=venv, venvdir=args.venvdir, keep=keep)
+                        workdir=workdir, venv=venv, venvdir=args.venvdir, keep=keep, tmpdir=tmpdir)
                 extra_env = eval_env.session_env(venv) if venv else {}
+                if tmpdir:
+                    extra_env["TMPDIR"] = str(tmpdir)
                 if venv:
                     # The requests test suite reaches an httpbin on this host, inside the seal.
                     extra_env.update(httpbin.env(row["repo"]))
@@ -777,6 +786,16 @@ def main():
                                                         server_url=args.server_url, sandbox_profile=profile)
                 diff, binary = capture_diff(inst_dir, start)
                 (out / "predictions" / f"{iid}.diff").write_text(diff)
+                if tmpdir:
+                    # The next session starts without this one's scripts in /tmp.
+                    calls = [audit_rollouts.arg_text(inp) for f in audit_rollouts.session_files(out, iid)
+                             for _tool, inp, _result in audit_rollouts.events(f)]
+                    swept = sandbox.sweep_tmp(tmp_before, calls)
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    if swept:
+                        print(f"  tmp: removed {len(swept)} entr{'y' if len(swept) == 1 else 'ies'} the session left "
+                              f"({', '.join(os.path.basename(x) for x in swept[:6])}{', ...' if len(swept) > 6 else ''})",
+                              flush=True)
 
                 entry = {
                     "instance_id": iid,

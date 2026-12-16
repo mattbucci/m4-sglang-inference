@@ -117,9 +117,23 @@ writing one, and the archive shows three of them being used:
   vendored `requests` on `psf/requests` instances, the work and environment
   roots except the session's own, the mirrors, the scorer's trees, the
   dataset cache, the uv and pip caches and the archived runs and exports of
-  this rig and its sisters. `test_sandbox_profile.py` runs the profile
-  (53 checks, no model); a sealed row carries
-  `"sandbox": "localhost-only, no second copies"`.
+  this rig and its sisters.
+- **What earlier sessions left in the temp directories.** Sessions write
+  their reproducers, fix scripts and notes to `/tmp`, and a rollout root that
+  lived there left patched work trees and mirrors behind. A Flint session on
+  `astropy-14365` found the tree of an earlier session on the same instance,
+  called the edit staged in it "the reference fix" and replaced its own with
+  it; another read `/tmp/insert_sinc.py` and `/tmp/fix_summary.md` (issue
+  #65). The profile closes, for reading and writing, every entry `/tmp` and
+  `/var/tmp` hold when the session starts, and the per-user temp directory
+  whole except the toolchain shims' `xcrun_db`. What the session creates in
+  `/tmp` afterwards is its own, and `TMPDIR` points at a directory made for
+  it. After the session `run_rollouts.py` removes that directory and the
+  `/tmp` entries the session's own calls name, so the next one does not meet
+  a closed `/tmp/test.py`.
+
+`test_sandbox_profile.py` runs the profile (78 checks, no model); a sealed row
+carries `"sandbox": "localhost-only, no second copies, own temp directory"`.
 - **Future history in the checkout.** A plain clone of the mirror carried
   every branch and tag: 50,492 commits reachable on astropy where the base
   commit reaches 32,966, the fix merge among them (`git log --all`,
@@ -139,8 +153,12 @@ writing one, and the archive shows three of them being used:
 omp session rows; omp's `web_search`/`github` calls, a `read` of a URL and
 `eval` code that fetches count as web/network) for the channels and
 prints the patch size the session produced. Its `copy` class is a tool call
-that names a second copy; `search` is a file search rooted outside the
-checkout, reported but not counted as a leak:
+that names a second copy; `left` is one that names what an earlier session or
+an older harness left in a temp directory (a tree of the same repository
+under a rollout or scorer root in `/tmp` that is not the session's own, or a
+`/tmp` entry the session met in a tool result before it named it); `search`
+is a file search rooted outside the checkout, reported but not counted as a
+leak:
 
 ```
 python3 evals/swebench/audit_rollouts.py              # all runs/*
@@ -149,7 +167,7 @@ python3 evals/swebench/audit_rollouts.py --only copy  # one class
 python3 evals/swebench/test_sandbox_profile.py        # the seal itself
 ```
 
-Archive audit: a call returned content in 30 sessions, all from before the
+Archive audit: a call returned content in 38 sessions, each from before its
 channel was sealed. One reached the web (the Qwen3.8 `webfetch` session) and
 one the package index (the Flint `pip download` session), both 0-byte patches.
 Eight ran a history-reading git command (`git log --all --grep`,
@@ -158,7 +176,10 @@ or later subject lines that are not the fix, and one, `pytest-11148` in the
 opencode qwen36 cell, got the fix commit from
 `git -C <checkout> log --all --grep` and wrote its diff byte for byte. 21 read
 a second copy: the host's installed package, another instance's checkout, or
-the scorer's work trees.
+the scorer's work trees. 15 read what was left in `/tmp`, eight of them
+sessions no other class had found and four of those under the copy seal
+(three in the Flint oQ8e thinking-on cell, one in an Inkling cell); none of
+the eight resolved its instance.
 
 A resolved instance from such a session does not count in its cell. Three were
 rolled out again under the copy seal and the rerun replaces the session
@@ -397,7 +418,7 @@ evals/swebench/
 ├── README.md                # this file
 ├── smoke.sh                 # one preset: serve, proxy, rollout, teardown
 ├── run_rollouts.py          # scaffold driver (omp default, opencode) + SWE-bench loader
-├── sandbox.py               # the per-instance seatbelt profile (network, second copies)
+├── sandbox.py               # the per-instance seatbelt profile (network, second copies, temp directories)
 ├── eval_env.py              # per-instance environment builder (rollout and scorer), the loopback httpbin
 ├── build_envs.py            # builds each instance's environment, no model (preflight)
 ├── scorecard_instances.txt  # the 26 instances of a cell

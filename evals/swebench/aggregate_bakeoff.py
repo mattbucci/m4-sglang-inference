@@ -198,7 +198,7 @@ def docker_agreement(cell):
     return sum(1 for i in (scores or {}) if i in docker), differ
 
 
-LEAK_CLASSES = ("web", "network", "history", "copy")
+LEAK_CLASSES = ("web", "network", "history", "copy", "left")
 
 
 def audit_cells(cells):

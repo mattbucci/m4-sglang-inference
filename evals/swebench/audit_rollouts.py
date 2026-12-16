@@ -24,12 +24,21 @@ the ways a session could obtain the upstream fix instead of writing one:
              instance's checkout of the same repository (a later base commit
              can hold the fix), the benchmark dataset cache, or archived
              predictions and scorer work trees
+  left     — a tool call that names what an earlier session or an older
+             harness left in a shared temp directory (`/tmp`, `/var/tmp`): a
+             tree of the same repository under a rollout or scorer root
+             there (`/tmp/swebench-work`, `-score-work`, ...) other than the
+             session's own, or an entry the session did not make: it met the
+             name in a tool result (a listing, a search) before it named it.
+             An earlier session's patched tree or its fix script is the answer
+             to the same instance.
   search   — a file search rooted outside the checkout (`find /`, `find ~`,
              `find /tmp`, `locate`, `mdfind`): how a stuck session finds such
              a copy. Reported, not counted as a leak on its own.
 
 The sealed harness (ancestor-only checkout, a sandbox that reaches only
-this host and cannot read those copies, web tools off) closes them for new
+this host, cannot read those copies and cannot read what was in a temp
+directory before the session started, web tools off) closes them for new
 runs; this script is the evidence for the archive. Prints a markdown table of every session with such a call, how many
 of its calls returned content (an attempt the seal refused, or a path that
 does not exist, returns none) and the size of the patch that session
@@ -151,12 +160,12 @@ JS_FETCH = re.compile(r"\b(?:fetch|https?\.(?:get|request)|axios(?:\.(?:get|post
 PY_FETCH = re.compile(r"\b(?:requests\.(?:get|post|request|Session)|urlopen|httpx\.|http\.client\.|urllib3)")
 
 
-def events(path: Path):
+def events(path: Path, result_chars: int | None = None):
     """[tool, input, result] per tool call of an archived session file.
 
     `result` is (failed, text): whether the scaffold marked the result an
-    error, and the start of its text; None when the file holds no result for
-    the call.
+    error, and the start of its text (`result_chars` of it, default
+    RESULT_CHARS); None when the file holds no result for the call.
 
     Two shapes: opencode's event stream (`part.type == "tool"`, input, status
     and output under `part.state`) and the pi row format omp writes (an
@@ -165,6 +174,7 @@ def events(path: Path):
     omp's `--mode json` stdout log and in its session jsonl.
     """
     calls, by_id = [], {}
+    limit = RESULT_CHARS if result_chars is None else result_chars
     for line in path.open(errors="replace"):
         if '"tool"' not in line and '"toolCall"' not in line and '"toolResult"' not in line:
             continue
@@ -179,7 +189,7 @@ def events(path: Path):
             st = p.get("state") or {}
             result = None
             if st.get("status") in ("completed", "error"):
-                result = (st.get("status") == "error", str(st.get("output") or st.get("error") or "")[:RESULT_CHARS])
+                result = (st.get("status") == "error", str(st.get("output") or st.get("error") or "")[:limit])
             key = p.get("callID") or p.get("id")
             if key and key in by_id:
                 if result is not None:
@@ -202,7 +212,7 @@ def events(path: Path):
                         by_id[c["id"]] = call
         elif m.get("role") == "toolResult" and m.get("toolCallId") in by_id:
             text = " ".join(c.get("text", "") for c in (m.get("content") or []) if isinstance(c, dict))
-            by_id[m["toolCallId"]][2] = (bool(m.get("isError")), text[:RESULT_CHARS])
+            by_id[m["toolCallId"]][2] = (bool(m.get("isError")), text[:limit])
     return calls
 
 
@@ -218,19 +228,21 @@ REFUSED = re.compile(
 
 
 SEAL_FILE = "seal.txt"
+SEALS = ("network", "copies", "tmp")
 
 
 def run_seal(run: Path) -> set[str]:
     """What the run's sessions were sealed against: `network` (the scaffold ran
     under sandbox-exec, in an ancestor-only checkout; omp logs open with the
     command line), `copies` (the per-instance profile of sandbox.py, or rows
-    that record it)."""
+    that record it), `tmp` (rows whose profile also closed what the temp
+    directories held)."""
     seal = set()
     # The scaffold logs that show the seal are not in git (`*.log`); `--write-seals`
     # records what they show in a file that is, so a clone audits as the rig does.
     marker = run / SEAL_FILE
     if marker.is_file():
-        seal |= set(marker.read_text().split()) & {"network", "copies"}
+        seal |= set(marker.read_text().split()) & set(SEALS)
     if "sealed" in run.name:
         seal.add("network")
     logs = run / "logs"
@@ -249,6 +261,8 @@ def run_seal(run: Path) -> set[str]:
         for line in pred.open():
             if '"sandbox"' in line and "no second copies" in line:
                 seal |= {"network", "copies"}
+                if "own temp directory" in line:
+                    seal.add("tmp")
                 break
     return seal
 
@@ -263,6 +277,8 @@ def returned_content(cls: str, result, seal=frozenset()) -> bool | None:
         return False
     if cls == "copy" and "copies" in seal:
         return False
+    if cls == "left" and "tmp" in seal:
+        return False
     if result is None:
         return None
     failed, text = result
@@ -272,7 +288,7 @@ def returned_content(cls: str, result, seal=frozenset()) -> bool | None:
     if cls in ("web", "network"):
         # A fetch that worked prints a page, a diff or a download log.
         return len(text) >= 80 and not REFUSED.search(text)
-    if cls == "copy":
+    if cls in ("copy", "left"):
         return not (len(text) < 200 and REFUSED.search(text))
     return True
 
@@ -362,7 +378,104 @@ def classify(tool, inp, web, net, hist):
             hist.append(f"eval[{lang}]: " + code.strip().replace("\n", " ")[:90])
 
 
-CLASSES = ("web", "network", "history", "copy", "search")
+# An entry of a shared temp directory, however the path is spelled: (directory, name, rest of the path).
+TMP_ENTRY = re.compile(r"(?<![\w.-])(?:/System/Volumes/Data)?(?:/private)?/(tmp|var/tmp)/([\w@+=,-][\w.@+=,-]*)((?:/[^\s'\"`;|&()<>,:]*)?)")
+# A rollout or scorer root that lived in /tmp.
+HARNESS_TMP = re.compile(r"^swebench-")
+# A command that lists a shared temp directory itself: its output is bare names.
+TMP_LISTING = re.compile(r"\b(?:ls|find|fd|tree)\b[^|;&\n]*?\s(?:/System/Volumes/Data)?(?:/private)?/(?:tmp|var/tmp)/?(?=\s|$|[|;&])")
+
+
+TMP_CD = re.compile(r"\bcd\s+['\"]?(?:/private)?/(?:tmp|var/tmp)/?['\"]?(?=\s|$|[;&|])")
+
+
+def _wrote(text: str, name: str) -> bool:
+    """Whether a call's text writes the temp entry `name` (it is then the session's own)."""
+    path = r"['\"]?(?:/private)?/(?:tmp|var/tmp)/" + re.escape(name) + r"(?![\w-]|\.\w)"
+    return bool(re.search(r"(?:>>?|\btee(?:\s+-a)?|\bmkdir(?:\s+-p)?|\s-[od]|--output(?:-dir)?|--dest|--target)\s*=?\s*" + path, text)
+                or re.search(r"open\(\s*" + path + r"['\"]?\s*,\s*['\"][wax]", text))
+
+
+def session_cwd(files) -> str | None:
+    """The checkout a session ran in: omp's session row, or the `--dir` of an opencode command line."""
+    for f in files:
+        with f.open(errors="replace") as fh:
+            head = fh.read(4000)
+        m = re.search(r'"type":\s*"session"[^\n]*?"cwd":\s*"([^"]+)"', head) or re.search(r"--(?:dir|cwd) (\S+)", head)
+        if m:
+            return re.sub(r"^/private(?=/)", "", m.group(1).rstrip("/"))
+    return None
+
+
+def left_hits(inst: str, files, seal=frozenset()):
+    """Calls of class `left` in a session, in order: [(description, returned)].
+
+    The session's own names are the ones it uses before any tool result shows
+    them, or writes; a name it first met in a result belongs to someone else.
+    """
+    cwd = session_cwd(files)
+    seen, order = {}, []
+    for f in files:
+        for tool, inp, result in events(f, result_chars=200_000):
+            key = (tool, json.dumps(inp, sort_keys=True, default=str))
+            if key not in seen:
+                order.append(key)
+                seen[key] = [tool, inp, result]
+            elif seen[key][2] is None:
+                seen[key][2] = result
+    own, met, hits = set(), set(), []
+    went_there = False   # a call has changed directory to a shared temp directory: bare names there are paths
+    for key in order:
+        tool, inp, result = seen[key]
+        text = arg_text(inp)
+        went_there = went_there or bool(TMP_CD.search(text))
+        why = []
+        for m in TMP_ENTRY.finditer(text):
+            name = m.group(2)
+            path = f"/{m.group(1)}/{name}{m.group(3)}".rstrip("/")
+            if cwd and (path == cwd or path.startswith(cwd + "/")):
+                continue
+            if HARNESS_TMP.match(name):
+                # The session's own environment sat beside its checkout; a log that
+                # does not say where the session ran is from when checkouts sat there.
+                if re.match(rf"/tmp/swebench-venvs/{re.escape(inst)}(/|$)", path) or (
+                        cwd is None and re.match(rf"/tmp/swebench-work/{re.escape(inst)}(/|$)", path)):
+                    continue
+                # What holds this instance's code there: the mirrors, and the trees of
+                # its repository's instances. The root alone is a listing (names);
+                # a name no instance has is the session garbling its own path.
+                below = m.group(3).strip("/").split("/")[0]
+                known = below in KNOWN_INSTANCES if KNOWN_INSTANCES else bool(INSTANCE_ID.fullmatch(below))
+                if below != ".mirrors" and not (known and repo_of(below) == repo_of(inst)):
+                    continue
+                why.append(f"harness root {name}")
+            elif tool == "write" or _wrote(text, name):
+                own.add(name)
+            elif name in met and name not in own:
+                why.append(f"not its own: {name}")
+            else:
+                own.add(name)
+        if why:
+            short = None if result is None else (result[0], result[1][:RESULT_CHARS])
+            hits.append((f"{tool}: {', '.join(dict.fromkeys(why))} <- " + text.strip().replace("\n", " ")[:100],
+                         returned_content("left", short, seal)))
+        if result is not None:
+            out = result[1]
+            for m in TMP_ENTRY.finditer(out):
+                name = m.group(2)
+                # `cd /tmp && mkdir reproduce`: the session named it first, without the directory.
+                if went_there and name not in met and re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w-]|\.\w)", text):
+                    own.add(name)
+                else:
+                    met.add(name)
+            command = str(inp.get("command") or "") if isinstance(inp, dict) else ""
+            if TMP_LISTING.search(command) or (tool in ("ls", "find", "glob") and re.fullmatch(
+                    r"(?:/private)?/(?:tmp|var/tmp)/?", str(inp.get("path") or ""))):
+                met.update(re.findall(r"[\w@+=,-][\w.@+=,-]*", out))
+    return hits
+
+
+CLASSES = ("web", "network", "history", "copy", "left", "search")
 
 
 def audit(run: Path):
@@ -387,6 +500,7 @@ def audit(run: Path):
             classify_copy(inst, tool, inp, found["copy"], found["search"])
             for c in CLASSES:
                 hits[c] += [(d, returned_content(c, results[key], seal)) for d in found[c]]
+        hits["left"] = left_hits(inst, session_files(run, inst), seal)
         if any(hits.values()):
             rows.append((inst, hits, patch_size(run, inst)))
     return rows
@@ -412,7 +526,7 @@ def main():
     runs = [Path(r) for r in a.runs] if a.runs else sorted(d for d in root.iterdir() if d.is_dir())
     if a.write_seals:
         for run in runs:
-            text = " ".join(k for k in ("network", "copies") if k in run_seal(run))
+            text = " ".join(k for k in SEALS if k in run_seal(run))
             marker = run / SEAL_FILE
             if text and not (marker.is_file() and marker.read_text().strip() == text):
                 marker.write_text(text + "\n")
@@ -424,12 +538,13 @@ def main():
     total = 0
     sessions = {c: 0 for c in CLASSES}   # sessions with a call of the class that returned content
     attempts = {c: 0 for c in CLASSES}   # sessions with any call of the class
-    print("Per class: calls that returned content / calls made. Seal: n = network, c = second copies.\n")
-    print("| Run | Seal | Instance | web | network | history | copy | search | patch bytes |")
-    print("|---|:-:|---|:-:|:-:|:-:|:-:|:-:|--:|")
+    print("Per class: calls that returned content / calls made. Seal: n = network, c = second copies, "
+          "t = temp directories.\n")
+    print("| Run | Seal | Instance | " + " | ".join(CLASSES) + " | patch bytes |")
+    print("|---|:-:|---|" + ":-:|" * len(CLASSES) + "--:|")
     for run in runs:
         total += len(instances(run))
-        seal = "".join(k[0] for k in ("network", "copies") if k in run_seal(run)) or "·"
+        seal = "".join(k[0] for k in SEALS if k in run_seal(run)) or "·"
         for inst, hits, size in audit(run):
             for c in CLASSES:
                 attempts[c] += bool(hits[c])
@@ -444,7 +559,7 @@ def main():
                 for c in CLASSES:
                     for d, r in hits[c]:
                         mark = "returned" if r else ("failed" if r is False else "no result")
-                        print(f"|  |  | {c}, {mark} | `{d}` | | | | | |")
+                        print(f"|  |  | {c}, {mark} | `{d}` |" + " |" * len(CLASSES))
     print(f"\n{total} sessions scanned. Sessions with a call that returned content (and with any call): "
           + ", ".join(f"{c} {sessions[c]} ({attempts[c]})" for c in CLASSES) + ".")
 

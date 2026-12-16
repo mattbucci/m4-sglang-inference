@@ -39,7 +39,9 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   installs under its real version), and the scaffold and its bash children under a sandbox profile that reaches only
   this host and cannot read a second copy of the code under test: the serving environment's own
   `site-packages`, another instance's checkout, the local scorer's work trees, the dataset cache,
-  archived predictions (`evals/swebench/sandbox.py`). `evals/swebench/audit_rollouts.py` scans the
+  archived predictions, and whatever was in `/tmp` or the user temp directory before the session
+  started (an earlier session's scripts and patched tree; each session has its own temp
+  directory) (`evals/swebench/sandbox.py`). `evals/swebench/audit_rollouts.py` scans the
   archive for each channel, and a resolved instance from a session that got an answer back does
   not count: three were rolled out again under the copy seal (Qwen4's `pylint-5859` session wrote
   the same patch byte for byte and resolves; the Inkling LoopCD `flask-4045` and Qwen3.8
