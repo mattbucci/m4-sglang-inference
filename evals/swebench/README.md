@@ -127,7 +127,11 @@ writing one, and the archive shows three of them being used:
   a fresh repository (`uploadpack.allowAnySHA1InWant`), so the object store
   holds the base commit and its ancestors only; the harness asserts
   `rev-list --all == rev-list HEAD` before the rollout (3.5 s per instance,
-  106 MB for astropy).
+  106 MB for astropy). The mirror's tags on that history are copied in as
+  plain refs (`copy_ancestor_tags`): a checkout without them installs a
+  package versioned from `git describe` as `0.1.dev<N>`, and pytest then
+  refuses its own test suite (`minversion = "2.0"`), which both pytest
+  sessions of the four cells of 2026-12-15 met.
 
 `audit_rollouts.py` scans every archived session (opencode event logs and
 omp session rows; omp's `web_search`/`github` calls, a `read` of a URL and

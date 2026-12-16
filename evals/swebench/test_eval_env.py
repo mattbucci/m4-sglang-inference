@@ -11,6 +11,9 @@
   - what the setup changed in the checkout is committed or ignored, so the
     captured patch holds the session's changes only, including a session that
     commits its own work, and without the binary files it generated
+  - the sealed checkout carries the tags on the base commit's own history and
+    none after it, so a package versioned from `git describe` installs under
+    its real version
 
     python3 evals/swebench/test_eval_env.py
 """
@@ -220,6 +223,44 @@ try:
         check("and the patch is still in", not (broke / "setup.py").exists())
     finally:
         eval_env.install_deps = real_install
+
+    print("7. the sealed checkout keeps the tags on its own history (run_rollouts.py)")
+    import run_rollouts  # noqa: E402
+    src = root / "upstream"
+    src.mkdir()
+    git("init", "-q", cwd=src)
+    git("config", "user.email", "eval@local", cwd=src)
+    git("config", "user.name", "eval", cwd=src)
+
+    def commit(text):
+        (src / "mod.py").write_text(text)
+        git("add", "-A", cwd=src)
+        git("commit", "-q", "-m", text.strip(), cwd=src)
+        return git("rev-parse", "HEAD", cwd=src).strip()
+
+    commit("x = 1\n")
+    git("tag", "-a", "1.0", "-m", "release 1.0", cwd=src)
+    commit("x = 2\n")
+    git("tag", "1.1.dev", cwd=src)
+    base = commit("x = 3\n")
+    fix = commit("x = 4  # the fix\n")
+    git("tag", "-a", "2.0", "-m", "release 2.0, with the fix", cwd=src)
+    work = root / "rollout"
+    mirror = work / ".mirrors" / "up__stream"
+    mirror.parent.mkdir(parents=True)
+    git("clone", "-q", "--bare", str(src), str(mirror), cwd=root)
+    sealed = run_rollouts.ensure_repo("up/stream", base, work, "up__stream-1")
+    tags = git("tag", cwd=sealed).split()
+    check("tags on the base commit's history are there", tags == ["1.0", "1.1.dev"], tags)
+    check("the tag past the base commit is not", "2.0" not in tags)
+    described = git("describe", "--tags", "--long", cwd=sealed).strip()
+    check("git describe gives the distance from the last tag", described == f"1.1.dev-1-g{base[:7]}", described)
+    check("the commit of the fix is not in the object store",
+          subprocess.run(["git", "cat-file", "-e", fix], cwd=sealed, capture_output=True).returncode != 0)
+    check("no tag object came along (a tag message could be written after the base commit)",
+          git("for-each-ref", "--format=%(objecttype)", "refs/tags", cwd=sealed).split() == ["commit", "commit"])
+    check("every ref still leads to the base commit or before it",
+          git("rev-list", "--count", "--all", cwd=sealed) == git("rev-list", "--count", "HEAD", cwd=sealed))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

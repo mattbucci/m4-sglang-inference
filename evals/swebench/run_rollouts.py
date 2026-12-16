@@ -280,6 +280,32 @@ def load_dataset(dataset_id: str, split: str):
     return load_dataset(dataset_id, split=split)
 
 
+def copy_ancestor_tags(mirror: Path, inst_dir: Path, base_commit: str) -> int:
+    """Give the checkout the mirror's tags that sit on the base commit or before it.
+
+    A package that takes its version from `git describe` (pytest, xarray and
+    astropy through setuptools_scm, matplotlib through versioneer) installs as
+    0.1.dev<N> from a checkout without tags, where the Docker test bed, a full
+    clone, installs the real one. pytest then refuses to run its own tests
+    ("requires pytest-2.0, actual pytest-0.1.dev15131"), which every session on
+    the two pytest instances met. The tags are written as plain refs to commits
+    the checkout already holds: no tag object, no tag past the base commit.
+    """
+    refs = subprocess.run(
+        ["git", "-C", str(mirror), "for-each-ref", f"--merged={base_commit}",
+         "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)", "refs/tags"],
+        capture_output=True, text=True, check=True).stdout
+    lines = []
+    for ref in refs.splitlines():
+        name, kind, sha, peeled_kind, peeled = (ref.split("\t") + [""] * 4)[:5]
+        commit = sha if kind == "commit" else peeled if peeled_kind == "commit" else ""
+        if commit:
+            lines.append(f"create {name} {commit}\n")
+    if lines:
+        subprocess.run(["git", "update-ref", "--stdin"], cwd=inst_dir, input="".join(lines), text=True, check=True)
+    return len(lines)
+
+
 def ensure_repo(repo: str, base_commit: str, work_root: Path, instance_id: str) -> Path:
     """Clone <repo> at <base_commit> into work_root/<instance_id>. Idempotent.
 
@@ -329,7 +355,8 @@ def ensure_repo(repo: str, base_commit: str, work_root: Path, instance_id: str) 
     # to the upstream fix (`git log --all`, `git branch -a`, `git show <sha>`
     # of a later commit all come back empty). A plain clone of the mirror
     # carried the whole history: 50,492 commits reachable on astropy where
-    # the base commit reaches 32,966, the fix merge among them.
+    # the base commit reaches 32,966, the fix merge among them. The tags on
+    # the base commit's own history come along (copy_ancestor_tags).
     subprocess.run(["git", "-C", str(mirror), "config", "uploadpack.allowAnySHA1InWant", "true"],
                    check=True)
     inst_dir.mkdir(parents=True)
@@ -341,6 +368,7 @@ def ensure_repo(repo: str, base_commit: str, work_root: Path, instance_id: str) 
         subprocess.run(["git", "-C", str(mirror), "fetch", "-q", "origin"], check=True)
         subprocess.run(fetch, cwd=inst_dir, check=True)
     subprocess.run(["git", "checkout", "-q", "-b", "base", "FETCH_HEAD"], cwd=inst_dir, check=True)
+    copy_ancestor_tags(mirror, inst_dir, base_commit)
     reachable = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=inst_dir,
                                capture_output=True, text=True, check=True).stdout.strip()
     everything = subprocess.run(["git", "rev-list", "--count", "--all"], cwd=inst_dir,
