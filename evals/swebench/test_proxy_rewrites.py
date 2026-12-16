@@ -132,6 +132,31 @@ text = p1.cycle_interrupt_text(*found)
 check("the interrupt names the one call", "the same tool call 8 times" in text and "NEVER make this call again" in text, text[:160])
 check("and the plural for a longer lap", "the same 2 tool calls 3 times" in p1.cycle_interrupt_text(*p1.find_cycle(loop)))
 
+# The replay of archived sessions (replay_cycles.py) asks find_cycle where the proxy would have.
+import replay_cycles  # noqa: E402
+
+proxy(CYCLE_INTERRUPT="1")
+edit = turn(11, "edit", "ok", path="x.py")
+laps5 = conversation(*[(diff if n % 2 else sed)(n) for n in range(1, 11)], edit)
+fires, turns, left = replay_cycles.replay(laps5)
+check("replay: an interrupt kept in the conversation fires once in five laps", (len(fires), fires[0], turns, left) == (1, (6, 2, 3), 11, 0),
+      (fires, turns, left))
+fires, turns, left = replay_cycles.replay(laps5, carried=True)
+check("replay --carried: every request that ends in the cycle, and the one answered by another call",
+      ([f[0] for f in fires], left) == ([6, 7, 8, 9, 10], 1), (fires, left))
+ends = conversation(*[(diff if n % 2 else sed)(n) for n in range(1, 7)], [{"role": "assistant", "content": "Done."}])
+check("replay: ending the turn leaves the cycle", replay_cycles.replay(ends, carried=True)[2] == 1)
+cut = conversation(*[(diff if n % 2 else sed)(n) for n in range(1, 7)])
+fires, _, left = replay_cycles.replay(cut, carried=True)
+check("replay: a session cut off after the fire has no answer to count", (len(fires), left) == (1, 0), (fires, left))
+guarded = conversation(*[(diff if n % 2 else sed)(n) for n in range(1, 7)], [{"role": "user", "content": "omp interrupt"}], edit)
+check("replay: a result the scaffold follows with its own message is not a request the proxy interrupts",
+      replay_cycles.replay(guarded, carried=True)[0] == [])
+proxy(CYCLE_INTERRUPT="1", CYCLE_MIN_PERIOD="1")
+once = conversation(*[diff(n) for n in range(1, 6)], edit)
+fires, _, left = replay_cycles.replay(once, carried=True)
+check("replay with CYCLE_MIN_PERIOD=1: one call repeated", ([f[:2] for f in fires], left) == ([(3, 1), (4, 1), (5, 1)], 1), (fires, left))
+
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:
     print("FAILED:", fails)

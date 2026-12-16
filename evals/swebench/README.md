@@ -410,7 +410,9 @@ evals/swebench/
 ├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above; --audit, --docker
 ├── compare_cells.py         # paired comparison of two cells
 ├── session_stats.py         # what a cell's sessions did: turns, tool calls and what came back, test runs, loops
-├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions
+├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions;
+│                            # --carried: the requests it went out on in a cell run with it, and how many
+│                            # the model answered by leaving the cycle
 ├── probe_cycle_break.py     # samples a served model's next turn inside an archived call cycle: as sent,
 │                            # with an interrupt appended, with the repeated laps taken out; --summarize
 ├── capture_request.py       # stub endpoint that records what a scaffold sends (omp-request-18.12.2.json)

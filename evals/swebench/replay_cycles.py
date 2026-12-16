@@ -9,6 +9,15 @@ A fire in a session of a model that does not loop is a false positive; the
 turn of the first fire says how much of a session the loop took.
 
     python3 evals/swebench/replay_cycles.py runs/<cell> [runs/<cell> ...]
+
+A cell run with the interrupt on does not hold it: the proxy adds the message
+to a request, not to the scaffold's history, and adds it again for as long as
+the conversation ends in the cycle. `--carried` counts those requests (no
+starting again after a fire) and what the model did on each: the last column
+is how many of them were answered with a call outside the cycle or with the
+end of the turn.
+
+    python3 evals/swebench/replay_cycles.py --carried --min-period 1 runs/<cell>
 """
 from __future__ import annotations
 
@@ -50,45 +59,71 @@ def messages_of(path: Path) -> list[dict]:
     return out
 
 
-def replay(messages: list[dict]) -> tuple[list[tuple[int, int, int]], int]:
-    """([(turn, period, laps)] of each fire, assistant turns)."""
-    fires, seen, turn = [], [], 0
-    for m in messages:
+def _calls(message: dict) -> set:
+    """A turn's calls without their results: what an answer is compared on."""
+    return {proxy._turn_key({"tool_calls": [c]}, {}) for c in message.get("tool_calls") or []}
+
+
+def replay(messages: list[dict], carried: bool = False) -> tuple[list[tuple[int, int, int]], int, int]:
+    """([(turn, period, laps)] of each fire, assistant turns, fires the model
+    answered with a call outside the cycle or with no call). A fire is a
+    request the proxy sees end in a cycle: the last tool result of a turn,
+    with the model's next turn (or the end of the session) after it, not a
+    scaffold message. With `carried` the interrupt is not kept in the
+    conversation, as the proxy sends it."""
+    fires, seen, turn, left = [], [], 0, 0
+    for i, m in enumerate(messages):
         seen.append(m)
         turn += m["role"] == "assistant"
-        if m["role"] != "tool":
+        answer = messages[i + 1] if i + 1 < len(messages) else None
+        if m["role"] != "tool" or (answer is not None and answer["role"] != "assistant"):
             continue
         found = proxy.find_cycle(seen)
-        if found:
-            fires.append((turn, found[0], found[1]))
+        if not found:
+            continue
+        fires.append((turn, found[0], found[1]))
+        if answer is not None:
+            lap = set().union(*(_calls(a) for a in found[2]))
+            left += not _calls(answer) <= lap or not _calls(answer)
+        if not carried:
             seen.append({"role": "user", "content": "interrupt"})
-    return fires, turn
+    return fires, turn, left
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("runs", nargs="+")
+    ap.add_argument("--carried", action="store_true",
+                    help="count every request the interrupt went out on (a cell run with CYCLE_INTERRUPT=1)")
+    ap.add_argument("--min-period", type=int, default=proxy.CYCLE_MIN_PERIOD,
+                    help="CYCLE_MIN_PERIOD of the replay (1 also counts one call repeated)")
+    ap.add_argument("--laps", type=int, default=proxy.CYCLE_LAPS, help="CYCLE_LAPS of the replay")
     a = ap.parse_args()
-    print("| Cell | Instance | turns | first fire at turn | period | fires | resolved |")
-    print("|---|---|--:|--:|--:|--:|:-:|")
+    proxy.CYCLE_MIN_PERIOD, proxy.CYCLE_LAPS = a.min_period, a.laps
+    fires_head = "requests with the interrupt" if a.carried else "fires"
+    print(f"| Cell | Instance | turns | first fire at turn | period | {fires_head} | left the cycle | resolved |")
+    print("|---|---|--:|--:|--:|--:|--:|:-:|")
     for run in a.runs:
         run = Path(run)
         try:
             scores = aggregate_bakeoff.local_scores(str(run.resolve().relative_to(HERE))) or {}
         except ValueError:
             scores = {}
-        sessions = with_fire = 0
+        sessions = with_fire = total = total_left = 0
         for d in sorted((run / "sessions").iterdir()) if (run / "sessions").is_dir() else []:
             files = sorted(d.glob("*.jsonl"))
             if not files:
                 continue
             sessions += 1
-            fires, turns = replay(messages_of(files[-1]))
+            fires, turns, left = replay(messages_of(files[-1]), a.carried)
             if fires:
                 with_fire += 1
+                total += len(fires)
+                total_left += left
                 verdict = {True: "yes", False: "no"}.get(scores.get(d.name, {}).get("resolved"), "·")
-                print(f"| `{run.name}` | `{d.name}` | {turns} | {fires[0][0]} | {fires[0][1]} | {len(fires)} | {verdict} |")
-        print(f"| `{run.name}` | {with_fire} of {sessions} sessions | | | | | |")
+                periods = "/".join(str(p) for p in sorted({f[1] for f in fires}))
+                print(f"| `{run.name}` | `{d.name}` | {turns} | {fires[0][0]} | {periods} | {len(fires)} | {left} | {verdict} |")
+        print(f"| `{run.name}` | {with_fire} of {sessions} sessions | | | | {total} | {total_left} | |")
 
 
 if __name__ == "__main__":
