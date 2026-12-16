@@ -6,7 +6,10 @@ got there, from the session files omp writes (`<run>/sessions/<instance>/*.jsonl
 and the rollout log:
 
   env        whether the instance's test environment was built (rollout.log)
-  end        `own` when the model ended the session, `cap` at the time limit
+  end        `own` when the model ended the session, `cap` at the time limit,
+             `length` when a reply ran into the output cap; `first reply` marks
+             a session whose only reply has no tool call in it (which ends an
+             omp session)
   turns      assistant messages; `out` their output tokens, `think` the share
              of turns that carry a reasoning block
   ctx        the largest prompt a turn was sent, in tokens
@@ -16,6 +19,11 @@ and the rollout log:
              a period of 1 to 4 turns (`git diff`, `sed -n`, `git diff`, ...);
              omp interrupts five identical calls in a row (`redirects` in
              --json counts those), which a longer period never trips
+  missing    calls that name a tool the scaffold does not have (omp answers
+             "Tool <name> not found"); `rejected` the calls to a tool it does
+             have that came back as an error, per tool
+  commits    bash calls that run `git commit` (the patch is a diff against the
+             session's starting commit, so committed work stays in it)
 
     python3 evals/swebench/session_stats.py runs/<cell> [runs/<cell> ...]
     python3 evals/swebench/session_stats.py runs/<cell> --instances   # one row per session
@@ -54,6 +62,12 @@ def call_key(name, args) -> str:
 
 MAX_PERIOD = 4
 REDIRECT = "tool-call-loop-redirect"
+NOT_FOUND = re.compile(r"^Tool \S+ not found$")
+GIT_COMMIT = re.compile(r"\bgit\b[^|;&\n]*\bcommit\b")
+
+
+def result_text(message) -> str:
+    return "".join(b.get("text") or "" for b in (message.get("content") or []) if isinstance(b, dict)).strip()
 
 
 def longest_cycle(turns: list[str]) -> tuple[int, int]:
@@ -72,18 +86,21 @@ def longest_cycle(turns: list[str]) -> tuple[int, int]:
 
 def session(path: Path) -> dict:
     """Counts for one session file."""
-    turns = out = thinking_turns = ctx = tests = 0
+    turns = out = thinking_turns = ctx = tests = commits = 0
     tools, bash, calls = collections.Counter(), collections.Counter(), collections.Counter()
+    missing, rejected = collections.Counter(), collections.Counter()
     stop, redirects, per_turn = None, 0, []
     for line in path.open(errors="replace"):
         if REDIRECT in line and line.startswith('{"type":"custom_message"'):
             redirects += 1
-        if '"assistant"' not in line:
+        if '"assistant"' not in line and '"toolResult"' not in line:
             continue
         try:
             m = json.loads(line).get("message")
         except ValueError:
             continue
+        if isinstance(m, dict) and m.get("role") == "toolResult" and m.get("isError"):
+            (missing if NOT_FOUND.match(result_text(m)) else rejected)[m.get("toolName") or "?"] += 1
         if not isinstance(m, dict) or m.get("role") != "assistant":
             continue
         turns += 1
@@ -104,11 +121,14 @@ def session(path: Path) -> dict:
             if name == "bash":
                 cmd = command_of(args)
                 tests += bool(TEST_RUN.search(cmd))
+                commits += bool(GIT_COMMIT.search(cmd))
                 bash[next((k for k, rx in BASH_KIND if rx.search(cmd)), "other")] += 1
     cycle, period = longest_cycle(per_turn)
     return {"turns": turns, "out": out, "thinking_turns": thinking_turns, "ctx": ctx, "tests": tests,
             "tools": dict(tools), "bash": dict(bash), "repeat": max(calls.values(), default=0), "stop": stop,
-            "cycle": cycle, "period": period, "redirects": redirects}
+            "cycle": cycle, "period": period, "redirects": redirects,
+            "missing": dict(missing), "rejected": dict(rejected), "commits": commits,
+            "first_reply": turns == 1 and not tools}
 
 
 def rollout_log(run: Path) -> dict:
@@ -161,15 +181,24 @@ def cell(run: Path) -> dict:
 def totals(rows: dict) -> dict:
     n = len(rows)
     tools, bash = collections.Counter(), collections.Counter()
+    missing, rejected = collections.Counter(), collections.Counter()
     for s in rows.values():
         tools.update(s["tools"])
         bash.update(s["bash"])
+        missing.update(s["missing"])
+        rejected.update(s["rejected"])
     turns = sum(s["turns"] for s in rows.values())
     return {
         "sessions": n,
         "env": sum(1 for s in rows.values() if s.get("env")),
         "own_end": sum(1 for s in rows.values() if s["end"] == "own"),
         "cap": sum(1 for s in rows.values() if s["end"] == "cap"),
+        "output_cap": sum(1 for s in rows.values() if s["end"] == "length"),
+        "first_reply": sum(1 for s in rows.values() if s["first_reply"]),
+        "commit_sessions": sum(1 for s in rows.values() if s["commits"]),
+        "calls": sum(tools.values()),
+        "missing": dict(missing.most_common()),
+        "rejected": dict(rejected.most_common()),
         "turns": turns,
         "out_per_turn": round(sum(s["out"] for s in rows.values()) / turns) if turns else 0,
         "thinking_share": round(sum(s["thinking_turns"] for s in rows.values()) / turns, 2) if turns else 0.0,
@@ -209,12 +238,21 @@ def main():
         t = totals(rows)
         print(f"\n`{Path(r).name}` tool calls: " + ", ".join(f"`{k}` {v}" for k, v in t["tools"].items()))
         print("bash calls by first command: " + ", ".join(f"{k} {v}" for k, v in t["bash"].items()))
+        if t["missing"]:
+            print(f"calls to a tool the scaffold does not have: {sum(t['missing'].values())} of {t['calls']} ("
+                  + ", ".join(f"`{k}` {v}" for k, v in t["missing"].items()) + ")")
+        if t["rejected"]:
+            print("calls that came back as an error: "
+                  + ", ".join(f"`{k}` {v} of {t['tools'].get(k, 0)}" for k, v in t["rejected"].items()))
+        print(f"sessions that end in their first reply, with no tool call: {t['first_reply']}; on the output "
+              f"cap: {t['output_cap']}; that run `git commit`: {t['commit_sessions']}")
         if a.instances:
             print("\n| Instance | env | end | s | turns | out tok | ctx | tests | repeat | cycle (period) |")
             print("|---|:-:|:-:|--:|--:|--:|--:|--:|--:|--:|")
             for name, s in rows.items():
                 env = {True: "yes", False: "no"}.get(s.get("env"), "?")
-                print(f"| `{name}` | {env} | {s['end']} | {s.get('seconds', 0):.0f} | {s['turns']} | {s['out']} | "
+                end = "first reply" if s["first_reply"] and s["end"] == "own" else s["end"]
+                print(f"| `{name}` | {env} | {end} | {s.get('seconds', 0):.0f} | {s['turns']} | {s['out']} | "
                       f"{s['ctx']} | {s['tests']} | {s['repeat']} | "
                       + (f"{s['cycle']} ({s['period']}) |" if s["cycle"] else "· |"))
 

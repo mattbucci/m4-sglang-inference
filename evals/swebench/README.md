@@ -385,7 +385,7 @@ evals/swebench/
 ├── audit_rollouts.py        # leak-channel audit of archived sessions
 ├── aggregate_bakeoff.py     # cell summaries for the README chart and the table above
 ├── compare_cells.py         # paired comparison of two cells
-├── session_stats.py         # what a cell's sessions did: turns, tool calls, test runs, loops
+├── session_stats.py         # what a cell's sessions did: turns, tool calls and what came back, test runs, loops
 ├── replay_cycles.py         # where the proxy's cycle interrupt would have fired in archived sessions
 ├── probe_cycle_break.py     # samples a served model's next turn inside an archived call cycle: as sent,
 │                            # with an interrupt appended, with the repeated laps taken out

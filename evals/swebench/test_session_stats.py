@@ -98,6 +98,39 @@ try:
     check("longest_cycle: turns without a call do not match", st.longest_cycle(["", "", "", ""]) == (0, 0))
     t = st.totals(st.cell(run))
     check("totals count the looping session", (t["cycle_10"], t["cycle_turns"], t["redirects"]) == (1, 40, 1), t)
+
+    # What a session's calls came to: tools the scaffold does not have, calls it rejected, commits,
+    # and a session that ends in a first reply with no call in it.
+    def result(tool, text, error=True):
+        return {"type": "message", "message": {"role": "toolResult", "toolName": tool, "isError": error,
+                                               "content": [{"type": "text", "text": text}]}}
+
+    d, e = run / "sessions" / "repo__d-4", run / "sessions" / "repo__e-5"
+    d.mkdir(parents=True)
+    e.mkdir(parents=True)
+    rows = [assistant([call("str_replace_editor", command="str_replace", path="x.py")]),
+            result("str_replace_editor", "Tool str_replace_editor not found"),
+            assistant([call("edit", input="+ x")]), result("edit", 'input must begin with "[PATH#HASH]"'),
+            assistant([call("bash", command="grep -n 'Tool x not found' log.txt")]),
+            result("bash", "Tool x not found", error=False),
+            assistant([call("bash", command="cd /w && git add -A && git commit -m fix")]), result("bash", "ok", error=False),
+            assistant([call("bash", command="git log --oneline | grep commit")]), result("bash", "", error=False),
+            assistant([call("submit")]), result("submit", "Tool submit not found"),
+            assistant([{"type": "text", "text": "x" * 50}], stop="length")]
+    (d / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (e / "s.jsonl").write_text(json.dumps(assistant([{"type": "text", "text": "<plan>read the code</plan>"}], stop="stop")) + "\n")
+    cells = st.cell(run)
+    sd, se = cells["repo__d-4"], cells["repo__e-5"]
+    check("calls to a tool the scaffold does not have", sd["missing"] == {"str_replace_editor": 1, "submit": 1}, sd["missing"])
+    check("a rejected call is not a missing tool", sd["rejected"] == {"edit": 1}, sd["rejected"])
+    check("a result that is not an error is neither", sum(sd["missing"].values()) + sum(sd["rejected"].values()) == 3)
+    check("git commit is counted, a grep for the word is not", sd["commits"] == 1, sd["commits"])
+    check("a reply at the output cap ends the session as length", sd["end"] == "length" and not sd["first_reply"], sd["end"])
+    check("a lone reply with no call is a first-reply end", se["first_reply"] and se["end"] == "own", se)
+    check("a session with calls is not", not sa["first_reply"] and not cells["repo__c-3"]["first_reply"])
+    t = st.totals(cells)
+    check("totals of the call outcomes", (t["first_reply"], t["output_cap"], t["commit_sessions"],
+                                          sum(t["missing"].values()), t["rejected"]) == (1, 1, 1, 2, {"edit": 1}), t)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

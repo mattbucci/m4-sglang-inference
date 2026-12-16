@@ -29,8 +29,9 @@ session, the patch captured against that commit (issue #57), binary files left o
 | Sessions that run `git commit` | 4 | 0 |
 | Session wall, min | 123 | 107 |
 
-(`session_stats.py <both runs> --instances`, `compare_cells.py`; both scored by the current
-`score_local.py`, the December 6 cell from its `rescore/`.)
+(`session_stats.py <both runs> --instances`, which also prints the calls to tools omp does not have, the
+rejected calls per tool and the first-reply, output-cap and `git commit` counts; `compare_cells.py`. Both
+cells are scored by the current `score_local.py`, the December 6 cell from its `rescore/`.)
 
 **Test environments and the patch capture do not move nemotron-30b's count.** 3 and 2 of 26 are one
 result: this cell resolves `astropy-14995` and loses `django-11039` and `scikit-learn-10297` (McNemar 1
@@ -47,8 +48,9 @@ Setup took 12 min on top of the sessions (729 s), so the cell's wall is 119 min.
 ## The model's tool vocabulary
 
 Tool calls: `bash` 1,349, `submit` 820, `str_replace_editor` 237, `read` 27, `finish` 22, `write` 16, `end`
-10, `edit` 5, `stop` 5, unnamed 11, three others. **1,108 of 2,505 calls name a tool omp does not have**
-(358 of 1,594 with `sphinx-10325` left out); omp answers each "Tool … not found".
+10, `edit` 5, `stop` 5, unnamed 11, three others. **1,097 of 2,505 calls name a tool omp does not have**
+(347 of 1,594 with `sphinx-10325` left out); omp answers each "Tool … not found". The 11 unnamed calls
+fail too.
 
 - **`str_replace_editor`, 237 calls in 19 sessions, none carried out.** 32 are `str_replace` and 26
   `create`: edits that never reach the file. `django-11039` makes its fix that way twice, reads the
