@@ -140,6 +140,23 @@ try:
 
     print("5. the captured omp request")
     fixture = json.loads((Path(__file__).resolve().parent / "omp-request-18.12.2.json").read_text())
+    body = probe.request_body(fixture, [{"role": "user", "content": "hi"}], 64)
+    check("a sample carries omp's tools and system prompt, unstreamed, thinking off in the template kwargs",
+          body["messages"][0] == {"role": "system", "content": fixture["system"]} and body["tools"] == fixture["tools"]
+          and body["stream"] is False and "stream_options" not in body and body["max_completion_tokens"] == 64
+          and body["chat_template_kwargs"] == {"preserve_thinking": True, "enable_thinking": False}
+          and body["model"] == fixture["fields"]["model"], {k: v for k, v in body.items() if k not in ("messages", "tools")})
+    other = probe.request_body(fixture, [], 64, model="qwen4-fp8", thinking="leave")
+    check("for another server: its model name, and omp's own thinking fields",
+          other["model"] == "qwen4-fp8" and other["chat_template_kwargs"] == fixture["fields"]["chat_template_kwargs"]
+          and other["enable_thinking"] is False, {k: v for k, v in other.items() if k not in ("messages", "tools")})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), capture_request.handler(root / "ask"))
+    (root / "ask").mkdir()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    message, finish, _ = probe.ask(f"http://127.0.0.1:{server.server_address[1]}/", fixture, [{"role": "user", "content": "hi"}], 64, 10)
+    check("ask posts it and returns the reply", message.get("content") == "Done." and finish == "stop"
+          and json.loads((root / "ask" / "request-000.json").read_text())["messages"][-1]["content"] == "hi")
+    server.shutdown()
     names = [t["function"]["name"] for t in fixture["tools"]]
     check("the fixture holds the cell's tools and a system prompt", names == ["read", "bash", "edit", "eval", "glob", "grep", "wait", "todo", "write"]
           and len(fixture["system"]) > 1000, names)

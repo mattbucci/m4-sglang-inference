@@ -27,6 +27,11 @@ server's generation config decodes them, as in a cell.
         [--port 23334] [--samples 10] [--laps 6] [--instances a b ...]
 
 The server must hold the session's context (launch it at the cell's CTX).
+
+Another build of the model can be sampled on the same conversations, which
+tells the checkpoint apart from the conversation: `--base-url` and `--model`
+name its server, and `--thinking leave` sends omp's own fields (a top-level
+`enable_thinking: false`) for a server that refuses the template kwarg.
 """
 from __future__ import annotations
 
@@ -156,14 +161,25 @@ def classify(message: dict, finish: str, cycle_keys: set) -> str:
     return "repeat" if keys & cycle_keys else "other"
 
 
-def ask(port: int, fixture: dict, messages: list, max_tokens: int, timeout: int) -> tuple[dict, str, dict]:
+def request_body(fixture: dict, messages: list, max_tokens: int, model: str | None = None,
+                 thinking: str = "off") -> dict:
+    """The chat request for one sample: omp's fields, tools and system prompt around `messages`."""
     body = dict(fixture["fields"])
     body.update({"stream": False, "max_completion_tokens": max_tokens, "tools": fixture["tools"],
                  "messages": [{"role": "system", "content": fixture["system"]}] + messages})
     body.pop("stream_options", None)
-    # What the eval proxy adds to every request of a thinking-off cell.
-    body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
+    if model:
+        body["model"] = model
+    if thinking == "off":
+        # What the eval proxy adds to every request of a thinking-off cell.
+        body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
+    return body
+
+
+def ask(base_url: str, fixture: dict, messages: list, max_tokens: int, timeout: int, model: str | None = None,
+        thinking: str = "off") -> tuple[dict, str, dict]:
+    body = request_body(fixture, messages, max_tokens, model, thinking)
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         out = json.loads(resp.read())
@@ -180,6 +196,11 @@ def main():
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--variants", nargs="*", default=list(VARIANTS), choices=VARIANTS)
     ap.add_argument("--port", type=int, default=23334)
+    ap.add_argument("--base-url", default=None, help="the server, in place of http://127.0.0.1:<port>")
+    ap.add_argument("--model", default=None, help="model name to send (default: the captured request's)")
+    ap.add_argument("--thinking", choices=("off", "leave"), default="off",
+                    help="off: add chat_template_kwargs.enable_thinking=false, as the eval proxy does; "
+                         "leave: send the captured request's own fields")
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--fixture", default=str(HERE / "omp-request-18.12.2.json"))
@@ -187,6 +208,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="build the requests and print their sizes; send nothing")
     a = ap.parse_args()
     fixture = json.loads(Path(a.fixture).read_text())
+    base_url = a.base_url or f"http://127.0.0.1:{a.port}"
     run = Path(a.run)
     results = []
     for d in sorted((run / "sessions").iterdir()):
@@ -216,7 +238,8 @@ def main():
                 for n in range(a.samples):
                     t0 = time.time()
                     try:
-                        message, finish, usage = ask(a.port, fixture, messages, a.max_tokens, a.timeout)
+                        message, finish, usage = ask(base_url, fixture, messages, a.max_tokens, a.timeout,
+                                                     a.model, a.thinking)
                     except Exception as e:  # a request that fails is a sample that says nothing
                         entry["samples"].append({"error": f"{type(e).__name__}: {e}"[:200]})
                         entry["next"]["error"] += 1
