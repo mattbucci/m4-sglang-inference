@@ -67,7 +67,29 @@ What Rapid-MLX documents about exactness:
 The licenses are Apache-2.0, except affine4 (MIT, David Dalcu) and the GDN kernel's MIT-licensed base
 (Prince Canuma).
 
-`ablate.sh` switches each path off in turn on the same protocol, to measure what each one carries.
+## What each path carries (`ablate.sh`, `ablate/compare.md`)
+
+The same protocol, one Rapid-MLX arm per path switched off with its variable, then all four off, then the
+defaults again. The table shows ms a token added against the defaults (10.75 / 11.30 / 11.46 / 11.91 ms; the
+repeat arm is within 1.2 %).
+
+| Switched off | 479 | 3,799 | 7,583 | 30,391 | Same greedy text |
+|---|--:|--:|--:|--:|---|
+| Fused hyper-connections | +2.95 | +3.15 | +3.07 | +2.97 | no |
+| Affine4 MoE | +1.30 | +1.53 | +1.45 | +1.34 | no |
+| Fused GDN decode | +0.55 | +0.67 | +0.60 | +0.54 | yes, at every depth |
+| Fused QSA decode | +0.28 | +0.80 | +0.71 | +0.65 | no (yes at 7,583) |
+| All four | +4.33 | +5.11 | +5.01 | +4.89 | no |
+| The preset, no draft (`sglang-plain`) | +2.94 | +3.66 | +3.54 | +3.69 | |
+
+- **The paths add up**, to within about a millisecond.
+- **Without them Rapid-MLX is 1.2 to 1.5 ms a token slower than the preset**, 15.1 to 16.8 ms. Its lead
+  comes from these four kernels, not from the engine around them. Patch 086's folds already beat Rapid-MLX's
+  composed path.
+- **The hyper-connection kernels carry the most**: 3 ms, 22 % of the step. Patch 086 already takes part of
+  the same work (the arithmetic, not the norms and matmuls around it), so porting them gains the preset less
+  than 3 ms.
+- The fused GDN decode is bit-exact against Rapid-MLX's composed path. The others change greedy text.
 
 ## Prefill and the prefix cache
 
@@ -85,5 +107,6 @@ second prefills again (4.8, 6.1 and 48.5 s), which is why its repeat median sits
 
 ## Files
 
-`ab.sh` (the driver; it ran after the MTP-head job and brought production back after), `ablate.sh`, `<arm>.json`,
+`ab.sh` (the driver; it ran after the MTP-head job and brought production back after), `ablate.sh` and
+`ablate/` (its arms), `<arm>.json`,
 `<arm>.out`, `compare.md`. Server logs stay on the rig (`*.log` is not in git).
