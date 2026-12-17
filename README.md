@@ -107,7 +107,7 @@ per-cell notes and the ranking: [docs/agentic.md](docs/agentic.md).
 
 | Preset | MMLU | HumanEval | LAB-Bench | Needle | codegen | vision | video | thinking |
 |--------|:----:|:---------:|:---------:|:------:|:-------:|:------:|:-----:|:--------:|
-| `qwen4` | 77 | 85 | 38.3 | 100 | **STRONG** | **STRONG** | n/a | **VERIFIED** |
+| `qwen4` | 74 | 85 | 39.4 | 100 | **STRONG** | **STRONG** | n/a | **VERIFIED** |
 | `qwen36` | 85 | 85 | 32.6 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
 | `qwen36-27b` (Qwen3.6-27B) | 89 | 100 | 35.4 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
 | `qwen36-27b` + Qwen3.8-27B | 86 | 90 | 43.4 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |

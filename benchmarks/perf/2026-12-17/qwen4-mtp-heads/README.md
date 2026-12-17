@@ -47,11 +47,38 @@ from the server's lookup-decode line for each request; decode rate from the clie
   Dec 7 head in both. Its gain over the Dec 5 head is the size omp-lora reports (+10 % decode on oMLX).
   The Dec 7 head, which it was not compared with, gives as much without tuning.
 
-The preset drafts with the Dec 7 head: `fetch_qwen4_mtp.py` defaults to `e45bb952`. `mix_gates.sh` measures
-the six-prompt mix with both heads and runs every served gate on the preset with the Dec 7 head.
+## The six-prompt mix and the gates (`mix_gates.sh`)
+
+`draft_mix_decode.py` uses three short prose prompts and three code prompts, 200 tokens each, once greedy and once
+with no sampling fields (the checkpoint's thinking profile). Each head ran twice, alternating (Dec 5, Dec 7,
+Dec 5, Dec 7), on the preset with the display asleep. Decode tok/s, mean of the two runs:
+
+| Head | Greedy prose | Greedy code | Sampled prose | Sampled code | Mean |
+|---|--:|--:|--:|--:|--:|
+| Dec 5 | 77.3 | 86.9 | 76.1 | 84.8 | 81.3 |
+| Dec 7 | 71.6 | 89.8 | 70.6 | 86.0 | 79.5 |
+
+**On short prose the Dec 7 head is 7 % slower.** It keeps about half its first drafts on some prose prompts
+(19 of 38 on the first one). At 1K a one-draft forward costs 21.5 ms against 13.7 ms plain, so a first draft
+pays only above 57 % acceptance, and the adaptive policy stops drafting. In two or three of each run's six
+prose requests, 121 to 148 of about 180 forwards draft nothing. The Dec 5 head keeps about 60 % on the same
+prompts and drafts throughout: no request has more than 15 forwards without a draft. **On code the Dec 7 head
+drafts deeper** (77 drafting forwards for 199 tokens against 104) and is 1 to 3 % faster.
+
+The preset keeps the Dec 7 head (`fetch_qwen4_mtp.py` defaults to `e45bb952`). Its gain is 13 to 17 % on omp
+turns of 11.6K to 23.1K tokens, the agentic and long-context work the gateway serves, against 2 % lost on the
+short mix as a whole.
+
+Every served gate passes on the preset with the Dec 7 head: capabilities 3/3, thinking VERIFIED, and STRONG
+on codegen, defaults, sessions, vision and tool edit. Penalties PASS, interleaved sessions keep their code
+words, no tracebacks. The quality run (`--no-thinking`, saved as `benchmarks/quality/Qwen4-35B-A3B-mtp.json`)
+scores MMLU 74/100, HumanEval 17/20, LAB-Bench 69/175 and needle 3/3. The Dec 5 head's run on the same
+command scored 77, 17, 67 and 3/3: within a 100-question MMLU's spread, and greedy text through the
+drafting forward depends on Qwen4's row grouping anyway.
 
 ## Files
 
 `<arm>-<off|on>.json` (rows: turn, prompt and completion tokens, TTFT, decode rate, text, the server's
-counts), `<arm>-<off|on>.out`, `compare-off.md`, `compare-on.md`, `mix_gates.sh`. Server logs stay on the rig
+counts), `<arm>-<off|on>.out`, `compare-off.md`, `compare-on.md`, `mix_gates.sh`, `mix_gates.txt`,
+`mix<n>-<head>.json`, `tool-edit.json`, `penalties.json`, `interleaved.json`. Server logs stay on the rig
 (`*.log` is not in git).
