@@ -1,5 +1,11 @@
 # Flint oQ8e with thinking on, 26-instance sealed SWE-bench Lite cell on omp: 12/26 resolved, 21/26 non-empty, 15 sessions end on their own
 
+> **Three sessions run again under the temp seal, 2026-12-16.** `astropy-14365`, `pylint-6506` and
+> `sympy-11400` read what earlier sessions and an old rollout root had left in `/tmp` (issue #65):
+> the first copied an edit staged in an old tree of its own instance. None of the three resolved
+> here, and none does in `../flint-oQ8e-thinking-omp-sealed-rerun-2026-12-16/`, whose sessions
+> replace them in the cell's summary. The counts stay 12/26 resolved and 21/26 non-empty.
+
 > **Rescored 2026-12-16.** Three instances were scored again after two host defects in the local scorer
 > were fixed (issue #64): httpbin.org answered the requests test suite with HTTP 429, and the editable
 > install kept pylint from registering its checkers, so the dataset's own patch failed all three.

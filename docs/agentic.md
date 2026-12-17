@@ -47,7 +47,8 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   archive for each channel, and a resolved instance from a session that got an answer back does
   not count: three were rolled out again under the copy seal (Qwen4's `pylint-5859` session wrote
   the same patch byte for byte and resolves; the Inkling LoopCD `flask-4045` and Qwen3.8
-  `sympy-11400` sessions do not), and seven are left out of their cells. One of the seven read the
+  `sympy-11400` sessions do not), and seven are left out of their cells. Three Flint oQ8e sessions that read what earlier
+  sessions had left in `/tmp` were rolled out again too; none resolves either way. One of the seven read the
   upstream fix from git history (`pytest-11148`, opencode qwen36, before the checkout was
   ancestor-only); the others read it from a second copy before the copy seal: `sphinx-10325` from
   a sibling checkout (opencode Qwen3.8), and in the Inkling cells `matplotlib-18869` from the

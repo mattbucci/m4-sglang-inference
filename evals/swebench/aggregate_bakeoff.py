@@ -88,8 +88,11 @@ CELLS = [
     {"key": "qwen4-omp-allenvs", "label": "Qwen4-35B-A3B, omp, test environments", "preset": "qwen4",
      "scaffold": "omp", "run": "runs/qwen4-omp-allenvs-26inst-2026-12-15", "wall_min": 242},
     # Thinking left to the chat template, omp's nine tools, a 1200 s session cap (issue #31).
+    # Three of its sessions read what earlier sessions had left in /tmp (issue #65); none resolved,
+    # and none does under the temp seal.
     {"key": "flint-thinking-omp", "label": "Flint oQ8e, omp, thinking on, test environments", "preset": "flint",
-     "scaffold": "omp", "run": "runs/flint-oQ8e-thinking-omp-26inst-2026-12-15", "wall_min": 372},
+     "scaffold": "omp", "run": "runs/flint-oQ8e-thinking-omp-26inst-2026-12-15", "wall_min": 372,
+     "sealed_reruns": ["runs/flint-oQ8e-thinking-omp-sealed-rerun-2026-12-16"]},
     # The same command on the vendor's 4-bit checkpoint (issue #61).
     {"key": "flint-int4-thinking-omp", "label": "Flint int4, omp, thinking on, test environments", "preset": "flint",
      "scaffold": "omp", "run": "runs/flint-int4-thinking-omp-26inst-2026-12-16", "wall_min": 350},

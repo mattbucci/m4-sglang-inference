@@ -1,0 +1,15 @@
+diff --git a/sympy/printing/ccode.py b/sympy/printing/ccode.py
+index 30a07a7b5..4104a8c4d 100644
+--- a/sympy/printing/ccode.py
++++ b/sympy/printing/ccode.py
+@@ -152,6 +152,10 @@ def _print_Pow(self, expr):
+             return 'pow(%s, %s)' % (self._print(expr.base),
+                                  self._print(expr.exp))
+ 
++    def _print_sinc(self, expr):
++        # C does not have a sinc function, so we use sin(x)/x
++        x = expr.args[0]
++        return "%s/%s" % (self._print(sin(x)), self.parenthesize(x, precedence(sin(x))))
+     def _print_Rational(self, expr):
+         p, q = int(expr.p), int(expr.q)
+         return '%d.0L/%d.0L' % (p, q)

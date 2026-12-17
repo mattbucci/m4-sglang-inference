@@ -185,7 +185,8 @@ the eight resolved its instance.
 
 A resolved instance from such a session does not count in its cell. Three were
 rolled out again under the copy seal and the rerun replaces the session
-(`sealed_reruns`). Six more are listed as `leaked` in `aggregate_bakeoff.py`:
+(`sealed_reruns`); so were the three Flint oQ8e sessions that read `/tmp`
+leftovers, under the temp seal, though none had resolved. Six more are listed as `leaked` in `aggregate_bakeoff.py`:
 that `pytest-11148`; `sphinx-10325` in the opencode Qwen3.8-27B cell, read out
 of the `sphinx-10451` checkout beside it, whose base commit is past the fix;
 and four in the Inkling cells (`matplotlib-18869` in two of them, from the
@@ -233,7 +234,7 @@ or this table no longer matches the runs):
 | Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 13/26 (3 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
 | Qwen4-35B-A3B, omp | · | 21/26 | 9/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 | Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 10/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
-| Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 12/26 | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
+| Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 12/26 (3 rerun sealed) | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
 | Flint int4, omp, thinking on, test environments | 26/26 | 19/26 | 12/26 | · | 350 min | `runs/flint-int4-thinking-omp-26inst-2026-12-16` |
 <!-- cells:end -->
 
