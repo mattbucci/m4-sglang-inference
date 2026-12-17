@@ -8,8 +8,10 @@ safetensors header and requests only the head's byte ranges, then writes
 release's config with ``model_type: qwen4_mtp`` and the revision it came from) to the
 draft directory.
 
-The release replaced its head once (commit e45bb952, "Update MTP weights (1207)");
-``--revision`` pins which one is fetched.
+The release replaced its head once (commit e45bb952, "Update MTP weights (1207)"), and the
+replacement drafts better on omp turns: 2.80 against 2.03 tokens a forward thinking off, 2.58
+against 2.14 thinking on (benchmarks/perf/2026-12-17/qwen4-mtp-heads/). ``--revision`` defaults
+to that commit.
 
 ``--from-mlx REPO --base DIR`` instead takes a head that ships inside an MLX-quantized
 model (an oMLX ``oQ4e`` build that carries ``mtp.*``, such as a session-tuned head):
@@ -19,9 +21,9 @@ quantized ones are that head's experts (a tune that froze them); the script chec
 that, and that the router matches ``--base`` exactly, before it writes anything.
 
   python scripts/fetch_qwen4_mtp.py                                # -> ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp
-  python scripts/fetch_qwen4_mtp.py --revision e45bb9529f --out ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp-1207
+  python scripts/fetch_qwen4_mtp.py --revision 849378c8db --out ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp-1205
   python scripts/fetch_qwen4_mtp.py --from-mlx wolfiesch/Qwen4-35B-A3B-oQ4e-mtp-tuned \\
-      --base ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp --out ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp-omp-tuned
+      --base ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp-1205 --out ~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp-omp-tuned
 """
 import argparse
 import json
@@ -37,6 +39,7 @@ from huggingface_hub.utils import get_session
 DTYPES = {"BF16": (np.uint16, mx.bfloat16), "F32": (np.float32, mx.float32), "F16": (np.float16, mx.float16),
           "U32": (np.uint32, mx.uint32)}
 RELEASE = "Qwen/Qwen4-35B-A3B"
+RELEASE_HEAD = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"  # "Update MTP weights (1207)"
 
 
 def fetch_range(url: str, lo: int, hi: int) -> bytes:
@@ -125,14 +128,16 @@ def from_mlx(raw: dict, quant: dict, base: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=RELEASE)
-    ap.add_argument("--revision", default=None, help="commit of --repo (default: its main branch)")
+    ap.add_argument("--revision", default=None,
+                    help=f"commit of --repo (default: {RELEASE_HEAD[:10]} for the release, else its main branch)")
     ap.add_argument("--from-mlx", default=None, help="an MLX-quantized repo whose mtp.* tensors to dequantize")
     ap.add_argument("--base", default=None, help="the bf16 head directory --from-mlx takes its routed experts from")
     ap.add_argument("--out", default=os.path.expanduser("~/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp"))
     a = ap.parse_args()
     out = Path(os.path.expanduser(a.out))
     src = a.from_mlx or a.repo
-    sha = HfApi().model_info(src, revision=a.revision).sha
+    rev = a.revision or (RELEASE_HEAD if src == RELEASE else None)
+    sha = HfApi().model_info(src, revision=rev).sha
     raw = fetch_mtp(src, sha)
     if a.from_mlx:
         if not a.base:

@@ -551,8 +551,10 @@ apply_preset() {
             # at 1K and 54.4 against 47.8 at 7.6K (benchmarks/perf/2026-12-04/qwen4/).
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
             # Patch 081: the release's MTP head drafts (scripts/fetch_qwen4_mtp.py writes it
-            # once, 1.7 GB); 0 to 3 drafts per step, chosen per request from its acceptance:
-            # 53 -> 61 tok/s on prose, 74 on code (benchmarks/perf/2026-12-05/qwen4-mtp/).
+            # once, 1.7 GB, pinned to the release's second head, e45bb952); 0 to 3 drafts per
+            # step, chosen per request from its acceptance. On replayed omp turns the second
+            # head makes 2.80 tokens a forward against the first's 2.03, 13 to 17 % faster
+            # decode (benchmarks/perf/2026-12-17/qwen4-mtp-heads/).
             # Without the head, or with DSPARK_DRAFT= (empty), the preset decodes plain.
             # Patch 082: QWEN4_LOOP=<loop adapter dir> (sliderforthewin/Looped-Qwen4-35B-A3B's
             # mlx/default_t2 or default_t3) runs layers 12..27 two or three passes per token;
