@@ -580,6 +580,10 @@ apply_preset() {
                 # a token served without the draft (+6 to 7 % at 0.5K to 30K); teacher-forced KL
                 # 0.0066 against patch 086's path. Verify forwards keep 086's (slower there).
                 export SGLANG_MLX_QWEN4_HC_KERNELS="${SGLANG_MLX_QWEN4_HC_KERNELS:-1}"
+                # Patch 089: a decode row's GatedDeltaNet in one kernel between its projections,
+                # from Rapid-MLX; bit-identical to mlx-lm's forward, 3,071 to 2,321 primitives a
+                # step, 0.4 ms a token served without the draft (+3 %).
+                export SGLANG_MLX_QWEN4_GDN_KERNEL="${SGLANG_MLX_QWEN4_GDN_KERNEL:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER

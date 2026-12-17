@@ -1,0 +1,349 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 47b417a5b8..30bef6db22 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1301,6 +1301,9 @@ class Envs:
+     # With it, a decode row's hyper-connection reads in two launches each
+     # (qwen4_hc_kernels.py, from Rapid-MLX): norm, both projections and the mix.
+     SGLANG_MLX_QWEN4_HC_KERNELS = EnvBool(False)
++    # Qwen4's GatedDeltaNet on a decode row in one kernel between its projections
++    # (qwen4_gdn_kernels.py, from Rapid-MLX); bit-identical to mlx-lm's forward.
++    SGLANG_MLX_QWEN4_GDN_KERNEL = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index ecf48da9b6..5b40255058 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1412,6 +1412,14 @@ class MlxModelRunner:
+                 + ("; hyper-connection reads in two launches on decode rows" if hc_kernels else "")
+             )
+ 
++        # Optional: Qwen4's GatedDeltaNet on a decode row in one kernel
++        # (SGLANG_MLX_QWEN4_GDN_KERNEL=1, qwen4_gdn_kernels.py).
++        if envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_gdn_kernels import patch_qwen4_gdn
++
++            n_patched = patch_qwen4_gdn(self.model)
++            logger.info(f"MLX Qwen4 GatedDeltaNet decode kernel enabled: patched {n_patched} layers")
++
+     def _attention_module_for_layer(self, layer_idx: int) -> Any:
+         attn = getattr(
+             self._cache_layout.layers[layer_idx],
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py
+new file mode 100644
+index 0000000000..68dba6c2aa
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py
+@@ -0,0 +1,310 @@
++"""Qwen4's GatedDeltaNet on a decode row in one kernel between its projections.
++
++mlx-lm's ``GatedDeltaNet`` on one token is some twenty-five launches: the conv
++state concatenated with the new row, the depthwise conv and its SiLU, the q / k
++/ v split and reshapes, ``normalize_qk`` (two RMSNorms and two scales), the
++gates (``sigmoid(b)``, ``compute_g``), the delta-rule kernel, the gated RMSNorm
++and its casts. Here one kernel per value head does all of it and writes the
++next conv window and recurrent state; the input projections (one matmul under
++patch 086's linear groups) and the output projection stay MLX's own.
++
++Adapted from Rapid-MLX 1.1.9 (``rapid_mlx/kernels/qwen4_fused_gdn_decode.py``,
++Apache-2.0, https://rapidmlx.com; its kernel builds on Prince Canuma's MIT
++mlx-vlm code) for mlx-lm's arithmetic: q and k are normalised as
++``normalize_qk`` does (an RMSNorm with eps ``1e-6 / Dk``, then the ``1 / Dk``
++and ``Dk ** -0.5`` scales in the activation dtype), the conv SiLU and the
++gates use MLX's own sigmoid law, the recurrence keeps mlx-lm's per-lane
++four-element order, and the gated RMSNorm rounds where MLX's ``rms_norm`` does.
++``test_qwen4_gdn_kernels_unit.py`` checks it against the stock forward.
++
++One row, batch one, no mask, both caches present, key and value heads of 128.
++"""
++
++from __future__ import annotations
++
++import logging
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++# Simdgroups a value head: four take the conv parts and the gates, all share
++# the 128 value rows of the state.
++_TY = 16
++
++_HEADER = r"""
++template <typename U>
++inline U mlx_sigmoid(U x) {
++  U e = static_cast<U>(metal::precise::exp(metal::abs(x)));
++  U y = static_cast<U>(1) / (static_cast<U>(1) + e);
++  return (x < 0) ? y : (static_cast<U>(1) - y);
++}
++
++template <typename U>
++inline U mlx_log1p(U x) {
++  float xf = float(x);
++  float xp1 = 1.0f + xf;
++  float out = xp1 == 1.0f ? xf : xf * (metal::log(xp1) / (xp1 - 1.0f));
++  return static_cast<U>(out);
++}
++
++template <typename U>
++inline U mlx_softplus(U x) {
++  if (metal::isnan(x))
++    return metal::numeric_limits<U>::quiet_NaN();
++  constexpr U inf = metal::numeric_limits<U>::infinity();
++  U zero = static_cast<U>(0);
++  U hi = metal::max(x, zero);
++  U lo = metal::min(x, zero);
++  return (lo == -inf || hi == inf) ? hi : (hi + mlx_log1p(static_cast<U>(metal::exp(lo - hi))));
++}
++"""
++
++# grid (32, TY, HV), threadgroup (32, TY, 1): one value head a threadgroup. Simdgroups
++# 0, 1, 2 run the conv for this head's q, k and v channels (four a lane), simdgroup 3
++# the gates; every simdgroup then owns DV / TY value rows of the state.
++_SOURCE = r"""
++  const uint hv = threadgroup_position_in_grid.z;
++  const uint hk = hv / RATIO;
++  const uint lane = thread_position_in_threadgroup.x;
++  const uint ty = thread_position_in_threadgroup.y;
++  const uint sg = simdgroup_index_in_threadgroup;
++
++  constexpr uint STRIDE4 = DK / 4;
++  constexpr int NDV = DV / TY;
++  constexpr uint KD = (uint)(HK * DK);
++  constexpr uint VD = (uint)(HV * DV);
++  constexpr uint CD = 2u * KD + VD;
++
++  threadgroup float sq[DK];
++  threadgroup float sk[DK];
++  threadgroup float sv[DV];
++  threadgroup float sy[DV];
++  threadgroup float shr[4];
++
++  device const float4* si4 = reinterpret_cast<device const float4*>(recurrent_state + (size_t)hv * DV * DK) + lane;
++  device float4* so4 = reinterpret_cast<device float4*>(recurrent_state_out + (size_t)hv * DV * DK) + lane;
++  float4 st4[NDV];
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    st4[j] = si4[(size_t)dv * STRIDE4];
++  }
++
++  uint part = sg;
++  T act[4];
++  for (int i = 0; sg < 3u && i < 4; ++i) {
++    uint d = 4u * lane + i;
++    uint c = part == 0u ? hk * DK + d : (part == 1u ? KD + hk * DK + d : 2u * KD + hv * DV + d);
++    device const T* wc = conv_weight + (size_t)c * K;
++    float acc = 0.0f;
++    for (uint tap = 0; tap + 1 < (uint)K; ++tap)
++      acc += float(conv_state[(size_t)tap * CD + c]) * float(wc[tap]);
++    acc += float(qkv[c]) * float(wc[K - 1]);
++    T xb = static_cast<T>(acc);
++    T sl = xb * mlx_sigmoid(xb);
++    act[i] = sl;
++    if (part == 2u) sv[d] = float(sl);
++    // Each q / k channel belongs to RATIO value heads: the first of them writes its window.
++    if (part == 2u || (hv % RATIO) == 0u) {
++      for (uint tap = 0; tap + 2 < (uint)K; ++tap)
++        conv_state_out[(size_t)tap * CD + c] = conv_state[(size_t)(tap + 1) * CD + c];
++      conv_state_out[(size_t)(K - 2) * CD + c] = qkv[c];
++    }
++  }
++
++  if (part < 2u) {
++    // mlx-lm normalize_qk: rms_norm(x, None, eps * Dk^-1) times 1 / Dk (q) or Dk^-0.5 (k).
++    bool is_q = part == 0u;
++    float sumsq = 0.0f;
++    for (int i = 0; i < 4; ++i) sumsq += float(act[i]) * float(act[i]);
++    sumsq = simd_sum(sumsq);
++    float inv = metal::precise::rsqrt(sumsq / float(DK) + qk_eps);
++    T scale = is_q ? static_cast<T>(1.0f / float(DK)) : static_cast<T>(metal::precise::rsqrt(float(DK)));
++    for (int i = 0; i < 4; ++i) {
++      T normed = static_cast<T>(float(act[i]) * inv);
++      float value = float(static_cast<T>(normed * scale));
++      if (is_q) sq[4u * lane + i] = value;
++      else sk[4u * lane + i] = value;
++    }
++  }
++
++  if (sg == 3u && lane == 0u) {
++    // mlx-lm compute_g and sigmoid(b).
++    T av = alpha[hv] + dt_bias[hv];
++    T sp = mlx_softplus(av);
++    shr[2] = metal::precise::exp(-metal::precise::exp(float(A_log[hv])) * float(sp));
++    shr[3] = float(mlx_sigmoid(beta[hv]));
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float4 qv = reinterpret_cast<threadgroup float4*>(sq)[lane];
++  float4 kv_vec = reinterpret_cast<threadgroup float4*>(sk)[lane];
++
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    float4 s4 = st4[j] * shr[2];
++    float kv = 0.0f;
++    kv += s4.x * kv_vec.x;
++    kv += s4.y * kv_vec.y;
++    kv += s4.z * kv_vec.z;
++    kv += s4.w * kv_vec.w;
++    kv = simd_sum(kv);
++    float delta = (sv[dv] - kv) * shr[3];
++    s4.x = s4.x + kv_vec.x * delta;
++    s4.y = s4.y + kv_vec.y * delta;
++    s4.z = s4.z + kv_vec.z * delta;
++    s4.w = s4.w + kv_vec.w * delta;
++    float out = 0.0f;
++    out += s4.x * qv.x;
++    out += s4.y * qv.y;
++    out += s4.z * qv.z;
++    out += s4.w * qv.w;
++    out = simd_sum(out);
++    if (lane == 0u) sy[dv] = float(static_cast<T>(out));
++    so4[(size_t)dv * STRIDE4] = s4;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (sg == 0u) {
++    // mlx-lm RMSNormGated with a sigmoid gate: rms_norm(y, w), then times sigmoid(z) in float32.
++    float po = 0.0f;
++    uint base = 4u * lane;
++    float xs[4];
++    for (int i = 0; i < 4; ++i) {
++      xs[i] = sy[base + i];
++      po += xs[i] * xs[i];
++    }
++    po = simd_sum(po);
++    float inv = metal::precise::rsqrt(po / (float)DV + norm_eps);
++    for (int i = 0; i < 4; ++i) {
++      uint d = base + i;
++      T normalized = static_cast<T>(xs[i] * inv);
++      normalized = norm_weight[d] * normalized;
++      float x = float(normalized) * mlx_sigmoid<float>(float(z[hv * DV + d]));
++      output[hv * DV + d] = static_cast<T>(x);
++    }
++  }
++"""
++
++_kernel_cache: dict = {}
++
++
++def _kernel():
++    if "k" not in _kernel_cache:
++        _kernel_cache["k"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_gdn_decode",
++            input_names=["qkv", "z", "beta", "alpha", "conv_state", "conv_weight", "A_log", "dt_bias",
++                         "recurrent_state", "norm_weight", "norm_eps", "qk_eps"],
++            output_names=["output", "conv_state_out", "recurrent_state_out"],
++            header=_HEADER,
++            source=_SOURCE,
++        )
++    return _kernel_cache["k"]
++
++
++class _Launch:
++    """One module's launch, built once: the decode loop calls the same shapes every step."""
++
++    __slots__ = ("template", "grid", "shapes", "dtypes", "consts", "validated")
++
++
++def _build_launch(m, dtype):
++    hk, hv, dk, dv, k = m.n_k, m.n_v, m.dk, m.dv, m.conv_kernel_size
++    if (
++        dtype not in (mx.bfloat16, mx.float16)
++        or dk != 128
++        or dv != 128
++        or hv % hk
++        or k < 2
++        or m.norm.activation != "sigmoid"
++        or m.conv1d.weight.shape != (m.conv_dim, k, 1)
++        or m.conv1d.weight.dtype != dtype
++        or m.norm.weight.dtype != dtype
++        or m.A_log.dtype != dtype
++        or m.dt_bias.dtype != dtype
++        or "bias" in m.conv1d
++    ):
++        return None
++    cd, vd = 2 * hk * dk + hv * dv, hv * dv
++    launch = _Launch()
++    launch.template = [("T", dtype), ("HK", hk), ("HV", hv), ("DK", dk), ("DV", dv), ("K", k), ("TY", _TY),
++                       ("RATIO", hv // hk)]
++    launch.grid = (32, _TY, hv)
++    launch.shapes = [(1, 1, vd), (1, k - 1, cd), (1, hv, dv, dk)]
++    launch.dtypes = [dtype, dtype, mx.float32]
++    # normalize_qk's eps: 1e-6 scaled by inv_scale ** 2, as mlx-lm hands it to rms_norm.
++    launch.consts = (
++        m.conv1d.weight, m.A_log, m.dt_bias, m.norm.weight,
++        mx.array(m.norm.eps, mx.float32), mx.array(1e-6 * (m.dk ** -0.5) ** 2, mx.float32),
++    )
++    launch.validated = False
++    return launch
++
++
++def gdn_decode(m, x: mx.array, cache) -> mx.array | None:
++    """mlx-lm ``GatedDeltaNet(x, None, cache)`` for one row, or None to take the stock forward."""
++    if x.shape[0] != 1 or x.shape[1] != 1 or cache[0] is None or cache[1] is None or cache.lengths is not None:
++        return None
++    launches = m.__dict__.get("_sglang_gdn_launches")
++    if launches is None:
++        launches = {}
++        object.__setattr__(m, "_sglang_gdn_launches", launches)
++    launch = launches.get(x.dtype, False)
++    if launch is False:
++        launch = launches[x.dtype] = _build_launch(m, x.dtype)
++    if launch is None or cache[1].dtype != mx.float32 or cache[0].dtype != x.dtype:
++        return None
++    conv_weight, a_log, dt_bias, norm_weight, norm_eps, qk_eps = launch.consts
++    qkv = m.in_proj_qkv(x)
++    z = m.in_proj_z(x)
++    b = m.in_proj_b(x)
++    a = m.in_proj_a(x)
++    try:
++        y, conv_state, state = _kernel()(
++            inputs=[qkv, z, b, a, cache[0], conv_weight, a_log, dt_bias, cache[1], norm_weight, norm_eps, qk_eps],
++            template=launch.template, grid=launch.grid, threadgroup=(32, _TY, 1),
++            output_shapes=launch.shapes, output_dtypes=launch.dtypes,
++        )
++        if not launch.validated:
++            mx.eval(y, conv_state, state)
++            launch.validated = True
++    except Exception:
++        launches[x.dtype] = None
++        logger.warning("Qwen4 GatedDeltaNet decode kernel failed; using the stock forward", exc_info=True)
++        return None
++    cache[0] = conv_state
++    cache[1] = state
++    cache.advance(1)
++    return m.out_proj(y)
++
++
++def _gdn_call(self, x, mask=None, cache=None):
++    # A decode row through the kernel; anything else, and a forward the rollback capture
++    # records (always several rows), takes the class this one was swapped from.
++    if mask is None and cache is not None and not self.training:
++        out = gdn_decode(self, x, cache)
++        if out is not None:
++            return out
++    return self._sglang_gdn_base_call(x, mask, cache)
++
++
++_swapped: dict = {}
++
++
++def patch_qwen4_gdn(model) -> int:
++    """Swap Qwen4's GatedDeltaNet modules (mlx-lm ``qwen4_exp``) for the decode kernel.
++    Returns the number swapped; idempotent; other models are left alone."""
++    n = 0
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _swapped.values():
++            n += 1
++            continue
++        # Through the bases: the rollback capture may have swapped the class already.
++        if not any(c.__name__ == "GatedDeltaNet" and c.__module__.startswith("mlx_lm.models.qwen4") for c in cls.__mro__):
++            continue
++        if cls not in _swapped:
++            _swapped[cls] = type(f"Kernel{cls.__name__}", (cls,),
++                                 {"__call__": _gdn_call, "_sglang_gdn_base_call": cls.__call__})
++        module.__class__ = _swapped[cls]
++        n += 1
++    return n
