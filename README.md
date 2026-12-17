@@ -83,11 +83,12 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | Cell | Scaffold | Non-empty | Resolved | Wall |
 |------|----------|:---------:|:--------:|-----:|
 | **`qwen36`** | omp | 25/26 | **12/26** | 96 min |
+| `qwen4` (MTP head), thinking on | omp | 18/26 | 13/26 | 258 min |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 22/26 | 13/26 | 357 min |
 | `flint` (oQ8e, thinking on) | omp | 21/26 | 12/26 | 372 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 11/26 | 476 min |
 | Qwopus3.8-27B-Coder-Flash | omp | 23/26 | 9/26 | 384 min |
-| `qwen4` (MTP head) | omp | 19/26 | 10/26 | 242 min |
+| `qwen4`, thinking off | omp | 19/26 | 10/26 | 242 min |
 | `qwen4`, no test environments | omp | 21/26 | 9/26, Docker 7/26 | 226 min |
 | `coder-30b` | omp | 25/26 | 5/26 | 147 min |
 | `nemotron-30b` | omp | 18/26 | 3/26 | 119 min |
@@ -95,9 +96,9 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 | `qwen36` | opencode | 26/26 | 9/26 | 87 min |
 
 Resolved is the local scorer's count. It resolves all 26 gold patches and matches Docker
-(3090 rig) on 50 of 52 verdicts; the two are requests tests that call httpbin.org. An
+(3090 rig) on 50 of 52 verdicts. An
 instance whose session read the answer is not counted. A gap of two or three instances between cells is sampling noise. One scaffold
-lane, omp 18.12.2 (the 3090's pin). Sealed harness, the earlier Docker 9/26 for qwen36,
+lane, omp 18.12.2 (the 3090's pin). Sealed harness, Docker counts,
 per-cell notes and the ranking: [docs/agentic.md](docs/agentic.md).
 
 ### Quality

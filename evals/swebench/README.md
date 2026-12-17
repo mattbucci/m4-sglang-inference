@@ -53,13 +53,19 @@ output budget defaults to 32,000 tokens. `PRESET=flint` turns it on.
 
 Which to use is per model:
 
-- **Qwen3.6 and Qwen4: off.** With thinking on, the Qwen3.6 agent loop made
-  9 tool calls for a 0-byte diff where it patches the canonical location
-  with thinking off. For Qwen4 the R9700 rig ran both lanes on 300
-  instances: 162 resolved with thinking, 166 without (McNemar p = 0.66),
-  thinking sessions 60 % longer (1,009 s against 632 s) and 82 against 53 of
-  them ended by the wall. A thinking session there writes 57K to 72K tokens
-  whatever the load, which at this host's 80 tok/s does not fit a 900 s cap.
+- **Qwen3.6: off.** With thinking on, the Qwen3.6 agent loop made 9 tool
+  calls for a 0-byte diff where it patches the canonical location with
+  thinking off.
+- **Qwen4: on** (the default for `PRESET=qwen4`, and the served chat
+  template's). With thinking off 7 of 26 sessions sit in tool-call cycles
+  (`runs/qwen4-omp-allenvs-26inst-2026-12-15/`); with it on none does and 13
+  resolve against 10 (`runs/qwen4-thinking-omp-26inst-2026-12-16/`, McNemar
+  p = 0.45). On the R9700 rig's 300 instances the count is a tie, 162 with
+  thinking and 166 without (p = 0.66): what thinking buys is sessions that
+  do not cycle, not more resolves. It costs wall. Ten sessions here reach
+  the 900 s cap, eight of them reasoning without an edit; about 49,000
+  output tokens fit in 900 s at this lane's 55 tok/s, and an R9700 thinking
+  session writes 57K to 72K.
 - **Flint: on.** Its 26-instance cell resolves 12 with thinking on
   (`runs/flint-oQ8e-thinking-omp-26inst-2026-12-15/`: `THINKING=on
   OUTPUT_BUDGET=16384 TIMEOUT=1200` at `CTX=65536`, the defaults `smoke.sh`
@@ -235,6 +241,7 @@ or this table no longer matches the runs):
 | Inkling-2-Mini + LoopCD-Hidden, omp | · | 20/26 | 13/26 (3 read the fix, not counted) | · | 479 min | `runs/inkling2-loopcd-hidden-26inst-omp-2026-12-01` |
 | Qwen4-35B-A3B, omp | · | 21/26 | 9/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 | Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 10/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
+| Qwen4-35B-A3B, omp, thinking on, test environments | 26/26 | 18/26 | 13/26 | · | 258 min | `runs/qwen4-thinking-omp-26inst-2026-12-16` |
 | Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 12/26 (3 rerun sealed) | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
 | Flint int4, omp, thinking on, test environments | 26/26 | 19/26 | 12/26 | · | 350 min | `runs/flint-int4-thinking-omp-26inst-2026-12-16` |
 <!-- cells:end -->
@@ -298,7 +305,7 @@ bash evals/swebench/perinst.sh \
 python evals/swebench/build_envs.py          # no model; one row per instance, exit 1 on a failure
 PRESET=qwen4 TIMEOUT=900 INSTANCE_IDS=scorecard \
     OUT=evals/swebench/runs/<cell> bash evals/swebench/smoke.sh
-#    THINKING=on leaves thinking to the served chat template (default: forced off; on for PRESET=flint)
+#    THINKING=on leaves thinking to the served chat template (default: forced off; on for PRESET=flint and qwen4)
 
 # 5. Score predictions locally (no Docker)
 python evals/swebench/score_local.py \

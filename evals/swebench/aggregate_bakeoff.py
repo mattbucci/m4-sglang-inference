@@ -87,6 +87,9 @@ CELLS = [
      "sealed_reruns": ["runs/qwen4-omp-sealed-rerun-2026-12-14"]},
     {"key": "qwen4-omp-allenvs", "label": "Qwen4-35B-A3B, omp, test environments", "preset": "qwen4",
      "scaffold": "omp", "run": "runs/qwen4-omp-allenvs-26inst-2026-12-15", "wall_min": 242},
+    # The same command with thinking on (issue #60): no session cycles.
+    {"key": "qwen4-thinking-omp", "label": "Qwen4-35B-A3B, omp, thinking on, test environments", "preset": "qwen4",
+     "scaffold": "omp", "run": "runs/qwen4-thinking-omp-26inst-2026-12-16", "wall_min": 258},
     # Thinking left to the chat template, omp's nine tools, a 1200 s session cap (issue #31).
     # Three of its sessions read what earlier sessions had left in /tmp (issue #65); none resolved,
     # and none does under the temp seal.

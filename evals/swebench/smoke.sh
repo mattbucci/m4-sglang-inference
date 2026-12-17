@@ -25,7 +25,7 @@
 #   OUTPUT_BUDGET    per-completion output cap handed to omp (default: 8192,
 #                    the opencode.json limit.output the archived cells ran with)
 #   THINKING         off (default): the proxy forces enable_thinking=false on
-#                    every request. on (default for PRESET=flint): the proxy
+#                    every request. on (default for PRESET=flint and qwen4): the proxy
 #                    leaves thinking to the served chat template (its other
 #                    rewrites still apply), omp runs with --thinking high and
 #                    the output budget defaults to 32000, the sister rigs'
@@ -110,6 +110,12 @@ if [ "$PRESET" = flint ]; then
     CTX="${CTX:-65536}"
     export MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-$CTX}"
     EXTRA_LAUNCH="${EXTRA_LAUNCH:---chunked-prefill-size 1024}"
+fi
+# Qwen4's lane: thinking left to the chat template, as the gateway serves it.
+# With it off, 7 of 26 sessions sit in tool-call cycles; with it on none does
+# (issue #60). The thinking-off qwen4 cells in runs/ reproduce with THINKING=off.
+if [ "$PRESET" = qwen4 ]; then
+    THINKING="${THINKING:-on}"
 fi
 THINKING="${THINKING:-off}"
 if [ "$THINKING" = on ]; then

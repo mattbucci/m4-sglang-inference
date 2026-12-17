@@ -1,0 +1,50 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..5816466ae 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,21 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
++    def __init__(
++        self,
++        delimiter_pad=None,
++        bookend=False,
++        header_rows=None,
++    ):
++        super().__init__(
++            delimiter_pad=delimiter_pad, bookend=bookend, header_rows=header_rows
++        )
+ 
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
++        # The header lines are written out first, then the position line,
++        # and finally the data lines.  Wrap the header lines with the
++        # position line to form the table borders.
++        pos_line = lines[len(self.data.header_rows)]
++        lines = [pos_line] + lines + [pos_line]
+         return lines
+diff --git a/docs/io/ascii/fixed_width_gallery.rst b/docs/io/ascii/fixed_width_gallery.rst
+index b0e266cdd..bfbb75a53 100644
+--- a/docs/io/ascii/fixed_width_gallery.rst
++++ b/docs/io/ascii/fixed_width_gallery.rst
+@@ -463,11 +463,11 @@ Fixed Width Two Line
+ Custom Header Rows
+ ==================
+ 
+-The ``fixed_width`` and ``fixed_width_two_line`` formats normally include a
+-single initial row with the column names in the header.  However, it is possible
+-to customize the column attributes which appear as header rows. The available
+-column attributes are ``name``, ``dtype``, ``format``, ``description`` and
+-``unit``.  This is done by listing the desired the header rows using the
++The ``fixed_width``, ``fixed_width_two_line`` and ``rst`` formats normally
++include a single initial row with the column names in the header.  However, it
++is possible to customize the column attributes which appear as header rows. The
++available column attributes are ``name``, ``dtype``, ``format``, ``description``
++and ``unit``.  This is done by listing the desired the header rows using the
+ ``header_rows`` keyword argument.
+ 
+ ..

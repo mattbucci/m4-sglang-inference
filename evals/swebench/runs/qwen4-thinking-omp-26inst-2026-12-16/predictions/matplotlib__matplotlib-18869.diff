@@ -1,0 +1,21 @@
+diff --git a/lib/matplotlib/__init__.py b/lib/matplotlib/__init__.py
+index b657a35cf..5e45bf41f 100644
+--- a/lib/matplotlib/__init__.py
++++ b/lib/matplotlib/__init__.py
+@@ -148,6 +148,16 @@ def __getattr__(name):
+         else:  # Get the version from the _version.py setuptools_scm file.
+             __version__ = _version.version
+         return __version__
++    if name == "__version_info__":
++        # The version tuple mirrors the segments of ``__version__``: numeric
++        # segments are exposed as ints, non-numeric segments (e.g. the
++        # ``dev``/``post`` release tag and the local version segment) as
++        # strings, analogous to ``sys.version_info``.
++        global __version_info__  # cache it.
++        __version_info__ = tuple(
++            int(part) if part.isdigit() else part
++            for part in re.split(r"[.+]", __version__))
++        return __version_info__
+     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+ 
+ 

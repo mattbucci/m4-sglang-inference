@@ -49,6 +49,9 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   test environment (`runs/qwen4-omp-allenvs-26inst-2026-12-15/`, 19/26 non-empty, local scorer 10/26,
   model name `sglang/qwen4-omp-allenvs`). Its patches are diffs against the checkout after the
   spec's `pre_install`, the state the Docker test bed applies a patch to.
+- `qwen4-thinking-omp-26inst-predictions.jsonl` — the same command with thinking on
+  (`runs/qwen4-thinking-omp-26inst-2026-12-16/`, 18/26 non-empty, local 13/26, model name
+  `sglang/qwen4-thinking-omp`).
 
 - `inkling2-omp-26inst-predictions.jsonl` — the same 26 instances on Inkling-2-Mini under omp
   (`runs/inkling2-26inst-omp-2026-11-29/`, DSpark on, 1800 s cap): 19/26 non-empty, local scorer
