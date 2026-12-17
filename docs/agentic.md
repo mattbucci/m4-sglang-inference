@@ -146,10 +146,15 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   test runs do not close the gap: `astropy-6938` runs the existing tests seven times, all
   passing, on a one-line patch that changes nothing. Trust it for first-pass exploration;
   verify with tests that exercise the change.
-- **omp's `edit` format:** about half of every model's `edit` calls are rejected, most for a
-  body sent without its `[PATH#HASH]` header line or without a hunk header: qwen36 111 of 208,
-  Qwen4 60 of 94, Flint 62 of 111 (`session_stats.py --rejected edit`). The models retry or
-  fall back to the shell; four qwen36 sessions never land an `edit` and two of them resolve.
+- **omp's `edit` format:** omp's default format, hashline, rejects about half of every model's
+  `edit` calls, most for a body sent without its `[PATH#HASH]` header line or without a hunk
+  header: qwen36 123 of 208, Qwen4 46 of 82, Flint 62 of 111 (`session_stats.py --rejected
+  edit`), and the model reads the file again and retries. omp's replace format
+  (`PI_EDIT_VARIANT=replace`, `old_string` / `new_string`) takes qwen36 to 6 rejected of 91,
+  911 turns against 1,237 and 85 min against 96, and resolves the same 12, three instances
+  apart either way (McNemar p = 1.00;
+  `evals/swebench/runs/qwen36-omp-replace-26inst-2026-12-17/`). The lane keeps hashline, the
+  format the other two rigs' cells ran.
 
 | Rank | Preset | Why | Agentic verdict |
 |:----:|--------|-----|-----------------|

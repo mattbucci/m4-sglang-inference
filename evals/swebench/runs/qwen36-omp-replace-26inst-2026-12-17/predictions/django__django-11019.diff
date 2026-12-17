@@ -1,0 +1,223 @@
+diff --git a/django/forms/widgets.py b/django/forms/widgets.py
+index 02aa32b207..5bb2277be9 100644
+--- a/django/forms/widgets.py
++++ b/django/forms/widgets.py
+@@ -59,22 +59,205 @@ class Media:
+ 
+     @property
+     def _css(self):
+-        css = self._css_lists[0]
+-        # filter(None, ...) avoids calling merge with empty dicts.
+-        for obj in filter(None, self._css_lists[1:]):
+-            css = {
+-                medium: self.merge(css.get(medium, []), obj.get(medium, []))
+-                for medium in css.keys() | obj.keys()
+-            }
+-        return css
++        return self._css_merged()
++
++    def _css_merged(self):
++        """
++        Merge all CSS sub-lists, preserving relative ordering within each
++        sub-list per medium type, and de-duplicating files. Only warns on
++        actual ordering conflicts (cycles in the dependency graph).
++        """
++        # Collect all non-empty sub-lists.
++        sublists = [obj for obj in self._css_lists if obj]
++        if not sublists:
++            return {}
++
++        # Collect all medium keys.
++        all_mediums = set()
++        for sublist in sublists:
++            all_mediums.update(sublist.keys())
++
++        result = {}
++        for medium in all_mediums:
++            # Collect all values for this medium across sub-lists.
++            medium_sublists = [
++                sublist.get(medium, [])
++                for sublist in sublists
++                if medium in sublist
++            ]
++            result[medium] = self._merge_lists(medium_sublists)
++        return result
++
++    def _merge_lists(self, sublists):
++        """
++        Merge a list of sub-lists for a single CSS/JS group, preserving
++        relative ordering within each sub-list and de-duplicating elements.
++        Warns only on actual ordering conflicts (cycles).
++        """
++        if not sublists:
++            return []
++
++        # If only one sub-list, just deduplicate it, preserving type.
++        if len(sublists) == 1:
++            return self._deduplicate_sublist(sublists[0])
++
++        # Deduplicate each sub-list to avoid self-loops, then merge.
++        all_ordered = []
++        seen = set()
++        for sublist in sublists:
++            for path in sublist:
++                if path not in seen:
++                    all_ordered.append(path)
++                    seen.add(path)
++
++        # Build dependency graph with deduplicated sub-lists.
++        predecessor_map = {}
++        for sublist in sublists:
++            deduped = []
++            seen_sub = set()
++            for path in sublist:
++                if path not in seen_sub:
++                    deduped.append(path)
++                    seen_sub.add(path)
++            for i in range(1, len(deduped)):
++                predecessor_map[deduped[i]] = deduped[i - 1]
++
++        # Topological sort: output elements with no remaining predecessors.
++        result = []
++        remaining = set(all_ordered)
++        while remaining:
++            for path in all_ordered:
++                if path not in remaining:
++                    continue
++                pred = predecessor_map.get(path)
++                if pred is None or pred not in remaining:
++                    result.append(path)
++                    remaining.remove(path)
++                    break
++            else:
++                # Cycle: warn and output remaining in first-seen order.
++                warnings.warn(
++                    'Cyclic dependency detected among media files: %s' %
++                    ', '.join(sorted(remaining)),
++                    MediaOrderConflictWarning,
++                )
++                for path in all_ordered:
++                    if path in remaining:
++                        result.append(path)
++                        remaining.remove(path)
++
++        return result
+ 
+     @property
+     def _js(self):
+-        js = self._js_lists[0]
+-        # filter(None, ...) avoids calling merge() with empty lists.
+-        for obj in filter(None, self._js_lists[1:]):
+-            js = self.merge(js, obj)
+-        return js
++        return self._js_merged()
++
++    def _js_merged(self):
++        """
++        Merge all JS sub-lists, preserving relative ordering within each
++        sub-list and de-duplicating files. Only warns on actual ordering
++        conflicts (cycles in the dependency graph), not on ordering
++        constraints that arise from sequential merging of independent lists.
++
++        Uses a backtracking topological sort: build a dependency graph
++        from all sub-lists, then output elements following the first-seen
++        order while respecting dependency constraints.
++        """
++        # Collect all non-empty sub-lists.
++        sublists = [obj for obj in self._js_lists if obj]
++        if not sublists:
++            return []
++
++        # If there's only one non-empty sub-list, deduplicate it and
++        # return it preserving the original type (tuple vs list).
++        if len(sublists) == 1:
++            return self._deduplicate_sublist(sublists[0])
++
++        # Build deduplicated list preserving first-seen order, and
++        # build dependency graph. Deduplicate each sub-list first to
++        # avoid self-loops and to ensure stable ordering.
++        all_ordered = []
++        seen = set()
++        for sublist in sublists:
++            for path in sublist:
++                if path not in seen:
++                    all_ordered.append(path)
++                    seen.add(path)
++
++        # Build dependency graph: for each item, store the set of items
++        # it depends on (i.e., items that must come before it based on
++        # being immediately before it in any sub-list).
++        dependents = {path: set() for path in all_ordered}
++        for sublist in sublists:
++            # Deduplicate the sub-list, preserving first-seen order,
++            # to avoid self-referencing loops from duplicates.
++            deduped = []
++            seen_sub = set()
++            for path in sublist:
++                if path not in seen_sub:
++                    deduped.append(path)
++                    seen_sub.add(path)
++            for i in range(1, len(deduped)):
++                dependents[deduped[i]].add(deduped[i - 1])
++
++        result = []
++        remaining = set(all_ordered)
++        output_index = 0  # index into all_ordered for resuming
++        while remaining:
++            stack = []
++            current = all_ordered[output_index]
++            while current in remaining:
++                preds = dependents[current] & remaining
++                if not preds:
++                    break
++                stack.append(current)
++                # Follow the first (lowest-indexed) unsatisfied dependency.
++                current = min(preds, key=lambda p: all_ordered.index(p))
++
++            if current not in remaining:
++                # We hit an item that's already been output, but the stack
++                # is non-empty -> cycle.
++                if stack:
++                    warnings.warn(
++                        'Cyclic dependency detected among media files: %s' %
++                        ', '.join(sorted(remaining)),
++                        MediaOrderConflictWarning,
++                    )
++                    for path in all_ordered:
++                        if path in remaining:
++                            result.append(path)
++                            remaining.remove(path)
++                    continue
++
++            # Output current.
++            result.append(current)
++            remaining.remove(current)
++            output_index += 1
++
++            # If stack is non-empty, pop and try to output.
++            while stack:
++                next_current = stack.pop()
++                preds = dependents[next_current] & remaining
++                if not preds:
++                    result.append(next_current)
++                    remaining.remove(next_current)
++                else:
++                    # Stack has a pending dependency that hasn't been resolved.
++                    # Push back and continue.
++                    stack.append(next_current)
++                    break
++
++        return result
++
++    def _deduplicate_sublist(self, sublist):
++        """Deduplicate a single sub-list, preserving order and type."""
++        seen = set()
++        result = []
++        for path in sublist:
++            if path not in seen:
++                result.append(path)
++                seen.add(path)
++        return type(sublist)(result)
+ 
+     def render(self):
+         return mark_safe('\n'.join(chain.from_iterable(getattr(self, 'render_' + name)() for name in MEDIA_TYPES)))

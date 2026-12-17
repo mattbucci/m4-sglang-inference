@@ -1,0 +1,40 @@
+diff --git a/sympy/functions/elementary/trigonometric.py b/sympy/functions/elementary/trigonometric.py
+index b2a3f3d6a..6027c6daa 100644
+--- a/sympy/functions/elementary/trigonometric.py
++++ b/sympy/functions/elementary/trigonometric.py
+@@ -405,6 +405,9 @@ def _eval_rewrite_as_sqrt(self, arg):
+     def _eval_rewrite_as_csc(self, arg):
+         return 1/csc(arg)
+ 
++    def _eval_rewrite_as_sinc(self, arg):
++        return sinc(arg)
++
+     def _eval_rewrite_as_sec(self, arg):
+         return 1 / sec(arg - S.Pi / 2, evaluate=False)
+ 
+diff --git a/sympy/simplify/trigsimp.py b/sympy/simplify/trigsimp.py
+index 34a3bab3f..5d0d48901 100644
+--- a/sympy/simplify/trigsimp.py
++++ b/sympy/simplify/trigsimp.py
+@@ -510,7 +510,20 @@ def traverse(e):
+         'old': lambda x: trigsimp_old(x, **opts),
+                    }[method]
+ 
+-    return trigsimpfunc(expr)
++    result = trigsimpfunc(expr)
++    # If no trig/hyperbolic functions were found but exp is present,
++    # try rewriting exp to trig functions and simplifying, to handle
++    # cases like (exp(I*x) - exp(-I*x))/(2*I) -> sin(x).
++    if result == expr and expr.has(exp) and not expr.has(*_trigs):
++        from sympy.core.function import count_ops
++        from sympy.simplify.simplify import simplify
++        result = simplify(expr.rewrite(sin))
++        # Only accept if it's at least as simple as the original
++        if count_ops(result) <= count_ops(expr):
++            pass  # already set
++        else:
++            result = expr
++    return result
+ 
+ 
+ def exptrigsimp(expr):

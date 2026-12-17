@@ -91,6 +91,9 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   every test environment (`runs/qwen36-omp-allenvs-26inst-2026-12-16/`, 25/26 non-empty, local
   scorer 12/26, model name `sglang/qwen36-omp-allenvs`): the qwen36 cell of the README table.
   Patches are diffs against the checkout after the spec's `pre_install`.
+- `qwen36-omp-replace-26inst-predictions.jsonl` — the same command with omp's edit tool in its
+  replace format (`PI_EDIT_VARIANT=replace`, `runs/qwen36-omp-replace-26inst-2026-12-17/`, 25/26
+  non-empty, local scorer 12/26, model name `sglang/qwen36-omp-replace`).
 - `qwen36-omp-p033-26inst-predictions.jsonl` — the same 26 instances on qwen36
   under omp on the 25-patch tree (`runs/qwen36-26inst-omp-p033-2026-11-11/`,
   26/26 non-empty, model name `sglang/qwen36-omp-p033`); a second rollout of the omp cell.

@@ -33,6 +33,10 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 CELLS = [
     {"key": "qwen36-omp-allenvs", "label": "qwen36, omp, test environments", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-allenvs-26inst-2026-12-16", "wall_min": 96},
+    # The same command with omp's edit tool in its replace format (PI_EDIT_VARIANT=replace, issue #68):
+    # 6 of 91 edit calls rejected against 123 of 208 under hashline.
+    {"key": "qwen36-omp-replace", "label": "qwen36, omp, replace edits, test environments", "preset": "qwen36",
+     "scaffold": "omp", "run": "runs/qwen36-omp-replace-26inst-2026-12-17", "wall_min": 85},
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
     {"key": "coder-30b-omp", "label": "coder-30b, omp", "preset": "coder-30b", "scaffold": "omp",

@@ -1,0 +1,177 @@
+diff --git a/xarray/core/concat.py b/xarray/core/concat.py
+index ecae2566..b4988b89 100644
+--- a/xarray/core/concat.py
++++ b/xarray/core/concat.py
+@@ -1,3 +1,4 @@
++import numpy as np
+ import pandas as pd
+ 
+ from . import dtypes, utils
+@@ -16,6 +17,7 @@ def concat(
+     positions=None,
+     fill_value=dtypes.NA,
+     join="outer",
++    combine_attrs="override",
+ ):
+     """Concatenate xarray objects along a new or existing dimension.
+ 
+@@ -90,6 +92,9 @@ def concat(
+         - 'override': if indexes are of same size, rewrite indexes to be
+           those of the first object with that dimension. Indexes for the same
+           dimension must have the same size in all objects.
++    combine_attrs : {'override', 'prepend', 'append', 'no_infer', 'combine'}, optional
++        String indicating how to combine the ``attrs`` of the resulting
++        dataset(s). If not given, uses 'override'.
+ 
+     indexers, mode, concat_over : deprecated
+ 
+@@ -128,7 +133,7 @@ def concat(
+             "can only concatenate xarray Dataset and DataArray "
+             "objects, got %s" % type(first_obj)
+         )
+-    return f(objs, dim, data_vars, coords, compat, positions, fill_value, join)
++    return f(objs, dim, data_vars, coords, compat, positions, fill_value, join, combine_attrs)
+ 
+ 
+ def _calc_concat_dim_coord(dim):
+@@ -155,7 +160,7 @@ def _calc_concat_dim_coord(dim):
+     return dim, coord
+ 
+ 
+-def _calc_concat_over(datasets, dim, dim_names, data_vars, coords, compat):
++def _calc_concat_over(datasets, dim, dim_names, data_vars, coords, compat, combine_attrs="override"):
+     """
+     Determine which dataset variables need to be concatenated in the result,
+     """
+@@ -196,7 +201,12 @@ def _calc_concat_over(datasets, dim, dim_names, data_vars, coords, compat):
+                         v_lhs = datasets[0].variables[k].load()
+                         # We'll need to know later on if variables are equal.
+                         computed = []
++                        all_present = True
+                         for ds_rhs in datasets[1:]:
++                            if k not in ds_rhs.variables:
++                                if combine_attrs != "override":
++                                    all_present = False
++                                break
+                             v_rhs = ds_rhs.variables[k].compute()
+                             computed.append(v_rhs)
+                             if not getattr(v_lhs, compat)(v_rhs):
+@@ -209,6 +219,9 @@ def _calc_concat_over(datasets, dim, dim_names, data_vars, coords, compat):
+                                 break
+                         else:
+                             equals[k] = True
++                        if not all_present:
++                            if combine_attrs != "override":
++                                concat_over.add(k)
+ 
+             elif opt == "all":
+                 concat_over.update(
+@@ -269,6 +282,7 @@ def _dataset_concat(
+     positions,
+     fill_value=dtypes.NA,
+     join="outer",
++    combine_attrs="override",
+ ):
+     """
+     Concatenate a sequence of datasets along a new or existing dimension
+@@ -301,7 +315,7 @@ def _dataset_concat(
+ 
+     # determine which variables to concatentate
+     concat_over, equals, concat_dim_lengths = _calc_concat_over(
+-        datasets, dim, dim_names, data_vars, coords, compat
++        datasets, dim, dim_names, data_vars, coords, compat, combine_attrs
+     )
+ 
+     # determine which variables to merge, and then merge them according to compat
+@@ -314,13 +328,15 @@ def _dataset_concat(
+         for ds in datasets:
+             absent_merge_vars = variables_to_merge - set(ds.variables)
+             if absent_merge_vars:
+-                raise ValueError(
+-                    "variables %r are present in some datasets but not others. "
+-                    % absent_merge_vars
+-                )
++                if combine_attrs == "override":
++                    raise ValueError(
++                        "variables %r are present in some datasets but not others. "
++                        % absent_merge_vars
++                    )
+ 
+             for var in variables_to_merge:
+-                to_merge[var].append(ds.variables[var])
++                if var in ds.variables:
++                    to_merge[var].append(ds.variables[var])
+ 
+         for var in variables_to_merge:
+             result_vars[var] = unique_variable(
+@@ -356,12 +372,53 @@ def _dataset_concat(
+ 
+     # stack up each variable to fill-out the dataset (in order)
+     # n.b. this loop preserves variable order, needed for groupby.
+-    for k in datasets[0].variables:
++    # Iterate over all variables from all datasets to catch variables
++    # that exist in some datasets but not in datasets[0].
++    all_variables = set()
++    for ds in datasets:
++        all_variables.update(ds.variables.keys())
++    first_ds_vars = set(datasets[0].variables)
++    for k in all_variables:
+         if k in concat_over:
+             try:
+                 vars = ensure_common_dims([ds.variables[k] for ds in datasets])
+             except KeyError:
+-                raise ValueError("%r is not present in all datasets." % k)
++                if k in first_ds_vars:
++                    # Variable exists in ds1 but missing from some other dataset
++                    if combine_attrs == "override":
++                        raise ValueError("%r is not present in all datasets." % k)
++                    else:
++                        # Handle missing datasets by creating fill_value entries
++                        # Collect vars from datasets that have this variable,
++                        # and create fill_value-filled placeholders for those that don't
++                        vars_list = []
++                        for ds in datasets:
++                            if k in ds.variables:
++                                vars_list.append(ds.variables[k])
++                            else:
++                                # Build a variable with fill_value along the concat dim
++                                data = np.full((concat_dim_lengths[len(vars_list)],), fill_value)
++                                vars_list.append(Variable((dim,), data))
++                        combined = concat_vars(vars_list, dim, positions)
++                        result_vars[k] = combined
++                        continue
++                else:
++                    # Variable not in first dataset but in later datasets
++                    if combine_attrs == "override":
++                        continue  # Let absent_coord_names handle it
++                    else:
++                        # Still add it to the result with fill_value for missing datasets
++                        vars_list = []
++                        for ds in datasets:
++                            if k in ds.variables:
++                                vars_list.append(ds.variables[k])
++                            else:
++                                # Build a variable with fill_value along the concat dim
++                                data = np.full((concat_dim_lengths[len(vars_list)],), fill_value)
++                                vars_list.append(Variable((dim,), data))
++                        combined = concat_vars(vars_list, dim, positions)
++                        result_vars[k] = combined
++                        continue
+             combined = concat_vars(vars, dim, positions)
+             assert isinstance(combined, Variable)
+             result_vars[k] = combined
+@@ -394,6 +451,7 @@ def _dataarray_concat(
+     positions,
+     fill_value=dtypes.NA,
+     join="outer",
++    combine_attrs="override",
+ ):
+     arrays = list(arrays)
+ 
+@@ -422,5 +480,6 @@ def _dataarray_concat(
+         positions,
+         fill_value=fill_value,
+         join=join,
++        combine_attrs=combine_attrs,
+     )
+     return arrays[0]._from_temp_dataset(ds, name)

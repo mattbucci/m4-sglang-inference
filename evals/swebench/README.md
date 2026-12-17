@@ -90,6 +90,12 @@ form is `BACKFILL_BASH_DESCRIPTION=1` for the bash `description`), and
 118 `edit` calls in its full-tool smoke) to the tool's own argument and
 clamps `i` to omp's 200-character limit.
 
+omp's `edit` tool takes the format `PI_EDIT_VARIANT` names; `run_rollouts.py` records it as `edit=`
+in the rollout header. The lane runs omp's default, hashline, as the 3090 and R9700 cells do.
+Hashline rejects about half of every model's edits here (qwen36 123 of 208, Qwen4 46 of 82,
+Flint int4 36 of 86); `PI_EDIT_VARIANT=replace` takes qwen36 to 6 of 91 and its cell from 96 to
+85 min with the same 12/26 resolved (`runs/qwen36-omp-replace-26inst-2026-12-17/`).
+
 ## Sealed harness: the answer cannot be downloaded or found on the host
 
 Four channels would let a session obtain the upstream fix instead of
@@ -224,6 +230,7 @@ or this table no longer matches the runs):
 | Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
 |---|:-:|:-:|:-:|:-:|--:|---|
 | qwen36, omp, test environments | 26/26 | 25/26 | 12/26 | · | 96 min | `runs/qwen36-omp-allenvs-26inst-2026-12-16` |
+| qwen36, omp, replace edits, test environments | 26/26 | 25/26 | 12/26 | · | 85 min | `runs/qwen36-omp-replace-26inst-2026-12-17` |
 | qwen36, omp | · | 26/26 | 12/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
 | coder-30b, omp | · | 25/26 | 5/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
 | Qwen3.8-27B, omp | · | 24/26 | 11/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |
