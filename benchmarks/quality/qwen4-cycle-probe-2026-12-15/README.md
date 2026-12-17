@@ -1,5 +1,12 @@
 # Qwen4 tool-call cycles, sampled: an interrupt ends a cycle of several calls, and the cycle does not come from this rig's decode path
 
+> **The FP8 build on the same conversations, 2026-12-17.** The R9700 rig ran this probe on its FP8
+> `qwen4` preset (its issue 72, `benchmarks/quality/qwen4-cycle-probe-2026-12-16/` there): as sent
+> 44 of 48 samples repeat three laps in and 46 twelve laps in, from the first lap alone 31 and 34
+> start the second, and with the interrupt 41 and 34 leave. That is this build's table, so the
+> weights are not what the paragraph on the decode path below leaves open: the rigs differ in how
+> often a session gets into a first lap, not in what happens once it has.
+
 `evals/swebench/probe_cycle_break.py` on the six sessions of
 `evals/swebench/runs/qwen4-omp-allenvs-26inst-2026-12-15/` that end in a call cycle of ten turns or more
 and were not compacted (a seventh, `flask-4045`, was). Each session's request is rebuilt as omp sent it at a

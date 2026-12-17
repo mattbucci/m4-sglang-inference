@@ -112,8 +112,11 @@ not a ranking (`evals/swebench/compare_cells.py` gives the McNemar p-value for a
   come with thinking off: the R9700 rig's FP8 build has none in 736 thinking sessions and 19
   in 300 thinking-off ones. On these 26 instances its thinking-off lane has one session in a
   cycle and resolves 11, against seven sessions and 10 here (paired on the instance 7 against
-  1, McNemar p = 0.07), so this rig's 4-bit build gets into a cycle more often than FP8 does;
-  the probe samples any server on the same cut conversations (`--base-url`).
+  1, McNemar p = 0.07). It is not the weights: sampled on the same six cut conversations, FP8
+  repeats the cycle's call in 44 of 48 samples three laps in, as the 4-bit build does, starts
+  the second lap from the first in 31 of 48 against 29, and leaves after the interrupt in 41
+  of 48 as this build does (the R9700 rig's issue 72). What differs between the rigs is how
+  often a session gets into a first lap, or the spread of 26 sampled sessions.
 - **Compaction:** omp compacts a session with a handoff sent under `tool_choice: "none"`
   (all 64 compactions in the archived runs, about 56K tokens each on Flint at 64K). Patch 043
   keeps the tools in that prompt, and the `qwen36` / `qwen36-27b` presets pass
