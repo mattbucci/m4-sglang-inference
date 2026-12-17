@@ -32,11 +32,14 @@ checkpoint's own sampling, mean of two servers per checkpoint
   error). oQ6e is a close copy of oQ8e, inside the band of the 4-bit Qwen builds against
   their 8-bit references. int4 is a different quantization: it disagrees with oQ8e on 17 %
   of greedy tokens on text it predicts equally well, and the BF16 weights that would say
-  which is closer do not fit in 64 GB. The default stays oQ8e because the agentic cell
-  below was scored on it. On a three-instance smoke with thinking on, int4 writes the same
-  two patches as oQ8e byte for byte (one resolves) and its two sessions that end take 312 s
-  and 165 s against 886 s and 752 s
-  (`evals/swebench/runs/flint-int4-thinking-omp-64k-2026-12-16/`).
+  which is closer do not fit in 64 GB. The agentic cell does not separate them either: on
+  the 26 instances below int4 resolves 12, as oQ8e does (ten in common, two apart either
+  way), in 350 min against 372
+  (`evals/swebench/runs/flint-int4-thinking-omp-26inst-2026-12-16/`). Its 56 % at 1K is
+  17 % over a cell (36.1 output tokens per second of model time against 30.8): sessions
+  peak near 48K of context and the ones at the cap run their 1200 s on either. The default
+  stays oQ8e, the checkpoint this page's other rows are measured on; int4 is the one to
+  pick when wired memory or the speed of a short request matters.
 - **Concurrency:** int4 decodes at 103 / 136 / 182 tok/s aggregate for 1 / 2 / 4 streams
   (batched output is not bit-identical to single-request output, the usual
   non-batch-invariance of batched kernels).
@@ -160,4 +163,4 @@ Turn 2 of a 13.4K-token conversation starts in 0.6 s instead of 19 s
   (`…/flint-oQ8e-omp-thinking-64k-2026-12-14/`). The int4 smoke
   (`…/flint-int4-omp-ilast-64k-sealed-2026-11-12/`) ran with thinking off and engages 0/3
   with no `edit` call; with thinking on it writes two of three patches
-  (`…/flint-int4-thinking-omp-64k-2026-12-16/`).
+  (`…/flint-int4-thinking-omp-64k-2026-12-16/`) and resolves 12/26 on the cell.

@@ -90,6 +90,9 @@ CELLS = [
     # Thinking left to the chat template, omp's nine tools, a 1200 s session cap (issue #31).
     {"key": "flint-thinking-omp", "label": "Flint oQ8e, omp, thinking on, test environments", "preset": "flint",
      "scaffold": "omp", "run": "runs/flint-oQ8e-thinking-omp-26inst-2026-12-15", "wall_min": 372},
+    # The same command on the vendor's 4-bit checkpoint (issue #61).
+    {"key": "flint-int4-thinking-omp", "label": "Flint int4, omp, thinking on, test environments", "preset": "flint",
+     "scaffold": "omp", "run": "runs/flint-int4-thinking-omp-26inst-2026-12-16", "wall_min": 350},
 ]
 
 

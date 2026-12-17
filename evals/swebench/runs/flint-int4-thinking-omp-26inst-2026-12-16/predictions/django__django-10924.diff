@@ -1,0 +1,61 @@
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index a977256525..63c0fde71f 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1079,6 +1079,8 @@ class FilePathField(ChoiceField):
+     def __init__(self, path, *, match=None, recursive=False, allow_files=True,
+                  allow_folders=False, **kwargs):
+         self.path, self.match, self.recursive = path, match, recursive
++        if callable(self.path):
++            self.path = self.path()
+         self.allow_files, self.allow_folders = allow_files, allow_folders
+         super().__init__(choices=(), **kwargs)
+ 
+@@ -1096,14 +1098,14 @@ class FilePathField(ChoiceField):
+                     for f in sorted(files):
+                         if self.match is None or self.match_re.search(f):
+                             f = os.path.join(root, f)
+-                            self.choices.append((f, f.replace(path, "", 1)))
++                            self.choices.append((f, f.replace(self.path, "", 1)))
+                 if self.allow_folders:
+                     for f in sorted(dirs):
+                         if f == '__pycache__':
+                             continue
+                         if self.match is None or self.match_re.search(f):
+                             f = os.path.join(root, f)
+-                            self.choices.append((f, f.replace(path, "", 1)))
++                            self.choices.append((f, f.replace(self.path, "", 1)))
+         else:
+             choices = []
+             for f in os.scandir(self.path):
+diff --git a/docs/ref/forms/fields.txt b/docs/ref/forms/fields.txt
+index d7bc32c412..3e6699247a 100644
+--- a/docs/ref/forms/fields.txt
++++ b/docs/ref/forms/fields.txt
+@@ -640,6 +640,10 @@ For each field, we describe the default widget used if you don't specify
+         The absolute path to the directory whose contents you want listed. This
+         directory must exist.
+ 
++        The absolute path to the directory whose contents you want listed. This
++        directory must exist. ``path`` may also be a callable, which will be
++        called once when the choices are generated.
++
+     .. attribute:: recursive
+ 
+         If ``False`` (the default) only the direct contents of ``path`` will be
+diff --git a/docs/ref/models/fields.txt b/docs/ref/models/fields.txt
+index e352e8b007..95f359a148 100644
+--- a/docs/ref/models/fields.txt
++++ b/docs/ref/models/fields.txt
+@@ -868,6 +868,11 @@ directory on the filesystem. Has three special arguments, of which the first is
+     Required. The absolute filesystem path to a directory from which this
+     :class:`FilePathField` should get its choices. Example: ``"/home/images"``.
+ 
++    ``path`` may also be a callable, which will be called once when the field
++    generates its choices, allowing the path to be computed at runtime, e.g.
++    from settings. Example: a function returning
++    ``os.path.join(settings.LOCAL_FILE_DIR, "example_dir")``.
++
+ .. attribute:: FilePathField.match
+ 
+     Optional. A regular expression, as a string, that :class:`FilePathField`

@@ -234,6 +234,7 @@ or this table no longer matches the runs):
 | Qwen4-35B-A3B, omp | · | 21/26 | 9/26 (1 rerun sealed) | 7/26 | 226 min | `runs/qwen4-omp-26inst-2026-12-05` |
 | Qwen4-35B-A3B, omp, test environments | 26/26 | 19/26 | 10/26 | · | 242 min | `runs/qwen4-omp-allenvs-26inst-2026-12-15` |
 | Flint oQ8e, omp, thinking on, test environments | 26/26 | 21/26 | 12/26 | · | 372 min | `runs/flint-oQ8e-thinking-omp-26inst-2026-12-15` |
+| Flint int4, omp, thinking on, test environments | 26/26 | 19/26 | 12/26 | · | 350 min | `runs/flint-int4-thinking-omp-26inst-2026-12-16` |
 <!-- cells:end -->
 
 How to read it:
