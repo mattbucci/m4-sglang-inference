@@ -422,10 +422,10 @@ def install_fusions(model, names):
             from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_linear_groups
 
             done[name] = patch_fused_decode_linears(model) + patch_qwen4_linear_groups(model)
-        elif name == "qwen4_step":
+        elif name in ("qwen4_step", "qwen4_hc"):
             from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
 
-            done[name] = list(patch_qwen4_step(model))
+            done[name] = list(patch_qwen4_step(model, hc_kernels=name == "qwen4_hc"))
         else:
             raise SystemExit(f"unknown fusion {name!r}")
         print(f"fusion {name}: patched {done[name]}", flush=True)
@@ -461,7 +461,7 @@ def main():
     ap.add_argument("--no-knockouts", action="store_true")
     ap.add_argument("--fuse", default="",
                     help="comma list of the runner's opt-in step fusions to install after load: "
-                         "moe_router, gdn_front, decode_linears, qwen4_step")
+                         "moe_router, gdn_front, decode_linears, qwen4_step, qwen4_hc (qwen4_step with the two-launch hyper-connection reads)")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 

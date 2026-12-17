@@ -1,0 +1,474 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0451e17511..47b417a5b8 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1298,6 +1298,9 @@ class Envs:
+     # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
+     # float32 with one rounding, not bit-identical to mlx-lm's chain.
+     SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
++    # With it, a decode row's hyper-connection reads in two launches each
++    # (qwen4_hc_kernels.py, from Rapid-MLX): norm, both projections and the mix.
++    SGLANG_MLX_QWEN4_HC_KERNELS = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index bbf7e8ec11..ecf48da9b6 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1404,10 +1404,12 @@ class MlxModelRunner:
+         if envs.SGLANG_MLX_FUSE_QWEN4_STEP.get():
+             from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
+ 
+-            residuals, layers = patch_qwen4_step(self.model)
++            hc_kernels = envs.SGLANG_MLX_QWEN4_HC_KERNELS.get()
++            residuals, layers = patch_qwen4_step(self.model, hc_kernels=hc_kernels)
+             logger.info(
+                 f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
+                 f"and {layers} decoder layers"
++                + ("; hyper-connection reads in two launches on decode rows" if hc_kernels else "")
+             )
+ 
+     def _attention_module_for_layer(self, layer_idx: int) -> Any:
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py
+new file mode 100644
+index 0000000000..4ef5f651c8
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py
+@@ -0,0 +1,331 @@
++"""Qwen4's hyper-connection read in two launches on decode rows.
++
++mlx-lm's ``GatedResidual`` on four residual streams is a group RMSNorm, a
++quantized down projection (the low-rank mix and, in its last ``hc`` rows, the
++inject gates), SiLU, a quantized up projection, a sigmoid and a mean over the
++streams. Patch 086 puts the arithmetic between the two projections in kernels;
++the norm and both projections stay MLX's own, about seven launches a module.
++Here the whole read is two:
++
++    norm_down  per (row, stream, output group): the stream's RMSNorm into
++               threadgroup memory, then this group's rows of the down
++               projection over that stream, as float32 partial sums; the
++               normed streams go out for the second kernel. With ``write``
++               it first applies the previous branch, ``hyper + x * gate``
++               per stream (mlx-lm's ``_inject``), and returns that sum too.
++    up_mix     the four partials summed, ``silu(down / hc)`` and the inject
++               gates ``2 * sigmoid(down / hc)``, then every row of the up
++               projection, its sigmoid times the normed stream and the mean
++               over the streams.
++
++The quantized dot products run inside the kernels (affine, 4 or 8 bits, group
++size 32 or 64). Each input row gets its own threadgroups and reads the two
++projections again, where MLX's quantized matmul serves a few rows from one
++read: on the MTP head's four-row verify forward the kernels were 0.7 ms slower
++than patch 086's path. So ``MAX_ROWS`` is one, a plain decode step; a verify
++forward and prefill keep patch 086's. The kernels are correct for up to 16
++rows (the unit test runs them so).
++
++Adapted from Rapid-MLX 1.1.9 (``rapid_mlx/kernels/qwen4_fused_hc.py``,
++Apache-2.0, https://rapidmlx.com) for mlx-lm's layout: the norm weight holds
++the folded ``1 + w``, and the inject gates are the down projection's last
++``hc`` rows, not a separate linear. The norm rounds where mlx-lm's does (the
++normalised value, then the product with the weight); the projections
++accumulate in float32 and the kernel rounds where the stock chain rounds a
++tensor (the up projection, its sigmoid, each product), so the result is close
++to the stock chain but not bit-identical to it.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++
++import mlx.core as mx
++import mlx.nn as nn
++
++logger = logging.getLogger(__name__)
++
++MAX_ROWS = 1
++
++_HEADER = r"""
++template <typename T, int N, int BITS> float hc_load_tg(threadgroup T* x, thread float* v) {
++    float s = 0;
++    for (int i = 0; i < N; ++i) { v[i] = float(x[i]); s += v[i]; }
++    if (BITS == 4) for (int i = 0; i < N; i += 4) { v[i + 1] /= 16; v[i + 2] /= 256; v[i + 3] /= 4096; }
++    return s;
++}
++template <int N, int BITS> float hc_qdot(thread float* x, device const uchar* w, float sc, float bi, float sum) {
++    float a = 0;
++    if (BITS == 4) {
++        auto q = reinterpret_cast<device const ushort*>(w);
++        for (int i = 0; i < N / 4; ++i) {
++            ushort v = q[i];
++            a += x[4 * i] * (v & 0xf) + x[4 * i + 1] * (v & 0xf0) + x[4 * i + 2] * (v & 0xf00)
++                + x[4 * i + 3] * (v & 0xf000);
++        }
++    } else {
++        for (int i = 0; i < N; ++i) a += x[i] * float(w[i]);
++    }
++    return sc * a + bi * sum;
++}
++// RPS output rows of a quantized matrix over LEN inputs starting at `off`, one simdgroup.
++template <typename T, int BITS, int GS, int RPS, int LEN>
++void hc_qmv(threadgroup T* xs, device const uint* wb, device const T* sb, device const T* bb,
++            size_t rb, size_t grps, size_t off, uint lane, thread float* out) {
++    constexpr int VPT = 64 / BITS;
++    for (int e = int(lane) * VPT; e < LEN; e += 32 * VPT) {
++        float v[VPT];
++        float s = hc_load_tg<T, VPT, BITS>(xs + e, v);
++        for (int r = 0; r < RPS; ++r) {
++            size_t g = size_t(r) * grps + (off + e) / GS;
++            out[r] += hc_qdot<VPT, BITS>(
++                v, reinterpret_cast<device const uchar*>(wb) + size_t(r) * rb + (off + e) * BITS / 8,
++                float(sb[g]), float(bb[g]), s);
++        }
++    }
++}
++"""
++
++# grid (256, 4 * TOTAL_G, rows): threadgroup (stream s, output group g) of one row.
++_NORM_DOWN = r"""
++    uint t = thread_position_in_threadgroup.x, lane = t & 31, sg = t >> 5;
++    size_t row = threadgroup_position_in_grid.z, gy = threadgroup_position_in_grid.y;
++    size_t s = gy & 3, g = gy >> 2, base = row * K + s * H;
++    constexpr int PER = (H + 255) / 256;
++    threadgroup T xs[H];
++    threadgroup float sums[8];
++    float v[PER], ss = 0;
++    for (int i = 0; i < PER; ++i) {
++        size_t k = t + i * 256;
++        v[i] = 0;
++        if (k < H) {
++            v[i] = float(x[base + k]);
++            WLOAD
++            ss += v[i] * v[i];
++        }
++    }
++    ss = simd_sum(ss);
++    if (lane == 0) sums[sg] = ss;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float tot = 0;
++    for (int i = 0; i < 8; ++i) tot += sums[i];
++    float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);
++    for (int i = 0; i < PER; ++i) {
++        size_t k = t + i * 256;
++        if (k < H) xs[k] = T(float(T(v[i] * inv)) * float(nw[s * H + k]));
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (g < NDG) {
++        size_t n = (g * 8 + sg) * RPS;
++        float acc[RPS] = {0};
++        hc_qmv<T, BD, GD, RPS, H>(xs, dw + n * K * BD / 32, ds + n * K / GD, db + n * K / GD,
++                                  K * BD / 8, K / GD, s * H, lane, acc);
++        for (int r = 0; r < RPS; ++r) {
++            float a = simd_sum(acc[r]);
++            if (lane == 0) parts[(row * 4 + s) * (R + 4) + n + r] = a;
++        }
++    } else if (INJ && sg < 4) {
++        // The inject gates: the down projection's rows R .. R + 3.
++        size_t n = R + sg;
++        float acc[1] = {0};
++        hc_qmv<T, BD, GD, 1, H>(xs, dw + n * K * BD / 32, ds + n * K / GD, db + n * K / GD,
++                                K * BD / 8, K / GD, s * H, lane, acc);
++        float a = simd_sum(acc[0]);
++        if (lane == 0) parts[(row * 4 + s) * (R + 4) + R + sg] = a;
++    }
++    for (int i = int(g); i < PER; i += TOTAL_G) {
++        size_t k = t + i * 256;
++        if (k < H) {
++            xn[base + k] = xs[k];
++            WSTORE
++        }
++    }
++"""
++
++_WLOAD = "v[i] = float(T(v[i] + float(T(float(branch[row * H + k]) * float(gate[row * 4 + s])))));"
++_WSTORE = "y_out[base + k] = T(v[i]);"
++
++# grid (256, H / 16, rows): 16 outputs a threadgroup, 16 lanes an output (4 streams x 4 chunks).
++_UP_MIX = r"""
++    uint t = thread_position_in_threadgroup.x, lane = t & 31, sg = t >> 5;
++    size_t row = threadgroup_position_in_grid.z, gy = threadgroup_position_in_grid.y;
++    threadgroup T acts[R];
++    for (int i = t; i < R + (INJ ? 4 : 0); i += 256) {
++        float v = 0;
++        for (int s = 0; s < 4; ++s) v += parts[(row * 4 + s) * (R + 4) + i];
++        v = float(T(v)) * 0.25f;
++        if (i < R) {
++            acts[i] = T(v / (1.0f + metal::exp(-v)));
++        } else if (INJ && gy == 0) {
++            inj[row * 4 + i - R] = T(2.0f / (1.0f + metal::exp(-v)));
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint chunk = lane & 3, s = (lane >> 2) & 3;
++    size_t h = gy * 16 + sg * 2 + (lane >> 4), n = s * H + h;
++    constexpr int PF = 32 / BU;
++    float acc = 0;
++    for (int e = chunk * (R / 4); e < (chunk + 1) * (R / 4); e += PF) {
++        float v[PF];
++        float sum = hc_load_tg<T, PF, BU>(acts + e, v);
++        size_t q = n * (R / GU) + e / GU;
++        acc += hc_qdot<PF, BU>(v, reinterpret_cast<device const uchar*>(uw) + (n * R + e) * BU / 8,
++                               float(us[q]), float(ub[q]), sum);
++    }
++    acc += simd_shuffle_xor(acc, 1);
++    acc += simd_shuffle_xor(acc, 2);
++    float val = 0;
++    if (chunk == 0) {
++        float gt = 1.0f / (1.0f + metal::exp(-float(T(acc))));
++        val = float(T(float(T(gt)) * float(xn[row * K + n])));
++    }
++    val += simd_shuffle_down(val, 4);
++    val += simd_shuffle_down(val, 8);
++    if (chunk == 0 && s == 0) mixed[row * H + h] = T(val * 0.25f);
++"""
++
++_kernels: dict = {}
++
++
++def _kernel(name: str, inputs, outputs, source: str):
++    if name not in _kernels:
++        _kernels[name] = mx.fast.metal_kernel(
++            name=name, input_names=inputs, output_names=outputs, source=source, header=_HEADER
++        )
++    return _kernels[name]
++
++
++def _norm_down_kernel(write: bool):
++    ins = ["x", "nw", "eps"] + (["branch", "gate"] if write else []) + ["dw", "ds", "db"]
++    outs = ["xn"] + (["y_out"] if write else []) + ["parts"]
++    src = _NORM_DOWN.replace("WLOAD", _WLOAD if write else "").replace(
++        "WSTORE", _WSTORE if write else ""
++    )
++    return _kernel("sglang_qwen4_hc_norm_down" + ("_write" if write else ""), ins, outs, src)
++
++
++def _up_mix_kernel():
++    return _kernel("sglang_qwen4_hc_up_mix", ["xn", "parts", "uw", "us", "ub"], ["mixed", "inj"], _UP_MIX)
++
++
++def _quantized_ok(p, n_in: int, n_out: int, dtype) -> bool:
++    if type(p) is not nn.QuantizedLinear or "bias" in p:
++        return False
++    if p.mode != "affine" or p.bits not in (4, 8) or p.group_size not in (32, 64):
++        return False
++    if n_in % p.group_size or p.weight.shape != (n_out, n_in * p.bits // 32):
++        return False
++    groups = (n_out, n_in // p.group_size)
++    return p.scales.shape == groups and p.biases.shape == groups and p.scales.dtype == dtype == p.biases.dtype
++
++
++_eps_arrays: dict = {}
++
++
++class _Launch:
++    """One shape's two launches, built once: the decode loop calls the same shape every step."""
++
++    __slots__ = ("norm_down", "up_mix", "template", "grid_norm", "grid_up", "norm_ins", "up_ins",
++                 "norm_shapes", "norm_dtypes", "up_shapes", "up_dtypes", "inj", "write", "validated")
++
++
++def _eligible(m, dtype) -> bool:
++    h, r, norm = m.d, m.lowrank, m.hc_norm
++    return (
++        dtype in (mx.bfloat16, mx.float16)
++        and m.hc == 4
++        and h % 64 == 0
++        and 2 * h + 128 <= 32768
++        and r % 64 == 0
++        and norm.group_size == h
++        and norm.weight.shape == (4 * h,)
++        and norm.weight.dtype == dtype
++        and _quantized_ok(m.input_mix_weight_down, 4 * h, r + 4 * int(m.use_combine), dtype)
++        and _quantized_ok(m.input_mix_weight_up, r, 4 * h, dtype)
++    )
++
++
++def _build_launch(m, shape: tuple, dtype, write: bool):
++    if not _eligible(m, dtype):
++        return None
++    h, r = m.d, m.lowrank
++    inj = int(m.use_combine)
++    lead = shape[:-1]
++    rows = math.prod(lead)
++    if shape[-1] != 4 * h or rows > MAX_ROWS:
++        return None
++    down, up, norm = m.input_mix_weight_down, m.input_mix_weight_up, m.hc_norm
++    if norm.eps not in _eps_arrays:
++        _eps_arrays[norm.eps] = mx.array([norm.eps], mx.float32)
++    cap = 1 if rows <= 2 else (2 if rows <= 6 else 4)
++    rps = next(v for v in (4, 2, 1) if v <= cap and (r // 8) % v == 0)
++    ndg = r // (8 * rps)
++    total_g = ndg + inj
++    launch = _Launch()
++    launch.norm_down = _norm_down_kernel(write)
++    launch.up_mix = _up_mix_kernel()
++    launch.template = [
++        ("T", dtype), ("H", h), ("K", 4 * h), ("R", r), ("INJ", inj), ("RPS", rps),
++        ("NDG", ndg), ("TOTAL_G", total_g),
++        ("BD", down.bits), ("GD", down.group_size), ("BU", up.bits), ("GU", up.group_size),
++    ]
++    launch.grid_norm = (256, 4 * total_g, rows)
++    launch.grid_up = (256, h // 16, rows)
++    launch.norm_ins = (norm.weight, _eps_arrays[norm.eps])
++    launch.up_ins = (up.weight, up.scales, up.biases)
++    weights = (down.weight, down.scales, down.biases)
++    launch.norm_shapes = [shape] * (2 if write else 1) + [(rows, 4, r + 4)]
++    launch.norm_dtypes = [dtype] * (2 if write else 1) + [mx.float32]
++    launch.up_shapes = [lead + (h,), lead + (4,)]
++    launch.up_dtypes = [dtype, dtype]
++    launch.inj = inj
++    launch.write = write
++    launch.validated = False
++    # The down projection's arrays go last among the norm kernel's inputs.
++    launch.norm_ins = launch.norm_ins + weights
++    return launch
++
++
++def hc_read(m, hyper: mx.array, write=None):
++    """mlx-lm ``GatedResidual(hyper)`` in two launches, or None to take another path.
++
++    With ``write = (x, gate)`` the input is ``hyper + x * gate`` per stream, and the
++    result carries that sum: ``(mixed, hyper_after, inject)`` (``(mixed, hyper_after)``
++    without inject gates). Otherwise ``(mixed, inject)``, or ``mixed`` alone. ``x`` is
++    one hidden vector a row and ``gate`` one gate a stream, as mlx-lm's ``_inject`` takes.
++    """
++    launches = m.__dict__.get("_sglang_hc_launches")
++    if launches is None:
++        launches = {}
++        object.__setattr__(m, "_sglang_hc_launches", launches)
++    key = (hyper.shape, hyper.dtype, write is not None)
++    launch = launches.get(key, False)
++    if launch is False:
++        launch = launches[key] = None if m.training else _build_launch(m, hyper.shape, hyper.dtype, write is not None)
++    if launch is None:
++        return None
++    nw, eps, dw, ds, db = launch.norm_ins
++    ins = [hyper, nw, eps, dw, ds, db] if write is None else [hyper, nw, eps, write[0], write[1], dw, ds, db]
++    try:
++        out = launch.norm_down(
++            inputs=ins, template=launch.template, grid=launch.grid_norm, threadgroup=(256, 1, 1),
++            output_shapes=launch.norm_shapes, output_dtypes=launch.norm_dtypes,
++        )
++        mixed, gates = launch.up_mix(
++            inputs=[out[0], out[-1], *launch.up_ins], template=launch.template,
++            grid=launch.grid_up, threadgroup=(256, 1, 1),
++            output_shapes=launch.up_shapes, output_dtypes=launch.up_dtypes,
++        )
++        if write is not None:
++            result = (mixed, out[1], gates) if launch.inj else (mixed, out[1])
++        else:
++            result = (mixed, gates) if launch.inj else mixed
++        if not launch.validated:
++            mx.eval(result)
++            launch.validated = True
++        return result
++    except Exception:
++        launches[key] = None
++        logger.warning("Qwen4 hyper-connection kernels failed for %s; using the composed path", key, exc_info=True)
++        return None
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+index 3537c5aa91..aeb95c3081 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+@@ -45,7 +45,7 @@ import math
+ import mlx.core as mx
+ import mlx.nn as nn
+ 
+-from sglang.srt.hardware_backend.mlx import fused_linears
++from sglang.srt.hardware_backend.mlx import fused_linears, qwen4_hc_kernels
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -177,15 +177,43 @@ def _layer_call(self, h, *, mask, conv_mask, cache, ids, positions=None):
+     return inject_streams(h, self.mlp(x), inject)
+ 
+ 
++def _residual_call_hc(self, hyper: mx.array):
++    # A decode row in qwen4_hc_kernels' two launches; prefill rows as _residual_call.
++    if not self.training:
++        out = qwen4_hc_kernels.hc_read(self, hyper)
++        if out is not None:
++            return out
++    return _residual_call(self, hyper)
++
++
++def _layer_call_hc(self, h, *, mask, conv_mask, cache, ids, positions=None):
++    # _layer_call with the mixer's write folded into the MoE read's norm kernel.
++    if self.ple is not None:
++        h = h + self.ple(h, ids, cache, mask=conv_mask)
++
++    x, inject = self.attn_hyper_connection(h)
++    if self.layer_type == "linear_attention":
++        x = self.linear_attn(x, conv_mask, cache)
++    else:
++        x = self.self_attn(x, mask, cache, positions)
++    fused = qwen4_hc_kernels.hc_read(self.mlp_hyper_connection, h, write=(x, inject))
++    if fused is None:
++        h = inject_streams(h, x, inject)
++        x, inject = self.mlp_hyper_connection(h)
++    else:
++        x, h, inject = fused
++    return inject_streams(h, self.mlp(x), inject)
++
++
+ _fused_classes: dict = {}
+ 
+ 
+ def _fused_class(base: type, call) -> type:
+-    if base not in _fused_classes:
+-        _fused_classes[base] = type(
++    if (base, call) not in _fused_classes:
++        _fused_classes[(base, call)] = type(
+             f"Fused{base.__name__}", (base,), {"__call__": call, "_sglang_stock_call": base.__call__}
+         )
+-    return _fused_classes[base]
++    return _fused_classes[(base, call)]
+ 
+ 
+ def stock_call_sha(cls: type) -> str:
+@@ -204,13 +232,16 @@ def _stock_name(module) -> str:
+     return type(module).__name__
+ 
+ 
+-def patch_qwen4_step(model) -> tuple[int, int]:
++def patch_qwen4_step(model, hc_kernels: bool = False) -> tuple[int, int]:
+     """Swap Qwen4's gated residuals and decoder layers for the kernel versions.
+ 
+     Returns ``(residuals, layers)`` swapped. Idempotent; a model that is not
+     mlx-lm's Qwen4 is left alone, and so are the layers when their stock
+-    forward is not the one restated above.
++    forward is not the one restated above. ``hc_kernels`` runs a decode row's
++    hyper-connection reads in ``qwen4_hc_kernels``' two launches.
+     """
++    residual_call = _residual_call_hc if hc_kernels else _residual_call
++    layer_call = _layer_call_hc if hc_kernels else _layer_call
+     residuals = layers = 0
+     restated: dict = {}
+ 
+@@ -230,19 +261,23 @@ def patch_qwen4_step(model) -> tuple[int, int]:
+     for _, module in model.named_modules():
+         cls = type(module)
+         if cls in _fused_classes.values():
++            # Already swapped: move it to the requested variant of the same stock class.
++            base = cls.__bases__[0]
+             if cls.__name__ == "FusedGatedResidual":
++                module.__class__ = _fused_class(base, residual_call)
+                 residuals += 1
+             else:
++                module.__class__ = _fused_class(base, layer_call)
+                 layers += 1
+             continue
+         if not _is_qwen4(module):
+             continue
+         if cls.__name__ == "GatedResidual" and getattr(module, "use_combine", False):
+             if is_restated(cls):
+-                module.__class__ = _fused_class(cls, _residual_call)
++                module.__class__ = _fused_class(cls, residual_call)
+                 residuals += 1
+         elif cls.__name__ == "DecoderLayer" and is_restated(cls):
+-            module.__class__ = _fused_class(cls, _layer_call)
++            module.__class__ = _fused_class(cls, layer_call)
+             layers += 1
+     return residuals, layers
+ 

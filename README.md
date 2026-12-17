@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v1.0.0** (`168f85b`) + 77 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v1.0.0** (`168f85b`) + 78 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -10,8 +10,8 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 ## Results
 
-- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 80 tok/s
-  on a prompt mix with its MTP head (73 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
+- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 82 tok/s
+  on a prompt mix with its MTP head (79 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
   model: 98.0 / 80.8 / 64.8, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
@@ -107,7 +107,7 @@ per-cell notes and the ranking: [docs/agentic.md](docs/agentic.md).
 
 | Preset | MMLU | HumanEval | LAB-Bench | Needle | codegen | vision | video | thinking |
 |--------|:----:|:---------:|:---------:|:------:|:-------:|:------:|:-----:|:--------:|
-| `qwen4` | 74 | 85 | 39.4 | 100 | **STRONG** | **STRONG** | n/a | **VERIFIED** |
+| `qwen4` | 75 | 85 | 38.9 | 100 | **STRONG** | **STRONG** | n/a | **VERIFIED** |
 | `qwen36` | 85 | 85 | 32.6 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
 | `qwen36-27b` (Qwen3.6-27B) | 89 | 100 | 35.4 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
 | `qwen36-27b` + Qwen3.8-27B | 86 | 90 | 43.4 | 100 | **STRONG** | **STRONG** | **STRONG** | **VERIFIED** |
@@ -169,7 +169,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 77 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 78 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen4                   # PRODUCTION (any preset from the table above)
@@ -214,7 +214,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v1.0.0** (`168f85b`) + 77 patches |
+| SGLang | **v1.0.0** (`168f85b`) + 78 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |

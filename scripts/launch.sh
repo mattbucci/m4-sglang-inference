@@ -575,6 +575,11 @@ apply_preset() {
                 export SGLANG_MLX_FUSE_QWEN4_STEP="${SGLANG_MLX_FUSE_QWEN4_STEP:-1}"
                 export SGLANG_MLX_FUSE_MOE_ROUTER="${SGLANG_MLX_FUSE_MOE_ROUTER:-1}"
                 export SGLANG_MLX_FUSE_DECODE_LINEARS="${SGLANG_MLX_FUSE_DECODE_LINEARS:-1}"
+                # Patch 088: a decode row's hyper-connection reads (norm, both projections, the mix)
+                # in two kernels each, from Rapid-MLX: 3,951 to 3,071 primitives a step, 0.9 ms
+                # a token served without the draft (+6 to 7 % at 0.5K to 30K); teacher-forced KL
+                # 0.0066 against patch 086's path. Verify forwards keep 086's (slower there).
+                export SGLANG_MLX_QWEN4_HC_KERNELS="${SGLANG_MLX_QWEN4_HC_KERNELS:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER
