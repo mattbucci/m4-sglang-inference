@@ -160,7 +160,8 @@ an older harness left in a temp directory (a tree of the same repository
 under a rollout or scorer root in `/tmp` that is not the session's own, or a
 `/tmp` entry the session met in a tool result before it named it); `search`
 is a file search rooted outside the checkout, reported but not counted as a
-leak:
+leak. A call omp moved to the background is judged by the output it delivered
+later (an `async-result` row or a `wait` result), not by the notice:
 
 ```
 python3 evals/swebench/audit_rollouts.py              # all runs/*

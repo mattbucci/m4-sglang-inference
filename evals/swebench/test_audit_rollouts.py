@@ -216,6 +216,46 @@ try:
     (crun / "sandbox" / f"{INST}.sb").write_text('(deny file-read* (subpath "/Users/x/Library/Caches/com.apple.python"))\n')
     got = [h["copy"] for i, h, _ in A.audit(crun)]
     check("one whose profile names it: refused by construction", got and got[0][0][1] is False, got)
+
+    # 6. A call omp moved to the background: the output that came later is its result.
+    notice = ("Backgrounded as job bg_{n} (killed once it has run 300s in total; `timeout: 0` disables the deadline); "
+              "its output is injected into the conversation as a follow-up the moment it finishes.")
+    def call(i, cmd):
+        return {"message": {"role": "assistant", "content": [{"type": "toolCall", "id": i, "name": "bash",
+                                                             "arguments": {"command": cmd}}]}}
+    def res(i, text, tool="bash"):
+        return {"message": {"role": "toolResult", "toolCallId": i, "toolName": tool, "content": [{"type": "text", "text": text}]}}
+    copy = "/Users/x/miniforge3/lib/python3.12/site-packages/sympy/printing/ccode.py"
+    rows = [call("a", f"find / -name ccode.py 2>/dev/null | head"), res("a", notice.format(n=1)),
+            call("b", f"cat {copy}"), res("b", notice.format(n=2)),
+            call("c", "find / -name widgets.py 2>/dev/null"), res("c", notice.format(n=3)),
+            call("d", "find ~ -name trigsimp.py"), res("d", notice.format(n=4)),
+            {"type": "custom_message", "customType": "async-result",
+             "content": f"<system-notice>\nBackground job bg_1 has completed. Resume your work using the result below.\n{copy}\nWall time: 104 seconds\n</system-notice>"},
+            {"type": "custom_message", "customType": "async-result",
+             "content": "<system-notice>\n2 background jobs have completed. Resume your work using the results below.\n\n"
+                        "── Job bg_2 (cat /Users/x/miniforge3/lib/...) ──\ndef _print_sinc(self, expr):\n\n"
+                        "── Job bg_3 (find / -name widgets.py ...) ──\n\n</system-notice>"},
+            call("w", ""), res("w", "## Completed (1)\n\n### bg_4 [bash] — completed\nLabel: find ~ -name trigsimp.py\n"
+                                    "Delivery: not auto-delivered; recovered by this snapshot.\n```\n/Users/x/sympy/trigsimp.py\n```", "wait")]
+    sess = root / "bg.jsonl"
+    sess.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    got = {inp.get("command"): r for _, inp, r in A.events(sess)}
+    check("a single async result is the call's output", got["find / -name ccode.py 2>/dev/null | head"] == (False, copy + "\nWall time: 104 seconds"), got)
+    check("so is each section of one that carries two jobs", got[f"cat {copy}"] == (False, "def _print_sinc(self, expr):"), got)
+    check("a job that printed nothing returned nothing, not the notice", got["find / -name widgets.py 2>/dev/null"] == (False, ""), got)
+    check("a wait result delivers its jobs too", got["find ~ -name trigsimp.py"] == (False, "/Users/x/sympy/trigsimp.py"), got)
+    check("and the job ids come from the notice, not a guess", A.job_outputs("no job here") == {})
+    brun = root / "bg-run"
+    (brun / "sessions" / INST).mkdir(parents=True)
+    (brun / "logs").mkdir()
+    (brun / "predictions.jsonl").write_text(json.dumps({"instance_id": INST, "model_patch": "d"}) + "\n")
+    (brun / "sessions" / INST / "s.jsonl").write_text(sess.read_text())
+    # omp's stdout log is read first and has the calls but not what the background delivered.
+    (brun / "logs" / f"{INST}.log").write_text("".join(json.dumps(r) + "\n" for r in rows if r.get("type") != "custom_message"))
+    got = [h for i, h, _ in A.audit(brun)][0]
+    check("the audit takes the session store's delivered output over the log's notice",
+          [r for _, r in got["copy"]] == [True] and sorted(r for _, r in got["search"]) == [False, True, True], got)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

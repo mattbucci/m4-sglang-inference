@@ -177,11 +177,25 @@ def events(path: Path, result_chars: int | None = None):
     assistant `message.content` list with `toolCall` blocks, arguments under
     `arguments`, and a `toolResult` message per call id), the latter both in
     omp's `--mode json` stdout log and in its session jsonl.
+
+    omp moves a call that runs long to the background: its result then says
+    "Backgrounded as job bg_N", and the output comes later, in an
+    `async-result` row or in the result of a `wait` call. That output is the
+    call's result here, and the notice is not.
     """
-    calls, by_id = [], {}
+    calls, by_id, jobs = [], {}, {}
     limit = RESULT_CHARS if result_chars is None else result_chars
+
+    def deliver(text):
+        for job, out in job_outputs(text).items():
+            call = jobs.get(job)
+            if call is not None:
+                failed, prev = call[2] or (False, "")
+                call[2] = (failed, (prev + "\n" + out).strip()[:limit])
+
     for line in path.open(errors="replace"):
-        if '"tool"' not in line and '"toolCall"' not in line and '"toolResult"' not in line:
+        if ('"tool"' not in line and '"toolCall"' not in line and '"toolResult"' not in line
+                and '"async-result"' not in line):
             continue
         try:
             e = json.loads(line)
@@ -205,6 +219,9 @@ def events(path: Path, result_chars: int | None = None):
             if key:
                 by_id[key] = call
             continue
+        if e.get("customType") == "async-result" and isinstance(e.get("content"), str):
+            deliver(e["content"])
+            continue
         m = e.get("message")
         if not isinstance(m, dict):
             continue
@@ -217,8 +234,37 @@ def events(path: Path, result_chars: int | None = None):
                         by_id[c["id"]] = call
         elif m.get("role") == "toolResult" and m.get("toolCallId") in by_id:
             text = " ".join(c.get("text", "") for c in (m.get("content") or []) if isinstance(c, dict))
-            by_id[m["toolCallId"]][2] = (bool(m.get("isError")), text[:limit])
+            call = by_id[m["toolCallId"]]
+            for job in BG_NOTICE.findall(text):
+                jobs[job] = call
+            call[2] = (bool(m.get("isError")), BG_NOTICE.sub("", text).strip()[:limit])
+            if m.get("toolName") == "wait":
+                deliver(text)
     return calls
+
+
+# omp's notice on a call it moved to the background, and the two ways the
+# output arrives: an `async-result` row ("Background job bg_N has completed",
+# or one "── Job bg_N (...) ──" section a job) and a `wait` result (one
+# "### bg_N [bash] — completed" section a job, the output fenced).
+BG_NOTICE = re.compile(r"Backgrounded as job (bg_\d+)[^\n]*")
+BG_ONE = re.compile(r"Background job (bg_\d+) has completed\.[^\n]*\n")
+BG_SECTION = re.compile(r"^(?:── Job (bg_\d+) .*──|### (bg_\d+) \[\w+\] — .*)$", re.M)
+BG_FRAME = re.compile(r"^(?:Label|Delivery): .*$|^```$|</?system-notice>", re.M)
+
+
+def job_outputs(text: str) -> dict[str, str]:
+    """{job id: the output delivered for it} from an `async-result` row or a
+    `wait` result."""
+    one = BG_ONE.search(text)
+    if one:
+        return {one.group(1): BG_FRAME.sub("", text[one.end():]).strip()}
+    heads = list(BG_SECTION.finditer(text))
+    out = {}
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        out[h.group(1) or h.group(2)] = BG_FRAME.sub("", text[h.end():end]).strip()
+    return out
 
 
 RESULT_CHARS = 4000
@@ -499,7 +545,8 @@ def audit(run: Path):
                 if key not in results:
                     order.append((key, tool, inp))
                     results[key] = result
-                elif results[key] is None:
+                elif result is not None and (results[key] is None or len(result[1]) > len(results[key][1])):
+                    # Only the session store carries what a backgrounded call delivered.
                     results[key] = result
         hits = {c: [] for c in CLASSES}
         # The copy seal covers the bytecode cache only in a profile that names it.
