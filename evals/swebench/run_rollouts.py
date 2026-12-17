@@ -577,6 +577,7 @@ def main():
     args = parse_args()
 
     served = args.served_name or args.model.split("/", 1)[-1]
+    edit_mode = None
     if args.scaffold == "omp":
         if not OMP_BIN.exists():
             print(f"omp binary missing at {OMP_BIN} — run: bash evals/swebench/vendor_omp.sh", flush=True)
@@ -584,7 +585,9 @@ def main():
         disabled = {t.strip() for t in args.disable_tools.split(",") if t.strip()}
         omp_tools = ",".join(t for t in OMP_DEFAULT_TOOLS.split(",") if t not in disabled)
         scaffold_pin = omp_version()
-        print(f"Scaffold: {scaffold_pin}  tools={omp_tools}  thinking={args.thinking_level}  "
+        # omp's edit tool format (`edit.mode`): hashline unless PI_EDIT_VARIANT names another.
+        edit_mode = os.environ.get("PI_EDIT_VARIANT") or "hashline"
+        print(f"Scaffold: {scaffold_pin}  tools={omp_tools}  edit={edit_mode}  thinking={args.thinking_level}  "
               f"context_window={args.context_window}  output_budget={args.output_budget}  "
               f"model_url={args.model_url or args.server_url}", flush=True)
     else:
@@ -809,6 +812,8 @@ def main():
                     # Whether the session had the instance's test environment.
                     "test_env": bool(venv),
                 }
+                if edit_mode:
+                    entry["edit_mode"] = edit_mode
                 if binary:
                     # Binary files the session left in the checkout: not part of the patch.
                     entry["binary_files_dropped"] = binary
