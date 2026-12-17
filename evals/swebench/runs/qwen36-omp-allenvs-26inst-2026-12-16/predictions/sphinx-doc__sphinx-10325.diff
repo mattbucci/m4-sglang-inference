@@ -1,0 +1,71 @@
+diff --git a/doc/usage/extensions/autodoc.rst b/doc/usage/extensions/autodoc.rst
+index e3d551dd4..8768613a6 100644
+--- a/doc/usage/extensions/autodoc.rst
++++ b/doc/usage/extensions/autodoc.rst
+@@ -252,14 +252,22 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+      This can be combined with ``undoc-members`` to document *all* available
+      members of the class or module.
+ 
+-     It can take an ancestor class not to document inherited members from it.
++     It can take one or more ancestor class names separated by commas,
++     not to document inherited members from them.
+      By default, members of ``object`` class are not documented.  To show them
+      all, give ``None`` to the option.
+ 
+      For example; If your class ``Foo`` is derived from ``list`` class and
+      you don't want to document ``list.__len__()``, you should specify a
+      option ``:inherited-members: list`` to avoid special members of list
+-     class.
++     class. If your class derives from multiple classes, you can specify
++     several of them by separating the class names with commas:
++
++     .. code-block:: reST
++
++        .. autoclass:: Foo
++           :members:
++           :inherited-members: Base1,Base2
+ 
+      Another example; If your class Foo has ``__str__`` special method and
+      autodoc directive has both ``inherited-members`` and ``special-members``,
+@@ -275,6 +283,10 @@ inserting them into the page source under a suitable :rst:dir:`py:module`,
+ 
+         It takes an ancestor class name as an argument.
+ 
++     .. versionchanged:: 5.0.0
++
++        It can now take multiple comma-separated class names.
++
+    * It's possible to override the signature for explicitly documented callable
+      objects (functions, methods, classes) with the regular syntax that will
+      override the signature gained from introspection::
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 62631f7ff..988f3c424 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -110,11 +110,13 @@ def exclude_members_option(arg: Any) -> Union[object, Set[str]]:
+ 
+ 
+ def inherited_members_option(arg: Any) -> Union[object, Set[str]]:
+-    """Used to convert the :members: option to auto directives."""
++    """Used to convert the :inherited-members: option to auto directives."""
+     if arg in (None, True):
+         return 'object'
++    elif arg is False:
++        return None
+     else:
+-        return arg
++        return {x.strip() for x in arg.split(',') if x.strip()}
+ 
+ 
+ def member_order_option(arg: Any) -> Optional[str]:
+@@ -682,7 +684,9 @@ class Documenter:
+         def is_filtered_inherited_member(name: str, obj: Any) -> bool:
+             if inspect.isclass(self.object):
+                 for cls in self.object.__mro__:
+-                    if cls.__name__ == self.options.inherited_members and cls != self.object:
++                    if self.options.inherited_members and \
++                            cls.__name__ in self.options.inherited_members and \
++                            cls != self.object:
+                         # given member is a member of specified *super class*
+                         return True
+                     elif name in cls.__dict__:

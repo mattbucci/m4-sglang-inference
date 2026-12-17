@@ -1,0 +1,19 @@
+diff --git a/sympy/simplify/trigsimp.py b/sympy/simplify/trigsimp.py
+index 34a3bab3f..c7a5e5111 100644
+--- a/sympy/simplify/trigsimp.py
++++ b/sympy/simplify/trigsimp.py
+@@ -510,7 +510,13 @@ def traverse(e):
+         'old': lambda x: trigsimp_old(x, **opts),
+                    }[method]
+ 
+-    return trigsimpfunc(expr)
++    result = trigsimpfunc(expr)
++    # If expr contains exponentials, try rewriting to trig and simplify
++    if expr.has(exp):
++        result_trig = expand(expr.rewrite(cos))
++        if count_ops(result_trig) < count_ops(result):
++            result = result_trig
++    return result
+ 
+ 
+ def exptrigsimp(expr):

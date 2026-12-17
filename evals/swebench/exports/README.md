@@ -85,8 +85,8 @@ predictions.jsonl    ────────►   score_docker.py --predictions
   26/26 non-empty, local scorer 12/26, model name `sglang/qwen36-omp-final`): the qwen36
   cell with five test environments.
 - `qwen36-omp-allenvs-26inst-predictions.jsonl` — the same command on the harness that builds
-  every test environment (`runs/qwen36-omp-allenvs-26inst-2026-12-15/`, 26/26 non-empty, local
-  scorer 10/26, model name `sglang/qwen36-omp-allenvs`): the qwen36 cell of the README table.
+  every test environment (`runs/qwen36-omp-allenvs-26inst-2026-12-16/`, 25/26 non-empty, local
+  scorer 12/26, model name `sglang/qwen36-omp-allenvs`): the qwen36 cell of the README table.
   Patches are diffs against the checkout after the spec's `pre_install`.
 - `qwen36-omp-p033-26inst-predictions.jsonl` — the same 26 instances on qwen36
   under omp on the 25-patch tree (`runs/qwen36-26inst-omp-p033-2026-11-11/`,
@@ -176,5 +176,6 @@ logs were not kept, so those sessions cannot be audited: `astropy-14995`,
 `django-10914`, `django-11001`, `django-11039`, `pylint-5859`,
 `sphinx-10325`. The other three (`astropy-12907`, `pytest-11143`,
 `scikit-learn-10297`) were written again byte for byte by audited sessions.
-The sealed qwen36 cells resolve 10/26 and 12/26 (omp, with every test
-environment and with five) and 9/26 (opencode) on the local scorer.
+The sealed qwen36 cells resolve 12/26 and 10/26 (omp, two cells with every
+test environment), 12/26 (omp, with five) and 9/26 (opencode) on the local
+scorer.

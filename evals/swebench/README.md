@@ -147,9 +147,9 @@ carries `"sandbox": "localhost-only, no second copies, own temp directory"`.
   106 MB for astropy). The mirror's tags on that history are copied in as
   plain refs (`copy_ancestor_tags`): a checkout without them installs a
   package versioned from `git describe` as `0.1.dev<N>`, and pytest then
-  refuses its own test suite (`minversion = "2.0"`). The Qwen4, Flint,
-  nemotron-30b and qwen36 cells with test environments in the table below
-  ran without the tags.
+  refuses its own test suite (`minversion = "2.0"`). The Qwen4, Flint oQ8e
+  and nemotron-30b cells with test environments in the table below ran
+  without the tags; the qwen36, Inkling and Flint int4 cells have them.
 
 `audit_rollouts.py` scans every archived session (opencode event logs and
 omp session rows; omp's `web_search`/`github` calls, a `read` of a URL and
@@ -215,7 +215,7 @@ or this table no longer matches the runs):
 <!-- cells:begin -->
 | Cell | Test envs | Non-empty | Local scorer | Docker (3090 rig) | Wall | Run |
 |---|:-:|:-:|:-:|:-:|--:|---|
-| qwen36, omp, test environments | 26/26 | 26/26 | 10/26 | · | 113 min | `runs/qwen36-omp-allenvs-26inst-2026-12-15` |
+| qwen36, omp, test environments | 26/26 | 25/26 | 12/26 | · | 96 min | `runs/qwen36-omp-allenvs-26inst-2026-12-16` |
 | qwen36, omp | · | 26/26 | 12/26 | · | 81 min | `runs/qwen36-omp-final-26inst-2026-11-12` |
 | coder-30b, omp | · | 25/26 | 5/26 | · | 147 min | `runs/coder-30b-26inst-omp-2026-11-13` |
 | Qwen3.8-27B, omp | · | 24/26 | 11/26 (1 rerun sealed) | · | 476 min | `runs/qwen38-27b-26inst-omp-2026-11-13` |

@@ -1,0 +1,144 @@
+diff --git a/seaborn/_core/plot.py b/seaborn/_core/plot.py
+index 2469df0..5dc3b31 100644
+--- a/seaborn/_core/plot.py
++++ b/seaborn/_core/plot.py
+@@ -1162,8 +1162,11 @@ class Plotter:
+         for view in subplots:
+             view_df = self._filter_subplot_data(df, view)
+             axes_df = view_df[coord_cols]
+-            with pd.option_context("mode.use_inf_as_null", True):
+-                axes_df = axes_df.dropna()
++            try:
++                with pd.option_context("mode.use_inf_as_null", True):
++                    axes_df = axes_df.dropna()
++            except Exception:
++                axes_df = axes_df[~axes_df.isna()]
+             for var, values in axes_df.items():
+                 scale = view[f"{var[0]}scale"]
+                 out_df.loc[values.index, var] = scale(values)
+@@ -1288,19 +1291,24 @@ class Plotter:
+ 
+                 axes_df = self._filter_subplot_data(df, view)
+ 
+-                with pd.option_context("mode.use_inf_as_null", True):
+-                    if keep_na:
+-                        # The simpler thing to do would be x.dropna().reindex(x.index).
+-                        # But that doesn't work with the way that the subset iteration
+-                        # is written below, which assumes data for grouping vars.
+-                        # Matplotlib (usually?) masks nan data, so this should "work".
+-                        # Downstream code can also drop these rows, at some speed cost.
+-                        present = axes_df.notna().all(axis=1)
+-                        axes_df = axes_df.assign(
+-                            x=axes_df["x"].where(present),
+-                            y=axes_df["y"].where(present),
+-                        )
+-                    else:
++                try:
++                    with pd.option_context("mode.use_inf_as_null", True):
++                        if keep_na:
++                            # The simpler thing to do would be x.dropna().reindex(x.index).
++                            # But that does not work with the way that the subset iteration
++                            # is written below, which assumes data for grouping vars.
++                            # Matplotlib (usually?) masks nan data, so this should "work".
++                            # Downstream code can also drop these rows, at some speed cost.
++                            present = axes_df.notna().all(axis=1)
++                            axes_df = axes_df.assign(
++                                x=axes_df["x"].where(present),
++                                y=axes_df["y"].where(present),
++                            )
++                        else:
++                            axes_df = axes_df.dropna()
++                except Exception:
++                    if not keep_na:
++                        axes_df = axes_df[~axes_df.isna()]
+                         axes_df = axes_df.dropna()
+ 
+                 subplot_keys = {}
+diff --git a/seaborn/_oldcore.py b/seaborn/_oldcore.py
+index c9218c1..bd1c470 100644
+--- a/seaborn/_oldcore.py
++++ b/seaborn/_oldcore.py
+@@ -1093,8 +1093,16 @@ class VectorPlotter:
+                 parts = []
+                 grouped = self.plot_data[var].groupby(self.converters[var], sort=False)
+                 for converter, orig in grouped:
+-                    with pd.option_context('mode.use_inf_as_null', True):
+-                        orig = orig.dropna()
++                    try:
++                        with pd.option_context('mode.use_inf_as_null', True):
++                            orig = orig.dropna()
++                            if var in self.var_levels:
++                                # TODO this should happen in some centralized location
++                                # it is similar to GH2419, but more complicated because
++                                # supporting `order` in categorical plots is tricky
++                                orig = orig[orig.isin(self.var_levels[var])]
++                    except Exception:
++                        orig = orig[~orig.isna() & ~np.isinf(orig)]
+                         if var in self.var_levels:
+                             # TODO this should happen in some centralized location
+                             # it is similar to GH2419, but more complicated because
+diff --git a/seaborn/axisgrid.py b/seaborn/axisgrid.py
+index 8526f44..18246af 100644
+--- a/seaborn/axisgrid.py
++++ b/seaborn/axisgrid.py
+@@ -696,7 +696,7 @@ class FacetGrid(Grid):
+             plot_data = data_ijk[list(args)]
+             if self._dropna:
+                 plot_data = plot_data.dropna()
+-            plot_args = [v for k, v in plot_data.iteritems()]
++            plot_args = [v for k, v in plot_data.items()]
+ 
+             # Some matplotlib functions don't handle pandas objects correctly
+             if func_module.startswith("matplotlib"):
+@@ -1463,6 +1463,11 @@ class PairGrid(Grid):
+                 vector = vector[not_na]
+                 if hue is not None:
+                     hue = hue[not_na]
++            # Filter hue to only values in hue_order (subsetting)
++            if hue is not None:
++                hue_valid = hue.isin(self._hue_order)
++                vector = vector[hue_valid]
++                hue = hue[hue_valid]
+ 
+             plot_kwargs.setdefault("hue", hue)
+             plot_kwargs.setdefault("hue_order", self._hue_order)
+@@ -1564,7 +1569,11 @@ class PairGrid(Grid):
+             hue = None
+         else:
+             hue = data.get(self._hue_var)
+-
++            # Filter hue to only values in hue_order (subsetting)
++            hue_valid = hue.isin(self._hue_order)
++            x = x[hue_valid]
++            y = y[hue_valid]
++            hue = hue[hue_valid]
+         if "hue" not in kwargs:
+             kwargs.update({
+                 "hue": hue, "hue_order": self._hue_order, "palette": self._orig_palette,
+diff --git a/seaborn/categorical.py b/seaborn/categorical.py
+index 7df91b0..ef88289 100644
+--- a/seaborn/categorical.py
++++ b/seaborn/categorical.py
+@@ -466,7 +466,7 @@ class _CategoricalPlotter:
+                 group_label = data.columns.name
+ 
+                 # Convert to a list of arrays, the common representation
+-                iter_data = plot_data.iteritems()
++                iter_data = plot_data.items()
+                 plot_data = [np.asarray(s, float) for k, s in iter_data]
+ 
+             # Option 1b:
+@@ -1842,8 +1842,11 @@ class _LVPlotter(_CategoricalPlotter):
+         vals = np.asarray(vals)
+         # Remove infinite values while handling a 'object' dtype
+         # that can come from pd.Float64Dtype() input
+-        with pd.option_context('mode.use_inf_as_null', True):
+-            vals = vals[~pd.isnull(vals)]
++        try:
++            with pd.option_context('mode.use_inf_as_null', True):
++                vals = vals[~pd.isnull(vals)]
++        except Exception:
++            vals = vals[~vals.isna() & ~np.isinf(vals)]
+         n = len(vals)
+         p = self.outlier_prop
+ 

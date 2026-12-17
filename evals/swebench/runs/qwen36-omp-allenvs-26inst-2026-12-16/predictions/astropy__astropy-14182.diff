@@ -1,0 +1,31 @@
+diff --git a/astropy/io/ascii/rst.py b/astropy/io/ascii/rst.py
+index abdeba8ef..06286dfd2 100644
+--- a/astropy/io/ascii/rst.py
++++ b/astropy/io/ascii/rst.py
+@@ -57,10 +57,22 @@ class RST(FixedWidth):
+     data_class = SimpleRSTData
+     header_class = SimpleRSTHeader
+ 
+-    def __init__(self):
+-        super().__init__(delimiter_pad=None, bookend=False)
+-
++    def __init__(self, header_rows=None):
++        if header_rows is None:
++            header_rows = ["name"]
++        super().__init__(delimiter_pad=None, bookend=False, header_rows=header_rows)
+     def write(self, lines):
+         lines = super().write(lines)
+-        lines = [lines[1]] + lines + [lines[1]]
++        # Find the separator line (position_char repeated to fill columns).
++        # For default single-header RST it's at index 1; for multi-header
++        # it comes after all header_rows lines.
++        pos_char = self.header.position_char
++        for line in lines:
++            if all(c == pos_char or c == " " for c in line.strip()) and pos_char in line:
++                separator = line
++                break
++        else:
++            separator = None
++        if separator is not None:
++            lines = [separator] + lines + [separator]
+         return lines

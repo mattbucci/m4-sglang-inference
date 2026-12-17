@@ -1,5 +1,10 @@
 # qwen36, 26-instance sealed SWE-bench Lite cell on omp with every test environment built: 10/26 resolved, 26/26 non-empty, 3 at the cap
 
+> **Run again on the fixed harness, 2026-12-16.** `../qwen36-omp-allenvs-26inst-2026-12-16/` is this
+> command with the checkout's tags, a local httpbin for the requests sessions and the path-entry
+> install: 12/26 resolved in 96 min. That cell is the qwen36 row of the README table; this one is
+> the same model a day earlier, 10/26 in 113 min (McNemar 4 against 2).
+
 The scorecard's 26 instances on the preset `qwen36` (`mlx-community/Qwen3.6-35B-A3B-4bit`, context 131072):
 `PRESET=qwen36 TIMEOUT=900 INSTANCE_IDS=scorecard bash evals/swebench/smoke.sh`, omp 18.12.2, thinking off,
 patch series through 086. The command of `../qwen36-omp-final-26inst-2026-11-12/` on the harness of

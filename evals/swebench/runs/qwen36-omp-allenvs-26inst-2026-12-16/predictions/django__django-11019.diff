@@ -1,0 +1,106 @@
+diff --git a/django/forms/widgets.py b/django/forms/widgets.py
+index 02aa32b207..cc9a543129 100644
+--- a/django/forms/widgets.py
++++ b/django/forms/widgets.py
+@@ -57,24 +57,88 @@ class Media:
+     def __str__(self):
+         return self.render()
+ 
++    def _get_combined_lists(self, sub_lists):
++        """
++        De-duplicate values while keeping the first-seen order.
++        Used by _css and _js to combine sub-lists.
++        """
++        seen = set()
++        ordered = []
++        for lst in sub_lists:
++            for path in lst:
++                if path not in seen:
++                    seen.add(path)
++                    ordered.append(path)
++        return ordered
++
++    def _merge_sublists(self, sub_lists):
++        """
++        Merge any number of lists, respecting the order constraints from
++        adjacent pairs within each sub-list, but not imposing constraints
++        across sub-lists. De-duplicates in first-seen order.
++        """
++        # Collect all unique values in first-seen order.
++        ordered = self._get_combined_lists(sub_lists)
++        if not ordered:
++            return []
++        # Build dependency graph: adjacency list.
++        # For each sub-list, adjacent pairs (a, b) mean "a must precede b",
++        # i.e., b has a as a predecessor (b depends on a).
++        dependencies = {path: set() for path in ordered}
++        for lst in sub_lists:
++            for i in range(len(lst) - 1):
++                a, b = lst[i], lst[i + 1]
++                dependencies[b].add(a)
++        # Topological output respecting first-seen order as tiebreaker.
++        visited = set()
++        output = []
++        # Process nodes in first-seen order.
++        for start in ordered:
++            if start not in visited:
++                # DFS: visit predecessors before the node itself.
++                stack = [start]
++                while stack:
++                    node = stack[-1]
++                    if node in visited:
++                        stack.pop()
++                        continue
++                    # Find unvisited predecessor with lowest index.
++                    unvisited_preds = [p for p in dependencies[node] if p not in visited]
++                    if unvisited_preds:
++                        # Push the lowest-index unvisited predecessor.
++                        stack.append(min(unvisited_preds, key=lambda x: ordered.index(x)))
++                    else:
++                        visited.add(node)
++                        output.append(stack.pop())
++        return output
++
+     @property
+     def _css(self):
+-        css = self._css_lists[0]
+-        # filter(None, ...) avoids calling merge with empty dicts.
+-        for obj in filter(None, self._css_lists[1:]):
+-            css = {
+-                medium: self.merge(css.get(medium, []), obj.get(medium, []))
+-                for medium in css.keys() | obj.keys()
+-            }
+-        return css
++        # For a single un-merged sub-list, return it directly to preserve type.
++        if len(self._css_lists) == 1:
++            return self._css_lists[0]
++        # Collect sub-lists grouped by medium, preserving sub-list structure.
++        css_sublists = {}
++        for medium_list in self._css_lists:
++            if not medium_list:
++                continue
++            for medium, paths in medium_list.items():
++                if medium not in css_sublists:
++                    css_sublists[medium] = []
++                css_sublists[medium].append(paths)
++        # Merge sub-lists for each medium.
++        return {
++            medium: self._merge_sublists(css_sublists[medium])
++            for medium in sorted(css_sublists.keys())
++        }
+ 
+     @property
+     def _js(self):
+-        js = self._js_lists[0]
+-        # filter(None, ...) avoids calling merge() with empty lists.
+-        for obj in filter(None, self._js_lists[1:]):
+-            js = self.merge(js, obj)
+-        return js
++        # Collect all non-empty sub-lists, preserving the original single-list case.
++        js_lists = [lst for lst in self._js_lists if lst]
++        if len(js_lists) == 1:
++            return js_lists[0]
++        return self._merge_sublists(js_lists)
+ 
+     def render(self):
+         return mark_safe('\n'.join(chain.from_iterable(getattr(self, 'render_' + name)() for name in MEDIA_TYPES)))

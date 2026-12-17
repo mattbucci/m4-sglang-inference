@@ -32,7 +32,7 @@ OUT = os.path.join(REPO, "benchmarks", "quality")
 # environment (issue #56); the other cells ran most sessions without one.
 CELLS = [
     {"key": "qwen36-omp-allenvs", "label": "qwen36, omp, test environments", "preset": "qwen36", "scaffold": "omp",
-     "run": "runs/qwen36-omp-allenvs-26inst-2026-12-15", "wall_min": 113},
+     "run": "runs/qwen36-omp-allenvs-26inst-2026-12-16", "wall_min": 96},
     {"key": "qwen36-omp", "label": "qwen36, omp", "preset": "qwen36", "scaffold": "omp",
      "run": "runs/qwen36-omp-final-26inst-2026-11-12", "wall_min": 81},
     {"key": "coder-30b-omp", "label": "coder-30b, omp", "preset": "coder-30b", "scaffold": "omp",

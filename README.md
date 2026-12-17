@@ -15,7 +15,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
   model: 98.0 / 80.8 / 64.8, codegen, vision and video STRONG, thinking VERIFIED.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
-- **SWE-bench Lite**, 26 sealed instances: qwen36 patches all 26 and resolves 10 in 113 min; the
+- **SWE-bench Lite**, 26 sealed instances: qwen36 patches 25 of 26 and resolves 12 in 96 min; the
   local scorer resolves all 26 gold patches ([docs/agentic.md](docs/agentic.md)).
 - **Drafts on the dense models**: the Qwen3.8-27B, Qwen3.6-27B and `gemma4-31b` launches verify
   drafted tokens and decode at 24–26 tok/s at 1K against 12–15 plain (‖ below).
@@ -82,7 +82,7 @@ qwen36 100 / 104 / 107 / 103 (205 at 8 with batched decode, see Presets).
 
 | Cell | Scaffold | Non-empty | Resolved | Wall |
 |------|----------|:---------:|:--------:|-----:|
-| **`qwen36`** | omp | 26/26 | **10/26** | 113 min |
+| **`qwen36`** | omp | 25/26 | **12/26** | 96 min |
 | `inkling2` (Inkling-2-Mini, DSpark) | omp | 22/26 | 13/26 | 357 min |
 | `flint` (oQ8e, thinking on) | omp | 21/26 | 12/26 | 372 min |
 | Qwen3.8-27B (`qwen36-27b`) | omp | 24/26 | 11/26 | 476 min |

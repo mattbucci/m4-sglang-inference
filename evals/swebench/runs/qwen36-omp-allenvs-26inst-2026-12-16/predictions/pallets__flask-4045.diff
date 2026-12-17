@@ -1,0 +1,74 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index d546dcab..3aac3da5 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -15,6 +15,7 @@ Unreleased
+ -   Fix some types that weren't available in Python 3.6.0. :issue:`4040`
+ -   Improve typing for ``send_file``, ``send_from_directory``, and
+     ``get_send_file_max_age``. :issue:`4044`, :pr:`4026`
++-   Blueprint names may not contain dots. :pr:`4045`
+ 
+ 
+ Version 2.0.0
+diff --git a/src/flask/blueprints.py b/src/flask/blueprints.py
+index 5fb84d86..ae2993ac 100644
+--- a/src/flask/blueprints.py
++++ b/src/flask/blueprints.py
+@@ -188,6 +188,7 @@ class Blueprint(Scaffold):
+             template_folder=template_folder,
+             root_path=root_path,
+         )
++        assert "." not in name, "Blueprint name should not contain dots"
+         self.name = name
+         self.url_prefix = url_prefix
+         self.subdomain = subdomain
+diff --git a/tests/test_basic.py b/tests/test_basic.py
+index d6ec3fe4..5b8ff401 100644
+--- a/tests/test_basic.py
++++ b/tests/test_basic.py
+@@ -1631,7 +1631,7 @@ def test_url_processors(app, client):
+ 
+ 
+ def test_inject_blueprint_url_defaults(app):
+-    bp = flask.Blueprint("foo.bar.baz", __name__, template_folder="template")
++    bp = flask.Blueprint("baz", __name__, template_folder="template")
+ 
+     @bp.url_defaults
+     def bp_defaults(endpoint, values):
+@@ -1641,7 +1641,7 @@ def test_inject_blueprint_url_defaults(app):
+     def view(page):
+         pass
+ 
+-    app.register_blueprint(bp)
++    app.register_blueprint(bp, name_prefix="foo.bar")
+ 
+     values = dict()
+     app.inject_url_defaults("foo.bar.baz.view", values)
+diff --git a/tests/test_blueprints.py b/tests/test_blueprints.py
+index b986ca02..03e8b5ed 100644
+--- a/tests/test_blueprints.py
++++ b/tests/test_blueprints.py
+@@ -254,8 +254,9 @@ def test_templates_list(test_apps):
+ 
+ 
+ def test_dotted_names(app, client):
+-    frontend = flask.Blueprint("myapp.frontend", __name__)
+-    backend = flask.Blueprint("myapp.backend", __name__)
++    parent = flask.Blueprint("myapp", __name__)
++    frontend = flask.Blueprint("frontend", __name__)
++    backend = flask.Blueprint("backend", __name__)
+ 
+     @frontend.route("/fe")
+     def frontend_index():
+@@ -269,8 +270,9 @@ def test_dotted_names(app, client):
+     def backend_index():
+         return flask.url_for("myapp.frontend.frontend_index")
+ 
+-    app.register_blueprint(frontend)
+-    app.register_blueprint(backend)
++    parent.register_blueprint(frontend)
++    parent.register_blueprint(backend)
++    app.register_blueprint(parent)
+ 
+     assert client.get("/fe").data.strip() == b"/be"
+     assert client.get("/fe2").data.strip() == b"/fe"
