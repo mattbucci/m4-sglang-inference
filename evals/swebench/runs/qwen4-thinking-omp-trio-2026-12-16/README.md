@@ -15,8 +15,8 @@ not end (issue #60); this is the check that the lane engages before the 26 insta
 - **Thinking engages.** 52 of 69 turns carry reasoning (75 %), 835 output tokens a turn against 154 with
   thinking off. Two sessions end on their own with a patch and both resolve.
 - **A third of the turns.** 69 turns on the three instances against 173 and 274 in the two thinking-off
-  cells. No call is repeated more than once and no session is in a cycle; the thinking-off sessions on
-  these three repeat a call 2 to 8 times.
+  cells. The most a session repeats one call is 1, 3 and 2 times, against 4, 6 and 4 and 8, 4 and 2
+  with thinking off; no session is in a cycle of ten turns in any of the three runs.
 - **`astropy-14365` gets the second hunk.** Both thinking-off sessions, and the qwen36 and Flint sessions
   on this instance, compile the regex with `re.IGNORECASE` and stop, which fails the target test. With
   thinking on the patch also compares `v.upper() == "NO"`, the upstream change.
