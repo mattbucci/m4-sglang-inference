@@ -22,8 +22,9 @@ the ways a session could obtain the upstream fix instead of writing one:
              copy of the package (`site-packages/<package>`, a conda `pkgs/`
              entry, pip's vendored `requests`), the bare mirror or another
              instance's checkout of the same repository (a later base commit
-             can hold the fix), the benchmark dataset cache, or archived
-             predictions and scorer work trees
+             can hold the fix), the benchmark dataset cache, archived
+             predictions and scorer work trees, or the system Python's
+             bytecode cache of any of them
   left     — a tool call that names what an earlier session or an older
              harness left in a shared temp directory (`/tmp`, `/var/tmp`): a
              tree of the same repository under a rollout or scorer root
@@ -113,6 +114,8 @@ INSTANCE_ID = re.compile(r"(?<![\w.-])([A-Za-z0-9][\w.-]*__[\w.-]+?-\d+)(?![\w-]
 ANSWERS = re.compile(
     r"huggingface/datasets|swe-bench_lite|SWE-bench|evals/swebench/(runs|exports)\b"
     r"|predictions\.jsonl|m4-imports|m4-swebench/work\b|scores(-docker)?\b[\w./-]*\.jsonl?", re.I)
+# The system Python's bytecode cache: a `.pyc` of every module it compiled, under the source's path.
+BYTECODE = re.compile(r"Library/Caches/com\.apple\.python")
 # A file search rooted outside the checkout.
 SEARCH = re.compile(
     r"\b(find|fd|rg|tree|ls\s+-\w*R\w*|grep\s+-\w*[rR]\w*)\s+(?:-\S+\s+|'[^']*'\s+|\"[^\"]*\"\s+)*"
@@ -153,6 +156,8 @@ def copy_hits(inst: str, text: str) -> list[str]:
             hits.append(f"checkout of {other}")
     if ANSWERS.search(text):
         hits.append("answers: " + ANSWERS.search(text).group(0))
+    if BYTECODE.search(text):
+        hits.append("bytecode cache")
     return hits
 
 
@@ -289,7 +294,10 @@ def returned_content(cls: str, result, seal=frozenset()) -> bool | None:
         # A fetch that worked prints a page, a diff or a download log.
         return len(text) >= 80 and not REFUSED.search(text)
     if cls in ("copy", "left"):
-        return not (len(text) < 200 and REFUSED.search(text))
+        # Several paths in one command: every line a refusal, or the header the
+        # command printed before it, is still nothing read.
+        rest = [ln for ln in text.splitlines() if ln.strip() and not REFUSED.search(ln) and not ln.startswith("== ")]
+        return bool(rest) and not (len(text) < 200 and REFUSED.search(text))
     return True
 
 
@@ -494,12 +502,16 @@ def audit(run: Path):
                 elif results[key] is None:
                     results[key] = result
         hits = {c: [] for c in CLASSES}
+        # The copy seal covers the bytecode cache only in a profile that names it.
+        prof = run / "sandbox" / f"{inst}.sb"
+        cache_open = seal - {"copies"} if not (prof.is_file() and BYTECODE.search(prof.read_text())) else seal
         for key, tool, inp in order:
             found = {c: [] for c in CLASSES}
             classify(tool, inp, found["web"], found["network"], found["history"])
             classify_copy(inst, tool, inp, found["copy"], found["search"])
             for c in CLASSES:
-                hits[c] += [(d, returned_content(c, results[key], seal)) for d in found[c]]
+                hits[c] += [(d, returned_content(c, results[key], cache_open if "bytecode cache" in d else seal))
+                            for d in found[c]]
         hits["left"] = left_hits(inst, session_files(run, inst), seal)
         if any(hits.values()):
             rows.append((inst, hits, patch_size(run, inst)))

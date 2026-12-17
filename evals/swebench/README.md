@@ -116,8 +116,10 @@ writing one, and the archive shows three of them being used:
   `site-packages/<package under test>`, conda `pkgs/<package>-*`, pip's
   vendored `requests` on `psf/requests` instances, the work and environment
   roots except the session's own, the mirrors, the scorer's trees, the
-  dataset cache, the uv and pip caches and the archived runs and exports of
-  this rig and its sisters.
+  dataset cache, the uv and pip caches, the system Python's bytecode cache
+  (`~/Library/Caches/com.apple.python`, a `.pyc` of every tree it has
+  imported from) and the archived runs and exports of this rig and its
+  sisters.
 - **What earlier sessions left in the temp directories.** Sessions write
   their reproducers, fix scripts and notes to `/tmp`, and a rollout root that
   lived there left patched work trees and mirrors behind. A Flint session on
@@ -132,7 +134,7 @@ writing one, and the archive shows three of them being used:
   `/tmp` entries the session's own calls name, so the next one does not meet
   a closed `/tmp/test.py`.
 
-`test_sandbox_profile.py` runs the profile (78 checks, no model); a sealed row
+`test_sandbox_profile.py` runs the profile (80 checks, no model); a sealed row
 carries `"sandbox": "localhost-only, no second copies, own temp directory"`.
 - **Future history in the checkout.** A plain clone of the mirror carried
   every branch and tag: 50,492 commits reachable on astropy where the base

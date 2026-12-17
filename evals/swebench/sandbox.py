@@ -20,6 +20,10 @@ spawn. Three things are closed to it:
                 dataset cache (gold patches), archived predictions and
                 exports of this and the sister rigs
               - package caches (uv, pip)
+              - the bytecode the system Python keeps of every module it has
+                compiled (`~/Library/Caches/com.apple.python/<path of the
+                source>`): the scorer's patched trees and gold tests and
+                every earlier checkout, as `.pyc`
   temp      what was in a shared temp directory before the session started
             cannot be read or written. Sessions write their scripts to
             `/tmp`, and a rollout root that once lived there leaves patched
@@ -221,6 +225,7 @@ def profile_text(*, instance_id: str, checkout, workdir, venv=None, venvdir=None
         f"{home}/.cache/uv",
         f"{home}/.cache/pip",
         f"{home}/Library/Caches/pip",
+        f"{home}/Library/Caches/com.apple.python",
     ]
     archive_rx = f"^{_rx(harness_root)}/[^/]+/evals/swebench/(runs|exports|m4-imports)(/|$)"
     lines = [

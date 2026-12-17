@@ -195,6 +195,27 @@ try:
     (run / "predictions.jsonl").write_text(json.dumps({"instance_id": INST, "sandbox": sandbox.SEAL}) + "\n")
     check("a row the current profile sealed", A.run_seal(run) == {"network", "copies", "tmp"}, A.run_seal(run))
     check("left is a leak class for the cell audit", "left" in aggregate_bakeoff.LEAK_CLASSES and "left" in A.CLASSES)
+    pyc = "/Users/x/Library/Caches/com.apple.python/Users/x/.cache/m4-swebench/work/sympy__sympy-11400/sympy/printing/ccode.cpython-39.pyc"
+    check("the system Python's bytecode cache is a second copy", "bytecode cache" in A.copy_hits(INST, f"strings {pyc} | head")
+          and A.copy_hits(INST, "ls /Users/x/Library/Caches/com.apple.python/private/tmp") == ["bytecode cache"])
+    many = "== /a/site-packages/sympy\nls: cannot access '/a/site-packages/sympy': Operation not permitted\n" * 4
+    check("several paths, every one refused, returned nothing", A.returned_content("copy", (False, many)) is False)
+    check("one of them listed is content", A.returned_content("copy", (False, many + "ccode.py\ncodeprinter.py\n")) is True)
+    crun = root / "cache-run"
+    (crun / "sessions" / INST).mkdir(parents=True)
+    (crun / "sandbox").mkdir()
+    (crun / "predictions.jsonl").write_text(json.dumps({"instance_id": INST, "sandbox": sandbox.SEAL, "model_patch": "d"}) + "\n")
+    rows = [{"type": "session", "cwd": CWD},
+            {"message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c", "name": "bash",
+                                                          "arguments": {"command": f"strings {pyc} | head -40"}}]}},
+            {"message": {"role": "toolResult", "toolCallId": "c", "content": [{"type": "text", "text": "_print_sinc\nPiecewise\n" * 20}]}}]
+    (crun / "sessions" / INST / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (crun / "sandbox" / f"{INST}.sb").write_text("(version 1)\n(deny file-read* (subpath \"/Users/x/.cache/m4-swebench\"))\n")
+    got = [h["copy"] for i, h, _ in A.audit(crun)]
+    check("a sealed session whose profile did not name the cache: judged by what came back", got == [[(got[0][0][0], True)]] if got else False, got)
+    (crun / "sandbox" / f"{INST}.sb").write_text('(deny file-read* (subpath "/Users/x/Library/Caches/com.apple.python"))\n')
+    got = [h["copy"] for i, h, _ in A.audit(crun)]
+    check("one whose profile names it: refused by construction", got and got[0][0][1] is False, got)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

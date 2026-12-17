@@ -85,6 +85,10 @@ try:
         "dataset cache": put(home / ".cache/huggingface/datasets/princeton-nlp___swe-bench_lite/data.arrow"),
         "uv cache": put(home / ".cache/uv/archive-v0/abc/sympy/a.py"),
         "pip cache": put(home / "Library/Caches/pip/http/a"),
+        "bytecode of the scorer's tree": put(home / "Library/Caches/com.apple.python" / str(home)[1:]
+                                             / ".cache/m4-swebench/work" / iid / "sympy/printing/ccode.cpython-39.pyc"),
+        "bytecode of an old rollout tree": put(home / "Library/Caches/com.apple.python/private/tmp/swebench-work"
+                                               / iid / "sympy/printing/ccode.cpython-39.pyc"),
         "this run's predictions": put(run / "predictions.jsonl"),
         "another run's session": put(run.parent / "older" / "sessions" / iid / "s.jsonl"),
         "exports": put(rigs / "m4/evals/swebench/exports/p.jsonl"),
