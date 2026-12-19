@@ -91,9 +91,23 @@ tracebacks and no kernel failures:
 There is no quality eval, since decode is bit-identical. The six-prompt mix's prompts sit under the budget, so
 it does not move: 81.3 tok/s with the MTP head (`mix-091.json`) and 84.3 without (`mix-plain-091.json`).
 
+## The tripwire (`tripwire_ab.sh`, `tripwire/`)
+
+The fleet tripwire's recipe has the MTP head on, random-token prompts and 64 tokens. Re-armed with 091, it read
+81.8 / 70.0 / 66.3 tok/s at 1K / 8K / 32K (`benchmarks/baselines.json`). Run off, on, on, off, the same
+instrument reads:
+
+| | 1K | 8K | 32K |
+|---|--:|--:|--:|
+| Without 091 | 84.2 / 83.3 | 73.4 / 72.0 | 66.4 / 66.8 |
+| With 091 | 79.4 / 85.3 | 74.6 / 73.1 | 66.6 / 67.5 |
+
+The instrument moves 3 to 4 % between runs, and with the head on 091 is neutral within that.
+
 ## Files
 
 `run.sh`, `knockout.py`, `knockout.sh`, `knockout.jsonl`, `fidelity.py`, `fidelity.json`, `census-*.json`,
 `host-split.jsonl`, `<arm>.json`, `<arm>.out`, `compare-*.md`, `first-version/`, `gates.sh`, `gates.txt`,
-`mix_plain.sh`, `mix-091.json`, `mix-plain-091.json`, `tool-edit.json`, `penalties.json`, `interleaved.json`.
+`mix_plain.sh`, `mix-091.json`, `mix-plain-091.json`, `tool-edit.json`, `penalties.json`, `interleaved.json`,
+`tripwire_ab.sh`, `tripwire_ab.out`, `tripwire/`.
 Logs stay on the rig.
