@@ -593,6 +593,10 @@ apply_preset() {
                 # kernels (scores, top-k, in-place two-pass SDPA); bit-identical to mlx-lm, served
                 # without the draft 0.4 to 0.8 ms a token faster from 4K to 30K (+3 to 6 %).
                 export SGLANG_MLX_QWEN4_QSA_KERNELS="${SGLANG_MLX_QWEN4_QSA_KERNELS:-1}"
+                # Patch 092: with the MTP head, a step the adaptive policy drafts nothing on runs
+                # chained on the ordinary path and feeds the head (+1.6 % on the six-prompt mix,
+                # +2.5 % prose; omp turns unchanged). Inert without a drafter.
+                export SGLANG_MLX_LOOKUP_CHAIN="${SGLANG_MLX_LOOKUP_CHAIN:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER

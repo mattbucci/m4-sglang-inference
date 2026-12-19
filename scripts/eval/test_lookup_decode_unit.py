@@ -702,6 +702,9 @@ def main():
     src = inspect.getsource(scheduler_mixin)
     fresh = src[src.index("def _launch_fresh") : src.index("def _launch_chained")]
     check("scheduler: a fresh launch reads no_chain into chain_safe", "launch.decode.no_chain" in fresh and "chain_safe=self._mlx_batch_chain_safe(batch)\n" in fresh)
+    chained = src[src.index("def _launch_chained") : src.index("while True:", src.index("def _launch_chained"))]
+    check("scheduler: a chained launch can end the chain (patch 092)", "chain_safe=prev.chain_safe and not launch.decode.no_chain" in chained)
+    check("flag: undrafted steps chain only when set (patch 092)", envs.SGLANG_MLX_LOOKUP_CHAIN.get() is False and bare.__dict__.get("_lookup_chain_on") is None)
     check("pending: no_chain and lookup default off", mr.MlxPendingDecode(lazy_tokens=None, req_ids=[], caches=[]).no_chain is False)
 
     print(f"\n{len(tiny.FAILS)} failed" if tiny.FAILS else "\nall passed")

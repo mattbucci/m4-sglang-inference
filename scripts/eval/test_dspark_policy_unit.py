@@ -27,6 +27,7 @@ from sglang.srt.hardware_backend.mlx.dspark_policy import (  # noqa: E402
     conditional_rates,
     gemma4_moe_policy,
     inkling2_policy,
+    qwen4_policy,
 )
 
 
@@ -190,6 +191,46 @@ class Observe(unittest.TestCase):
         p = DraftPolicy(max_drafts=9, cost=CostTable(INKLING2_FORWARD_MS, 1.2))
         self.assertEqual(len(p.prior), 9)
         self.assertEqual(p.prior[8], conditional_rates(GREEDY_RUN_RATES)[-1])
+
+
+class Chain(unittest.TestCase):
+    """may_chain / advance (patch 092): a chained undrafted step counts toward the
+    probe interval, and the step before a probe ends the chain."""
+
+    def collapsed(self):
+        p = qwen4_policy(3)
+        feed(p, "r", (0.0,) * 3, steps=300, drafted=1)
+        self.assertEqual(p.choose("r", depth=1024), 0)
+        return p
+
+    def test_may_chain_changes_nothing(self):
+        p = self.collapsed()
+        before = p._state("r").steps_since_draft
+        self.assertTrue(p.may_chain("r", depth=1024))
+        self.assertEqual(p._state("r").steps_since_draft, before)
+
+    def test_chain_ends_before_the_probe(self):
+        p = self.collapsed()
+        chained = 0
+        while p.may_chain("r", depth=1024):
+            p.advance("r")
+            chained += 1
+        # One choose (above) and the chained steps fill the interval but its last step,
+        # which the next choose takes as the probe.
+        self.assertEqual(1 + chained, p.probe_every - 1)
+        self.assertEqual(p.choose("r", depth=1024), 1)
+
+    def test_drafting_request_does_not_chain(self):
+        p = qwen4_policy(3)
+        self.assertFalse(p.may_chain("r", depth=1024))
+
+    def test_step_cost_override(self):
+        os.environ["SGLANG_MLX_QWEN4_STEP_MS"] = '{"1024": {"1": 10.0, "2": 20.0}}'
+        try:
+            self.assertEqual(qwen4_policy(1).cost.forward_ms(1, 1024), 10.0)
+        finally:
+            del os.environ["SGLANG_MLX_QWEN4_STEP_MS"]
+        self.assertNotEqual(qwen4_policy(1).cost.forward_ms(1, 1024), 10.0)
 
 
 class RunnerPropose(unittest.TestCase):

@@ -1,0 +1,36 @@
+lookup-chain started 12-19 06:38
+--- base1 12-19 06:38 SGLANG_MLX_LOOKUP_CHAIN=0
+  mix rc=0 greedy prose 75.81|greedy code 91.6|defaults prose 74.08|defaults code 89.22|
+  base1: rc=0 [base1]     479 tok: 9.12 ms/step 109.6 tok/s (min 9.11 max 9.16) ttft cold 0.6631s repeat 0.0685s shas 1 [base1]    3799 tok: 10.04 ms/step 99.6 tok/s (min 10.04 max 10.19) ttft cold 4.9441s repeat 0.0746s shas 1 [base1]    7583 tok: 11.36 ms/step 88.1 tok/s (min 11.33 max 11.46) ttft cold 6.0369s repeat 0.0807s shas 1 [base1]   30391 tok: 11.56 ms/step 86.5 tok/s (min 11.52 max 11.63) ttft cold 
+  failures: 0, lookup summaries: 26
+--- chain1 12-19 06:40 SGLANG_MLX_LOOKUP_CHAIN=1
+scripts/bench/serve_arm.sh: line 16: 45584 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+  mix rc=0 greedy prose 76.38|greedy code 89.76|defaults prose 76.58|defaults code 91.94|
+  chain1: rc=0 [chain1]     479 tok: 9.35 ms/step 107.0 tok/s (min 9.34 max 9.42) ttft cold 0.6616s repeat 0.07s shas 1 [chain1]    3799 tok: 10.34 ms/step 96.7 tok/s (min 10.31 max 10.36) ttft cold 4.9117s repeat 0.0758s shas 1 [chain1]    7583 tok: 11.30 ms/step 88.5 tok/s (min 11.29 max 11.35) ttft cold 6.0423s repeat 0.0811s shas 1 [chain1]   30391 tok: 11.39 ms/step 87.8 tok/s (min 11.31 max 11.40) ttft col
+  failures: 0, lookup summaries: 26
+--- chain2 12-19 06:43 SGLANG_MLX_LOOKUP_CHAIN=1
+scripts/bench/serve_arm.sh: line 16: 47190 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+  mix rc=0 greedy prose 76.21|greedy code 89.49|defaults prose 76.41|defaults code 92.9|
+  chain2: rc=0 [chain2]     479 tok: 9.39 ms/step 106.5 tok/s (min 9.36 max 9.40) ttft cold 0.6631s repeat 0.0701s shas 1 [chain2]    3799 tok: 10.30 ms/step 97.1 tok/s (min 10.29 max 10.42) ttft cold 4.7357s repeat 0.0762s shas 1 [chain2]    7583 tok: 11.25 ms/step 88.9 tok/s (min 11.24 max 11.35) ttft cold 5.5971s repeat 0.0819s shas 1 [chain2]   30391 tok: 11.48 ms/step 87.1 tok/s (min 11.45 max 11.57) ttft c
+  failures: 0, lookup summaries: 26
+--- base2 12-19 06:45 SGLANG_MLX_LOOKUP_CHAIN=0
+scripts/bench/serve_arm.sh: line 16: 48771 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+  mix rc=0 greedy prose 74.32|greedy code 90.45|defaults prose 73.91|defaults code 87.78|
+  base2: rc=0 [base2]     479 tok: 9.41 ms/step 106.3 tok/s (min 9.38 max 9.43) ttft cold 0.6622s repeat 0.0699s shas 1 [base2]    3799 tok: 10.31 ms/step 97.0 tok/s (min 10.30 max 10.39) ttft cold 4.6998s repeat 0.0761s shas 1 [base2]    7583 tok: 11.51 ms/step 86.9 tok/s (min 11.49 max 11.61) ttft cold 5.8135s repeat 0.081s shas 1 [base2]   30391 tok: 11.58 ms/step 86.4 tok/s (min 11.52 max 11.68) ttft cold 3
+  failures: 0, lookup summaries: 26
+benchmarks/perf/2026-12-19/qwen4-lookup-chain/run.sh: line 26: 50338 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+| depth | base1 ms / tok/s | chain1 ms / tok/s | chain2 ms / tok/s | base2 ms / tok/s | delta vs first | same text |
+|---|---|---|---|---|---|---|
+| 479 | 9.12 / 109.6 | 9.35 / 107.0 | 9.39 / 106.5 | 9.41 / 106.3 | -2.4%, -2.9%, -3.1% | yes, yes, yes |
+| 3799 | 10.04 / 99.6 | 10.34 / 96.7 | 10.30 / 97.1 | 10.31 / 97.0 | -2.9%, -2.5%, -2.6% | yes, yes, yes |
+| 7583 | 11.36 / 88.1 | 11.30 / 88.5 | 11.25 / 88.9 | 11.51 / 86.9 | +0.5%, +1.0%, -1.3% | yes, yes, yes |
+| 30391 | 11.56 / 86.5 | 11.39 / 87.8 | 11.48 / 87.1 | 11.58 / 86.4 | +1.5%, +0.7%, -0.1% | yes, yes, yes |
+CHAIN-DONE 12-19 06:48
