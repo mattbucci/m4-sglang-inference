@@ -1,0 +1,37 @@
+# 2026-12-19 04:35 qwen4 preset with patch 090: mix, gates
+  MLX fused MoE router enabled: patched 40 blocks
+  MLX fused Qwen4 step enabled: patched 80 gated residuals and 40 decoder layers; hyper-connection reads in two launches on decode rows
+  MLX grouped decode linears enabled: hooked 80 modules
+  MLX Qwen4 GatedDeltaNet decode kernel enabled: patched 30 layers
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP adaptive draft count: 0 to 3 per step (Qwen4 step costs)
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+== mix rc=0
+mix-090 greedy prose 74.0
+mix-090 greedy code 89.72
+mix-090 defaults prose 73.84
+mix-090 defaults code 93.13
+gates.sh: line 13: 66548 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+  validate       rc=0    5s  --- 3/3 passed in 3.8s ---
+  thinking       rc=0    3s  THINKING VERIFIED
+  codegen        rc=0    2s  VERDICT: STRONG
+  defaults       rc=0    1s  VERDICT: STRONG
+  sessions       rc=0   45s  VERDICT: STRONG (4 conversations, worst follow-up 2.9 s, opening 22.16 s, code words ok)
+  vision         rc=0    2s  VERDICT: STRONG
+  tool_edit      rc=0   11s  VERDICT: STRONG
+  penalties      rc=0    3s  RESULT PASS
+  interleaved    rc=0   41s   "code_words_ok": true
+  failures: 0, tracebacks: 0
+GATES-DONE 04:38
+== mix plain rc=0
+mix-plain-090 greedy prose 84.68
+mix-plain-090 greedy code 84.73
+mix-plain-090 defaults prose 82.94
+mix-plain-090 defaults code 84.76
+scripts/bench/serve_arm.sh: line 16: 68547 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+PRODUCTION-UP=yes 04:40
+AFTER-DONE 04:40

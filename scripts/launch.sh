@@ -584,6 +584,11 @@ apply_preset() {
                 # from Rapid-MLX; bit-identical to mlx-lm's forward, 3,071 to 2,321 primitives a
                 # step, 0.4 ms a token served without the draft (+3 %).
                 export SGLANG_MLX_QWEN4_GDN_KERNEL="${SGLANG_MLX_QWEN4_GDN_KERNEL:-1}"
+                # Patch 090: a decode row's MoE block in two kernels after the router, from
+                # Rapid-MLX, with the router weight cast to float32 once; bit-identical to patch
+                # 030's block, 2,321 to 1,561 primitives a step, 0.4 ms a token served without
+                # the draft (+2.6 to 3.5 %).
+                export SGLANG_MLX_QWEN4_MOE_KERNELS="${SGLANG_MLX_QWEN4_MOE_KERNELS:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER
