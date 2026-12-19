@@ -41,7 +41,7 @@ The ceiling is for one token per pass over the weights: a preset that drafts (`q
 | flint (oQ8e) | 2.67 GB | 65.5 of 88.8 (74 %) | 51.7 of 67.8 (76 %) | 877 of 1,570 (56 %) | 567 of 919 (62 %) |
 | flint (int4) | 1.45 GB | 102.5 of 160.1 (64 %) | 71.4 of 100.0 (71 %) | 1,022 of 1,561 (66 %) | 594 of 889 (67 %) |
 | gemma4 | 2.16 GB | 74.7 of 100.9 (74 %) | 49.0 of 65.5 (75 %) | 695 of 1,174 (59 %) | 522 of 950 (55 %) |
-| qwen4 | 1.90 GB | 71.4 of 126.3 (56 %) | 65.1 of 124.9 (52 %) | 695 of 1,319 (53 %) | 610 of 1,263 (48 %) |
+| qwen4 | 1.90 GB | 82.0 of 126.3 (65 %) | 65.9 of 124.9 (53 %) | 730 of 1,319 (55 %) | 607 of 1,263 (48 %) |
 | qwen35-9b-8bit | 8.43 GB | 27.4 of 28.7 (96 %) | 23.4 of 25.5 (92 %) | 405 of 542 (75 %) | 340 of 471 (72 %) |
 | devstral | 13.92 GB | 16.5 of 17.2 (96 %) | 12.1 of 12.6 (96 %) | 141.8 of 167.9 (84 %) | 118.3 of 136.3 (87 %) |
 | qwen36-27b | 14.42 GB | 28.4 of 16.8 (169 %, drafted) | 20.9 of 14.7 (142 %, drafted) | 121.2 of 154.1 (79 %) | 107.4 of 136.6 (79 %) |
@@ -68,13 +68,15 @@ GatedDeltaNet 3.74 ms, the MoE block 4.01 ms, attention 0.95 ms at short depth a
 quantized matmuls on 2,048-wide weights stream at 123 to 162 GB/s in isolation against
 169 to 179 GB/s on 4,096 and 8,192-wide ones. Detail: `benchmarks/perf/2026-11-10/micro/VERDICT.md`.
 
-**Qwen4 is bound by the host, not the GPU.** Its four residual streams and their gated mixing
-make a decode step of about 6,000 MLX primitives, three times qwen36's, and the step was MLX
-walking that graph and encoding its Metal commands: 13.7 ms of 16.9, with the GPU idle a fifth
-of the time. Patch 086 cuts the graph to about 4,000 primitives and the preset raises MLX's
-command-buffer limit from 40 to 200 MB, which removes most of the commits: 13.7 ms a step, 73
-tok/s served without the draft where it was 53 to 59. That is still 58 % of the ceiling; the
-host encodes for 10 ms of the step. Detail: `benchmarks/perf/2026-12-15/qwen4-step/`.
+**Qwen4's step is paced by the GPU at 11.5 ms against 7.8 ms of bytes.** Its four residual
+streams and their gated mixing made a decode step of about 6,000 MLX primitives, and the step
+was the host walking that graph. Patches 086 and 088 to 090 cut the graph to about 1,560
+primitives, and the preset raises MLX's command-buffer limit to 200 MB. Now a host delay spun into each
+pipelined step costs nothing up to 3 ms: the GPU sets the pace, and its wait hides inside
+`mx.async_eval`, so a near-zero wait at hand-over does not mean the host is the limit. What is
+left is GPU work beyond the bytes: launches that each cost GPU time, and casts on the step.
+Rapid-MLX decodes the same checkpoint 1.1 ms a token faster at 479 tokens and 1.8 ms at 4K to 30K.
+Detail: `benchmarks/perf/2026-12-15/qwen4-step/`, `benchmarks/perf/2026-12-19/qwen4-moe-kernels/`.
 
 **Mid-depth attention (8K to 32K) is the weakest decode rung on the Qwen3 MoE pair (60 %).**
 48 full-attention layers with 4 KV heads read 98 KB per context token, five times qwen36,
@@ -112,7 +114,7 @@ Kapitsa's deep decode shows the attention read can run at the bus rate. Prefill 
 | Lever | Bound it attacks | Estimated size |
 |---|---|---|
 | Fewer launches per MoE step (fold routing, DeltaNet front, norms) | fixed step cost | up to 15 % decode on MoE at short depth |
-| Fewer primitives and commits per Qwen4 step (GatedDeltaNet front, group norm with its weight, the quantized mixing matmuls inside one kernel) | host encode time | the step is 13.7 ms against 7.8 ms of bytes |
+| Less GPU work per Qwen4 step (Rapid-MLX's fused sparse-attention decode, casts and small launches left on the step) | GPU time beyond the bytes | the step is 11.5 ms against 7.8 ms of bytes; Rapid-MLX is 1.1 to 1.8 ms faster |
 | Single-query attention kernel reading KV at the bus rate | deep decode | up to 20 % at 128K on Flint, less on qwen36 |
 | Batched decode on by default for hybrid presets | shared weight reads | 2x aggregate at 8 streams on qwen36 |
 | Drafter for the dense 27B | bytes per token | the only route past 16.8 tok/s |

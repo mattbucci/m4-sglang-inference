@@ -40,7 +40,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 65.5 / 62.0 / 51.7 (int4: 101.9 / 93.2 / 72.3) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.3 / 56.0 / 42.6¶ | 84 s | 32K measured, 131K served |
-| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 71.4 / 68.2 / 65.1 | 54 s | 32K preset, 187K recall |
+| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 82.0 / 71.7 / 65.9 | 54 s | 32K preset, 187K recall |
 | `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 74.7 / 62.2 / 49.0 | 63 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 27.4 / 26.1 / 23.4 | 96 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.5 / 15.3 / 12.1 | 277 s | 32K measured |
