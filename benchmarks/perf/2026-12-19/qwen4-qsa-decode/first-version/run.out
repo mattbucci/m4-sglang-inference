@@ -1,0 +1,131 @@
+qsa-kernels started 12-19 05:01
+  display asleep: yes; input idle 673991 s; GPU busy 0 %
+  census qwen4_moe rc=0  pipelined 13.25 ms 75.45 tok/s  graph 2251 primitives/step GPU busy 18% (step 13.24 ms while sampled)  pipelined 13.73 ms 72.84 tok/s  graph 2251 primitives/step GPU busy 29.5% (step 13.72 ms while sampled) 
+  census qwen4_qsa rc=0  pipelined 12.72 ms 78.64 tok/s  graph 1671 primitives/step GPU busy 32% (step 12.80 ms while sampled)  pipelined 13.12 ms 76.24 tok/s  graph 1671 primitives/step GPU busy 20% (step 13.13 ms while sampled) 
+  host split qwen4_moe rc=0 fusion qwen4_moe: patched 40 {"fuse": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe", "fused": {"moe_router": 40, "decode_linears": 80, "qwen4_hc": [80, 40], "qwen4_gdn": 30, "qwen4_moe": 40}, "depth": 8192, "steps": 200, "mlx_env
+  host split qwen4_qsa rc=0 fusion qwen4_qsa: patched 10 {"fuse": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa", "fused": {"moe_router": 40, "decode_linears": 80, "qwen4_hc": [80, 40], "qwen4_gdn": 30, "qwen4_moe": 40, "qwen4_qsa": 10}, "depth": 8
+  host split qwen4_qsa rc=0 fusion qwen4_qsa: patched 10 {"fuse": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa", "fused": {"moe_router": 40, "decode_linears": 80, "qwen4_hc": [80, 40], "qwen4_gdn": 30, "qwen4_moe": 40, "qwen4_qsa": 10}, "depth": 8
+  host split qwen4_moe rc=0 fusion qwen4_moe: patched 40 {"fuse": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe", "fused": {"moe_router": 40, "decode_linears": 80, "qwen4_hc": [80, 40], "qwen4_gdn": 30, "qwen4_moe": 40}, "depth": 8192, "steps": 200, "mlx_env
+  fidelity rc=0 moe+qsa against moe: 512 of 512 steps bit-identical; KL mean 0.000000  same greedy token 100.00 %  max logit diff 0.000
+/Users/letsrtfm/miniforge3/etc/profile.d/conda.sh: line 38: 82570 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- base1 12-19 05:06 DSPARK_DRAFT= SGLANG_MLX_QWEN4_QSA_KERNELS=0
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  display asleep: yes; input idle 674306 s; GPU busy 0 %
+  base1: rc=0 [base1]     479 tok: 11.90 ms/step 84.0 tok/s (min 11.90 max 11.93) ttft cold 0.6268s repeat 0.0704s shas 1 [base1]    3799 tok: 13.14 ms/step 76.1 tok/s (min 13.08 max 14.16) ttft cold 4.2713s repeat 0.072s shas 1 [base1]    7583 tok: 13.21 ms/step 75.7 tok/s (min 13.20 max 14.15) ttft cold 5.0644s repeat 0.0759s shas 1 [base1]   30391 tok: 13.81 ms/step 72.4 tok/s (min 13.67 max 14.97) ttft cold
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 58: 86390 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- qsa1 12-19 05:08 DSPARK_DRAFT= SGLANG_MLX_QWEN4_QSA_KERNELS=1
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+  display asleep: yes; input idle 674430 s; GPU busy 0 %
+  qsa1: rc=0 [qsa1]     479 tok: 11.76 ms/step 85.0 tok/s (min 11.68 max 11.94) ttft cold 0.6444s repeat 0.07s shas 1 [qsa1]    3799 tok: 13.03 ms/step 76.8 tok/s (min 12.97 max 13.83) ttft cold 4.2979s repeat 0.0737s shas 1 [qsa1]    7583 tok: 13.12 ms/step 76.2 tok/s (min 13.11 max 13.93) ttft cold 5.4016s repeat 0.0754s shas 1 [qsa1]   30391 tok: 13.24 ms/step 75.5 tok/s (min 13.21 max 14.50) ttft cold 37.2
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 59: 87725 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- qsa2 12-19 05:10 DSPARK_DRAFT= SGLANG_MLX_QWEN4_QSA_KERNELS=1
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+  display asleep: yes; input idle 674560 s; GPU busy 0 %
+  qsa2: rc=0 [qsa2]     479 tok: 11.88 ms/step 84.2 tok/s (min 11.87 max 11.91) ttft cold 0.6267s repeat 0.0706s shas 1 [qsa2]    3799 tok: 13.03 ms/step 76.7 tok/s (min 12.96 max 13.79) ttft cold 4.2652s repeat 0.0734s shas 1 [qsa2]    7583 tok: 13.07 ms/step 76.5 tok/s (min 13.06 max 14.05) ttft cold 5.1313s repeat 0.0761s shas 1 [qsa2]   30391 tok: 13.25 ms/step 75.5 tok/s (min 13.25 max 14.28) ttft cold 33
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 60: 89100 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- base2 12-19 05:12 DSPARK_DRAFT= SGLANG_MLX_QWEN4_QSA_KERNELS=0
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  display asleep: yes; input idle 674682 s; GPU busy 0 %
+  base2: rc=0 [base2]     479 tok: 11.91 ms/step 83.9 tok/s (min 11.89 max 11.94) ttft cold 0.6275s repeat 0.0695s shas 1 [base2]    3799 tok: 13.12 ms/step 76.2 tok/s (min 13.05 max 13.98) ttft cold 4.2627s repeat 0.0717s shas 1 [base2]    7583 tok: 13.19 ms/step 75.8 tok/s (min 13.10 max 13.71) ttft cold 5.0941s repeat 0.075s shas 1 [base2]   30391 tok: 13.88 ms/step 72.1 tok/s (min 13.78 max 15.02) ttft cold
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 61: 90403 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- mtp-base1 12-19 05:14 SGLANG_MLX_QWEN4_QSA_KERNELS=0
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  display asleep: yes; input idle 674807 s; GPU busy 0 %
+  mtp-base1: rc=0 [mtp-base1]     479 tok: 9.40 ms/step 106.4 tok/s (min 9.37 max 9.50) ttft cold 0.6695s repeat 0.0697s shas 1 [mtp-base1]    3799 tok: 10.28 ms/step 97.2 tok/s (min 10.25 max 10.44) ttft cold 4.7636s repeat 0.0755s shas 1 [mtp-base1]    7583 tok: 11.60 ms/step 86.2 tok/s (min 11.55 max 11.64) ttft cold 5.7755s repeat 0.0807s shas 1 [mtp-base1]   30391 tok: 11.32 ms/step 88.4 tok/s (min 11.30 max 1
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 62: 91731 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- mtp-qsa1 12-19 05:16 SGLANG_MLX_QWEN4_QSA_KERNELS=1
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+  display asleep: yes; input idle 674932 s; GPU busy 0 %
+  mtp-qsa1: rc=0 [mtp-qsa1]     479 tok: 9.08 ms/step 110.1 tok/s (min 9.08 max 9.23) ttft cold 0.6645s repeat 0.0683s shas 1 [mtp-qsa1]    3799 tok: 10.04 ms/step 99.6 tok/s (min 10.00 max 10.12) ttft cold 4.6299s repeat 0.0743s shas 1 [mtp-qsa1]    7583 tok: 11.31 ms/step 88.5 tok/s (min 11.27 max 11.52) ttft cold 5.6181s repeat 0.0801s shas 1 [mtp-qsa1]   30391 tok: 11.53 ms/step 86.7 tok/s (min 11.45 max 12.00
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 63: 93070 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- mtp-qsa2 12-19 05:18 SGLANG_MLX_QWEN4_QSA_KERNELS=1
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+  display asleep: yes; input idle 675051 s; GPU busy 0 %
+  mtp-qsa2: rc=0 [mtp-qsa2]     479 tok: 9.33 ms/step 107.2 tok/s (min 9.33 max 9.48) ttft cold 0.6636s repeat 0.0695s shas 1 [mtp-qsa2]    3799 tok: 10.28 ms/step 97.3 tok/s (min 10.23 max 10.33) ttft cold 4.6413s repeat 0.0751s shas 1 [mtp-qsa2]    7583 tok: 11.53 ms/step 86.7 tok/s (min 11.48 max 11.59) ttft cold 5.6442s repeat 0.0805s shas 1 [mtp-qsa2]   30391 tok: 11.52 ms/step 86.8 tok/s (min 11.43 max 11.69
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 64: 94321 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+--- mtp-base2 12-19 05:20 SGLANG_MLX_QWEN4_QSA_KERNELS=0
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  display asleep: yes; input idle 675171 s; GPU busy 0 %
+  mtp-base2: rc=0 [mtp-base2]     479 tok: 9.35 ms/step 107.0 tok/s (min 9.34 max 9.48) ttft cold 0.6647s repeat 0.0694s shas 1 [mtp-base2]    3799 tok: 10.10 ms/step 99.0 tok/s (min 10.00 max 10.31) ttft cold 4.6708s repeat 0.0741s shas 1 [mtp-base2]    7583 tok: 11.59 ms/step 86.3 tok/s (min 11.54 max 11.64) ttft cold 5.523s repeat 0.0802s shas 1 [mtp-base2]   30391 tok: 11.59 ms/step 86.3 tok/s (min 11.53 max 11
+  failures: 0, tracebacks: 0
+benchmarks/perf/2026-12-19/qwen4-qsa-decode/run.sh: line 65: 95641 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+| depth | base1 ms / tok/s | qsa1 ms / tok/s | qsa2 ms / tok/s | base2 ms / tok/s | delta vs first | same text |
+|---|---|---|---|---|---|---|
+| 479 | 11.90 / 84.0 | 11.76 / 85.0 | 11.88 / 84.2 | 11.91 / 83.9 | +1.2%, +0.2%, -0.1% | yes, yes, yes |
+| 3799 | 13.14 / 76.1 | 13.03 / 76.8 | 13.03 / 76.7 | 13.12 / 76.2 | +0.9%, +0.9%, +0.2% | yes, yes, yes |
+| 7583 | 13.21 / 75.7 | 13.12 / 76.2 | 13.07 / 76.5 | 13.19 / 75.8 | +0.7%, +1.0%, +0.2% | yes, yes, yes |
+| 30391 | 13.81 / 72.4 | 13.24 / 75.5 | 13.25 / 75.5 | 13.88 / 72.1 | +4.3%, +4.2%, -0.5% | yes, yes, yes |
+| depth | mtp-base1 ms / tok/s | mtp-qsa1 ms / tok/s | mtp-qsa2 ms / tok/s | mtp-base2 ms / tok/s | delta vs first | same text |
+|---|---|---|---|---|---|---|
+| 479 | 9.40 / 106.4 | 9.08 / 110.1 | 9.33 / 107.2 | 9.35 / 107.0 | +3.5%, +0.7%, +0.5% | yes, yes, yes |
+| 3799 | 10.28 / 97.2 | 10.04 / 99.6 | 10.28 / 97.3 | 10.10 / 99.0 | +2.5%, +0.1%, +1.8% | yes, yes, yes |
+| 7583 | 11.60 / 86.2 | 11.31 / 88.5 | 11.53 / 86.7 | 11.59 / 86.3 | +2.6%, +0.6%, +0.1% | yes, yes, yes |
+| 30391 | 11.32 / 88.4 | 11.53 / 86.7 | 11.52 / 86.8 | 11.59 / 86.3 | -1.9%, -1.7%, -2.3% | yes, yes, yes |
+QSA-DONE 12-19 05:22
+# 2026-12-19 05:22 qwen4 preset with patch 091: mix, gates
+  MLX fused MoE router enabled: patched 40 blocks
+  MLX fused Qwen4 step enabled: patched 80 gated residuals and 40 decoder layers; hyper-connection reads in two launches on decode rows
+  MLX grouped decode linears enabled: hooked 80 modules
+  MLX Qwen4 GatedDeltaNet decode kernel enabled: patched 30 layers
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP adaptive draft count: 0 to 3 per step (Qwen4 step costs)
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+== mix rc=0
+mix-091 greedy prose 74.57
+mix-091 greedy code 89.69
+mix-091 defaults prose 74.28
+mix-091 defaults code 87.37
+/Users/letsrtfm/AI/m4-sglang-inference/benchmarks/perf/2026-12-19/qwen4-qsa-decode/gates.sh: line 13: 96905 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+  validate       rc=0    5s  --- 3/3 passed in 3.8s ---
+  thinking       rc=0    2s  THINKING VERIFIED
+  codegen        rc=0    3s  VERDICT: STRONG
+  defaults       rc=0    1s  VERDICT: STRONG
+  sessions       rc=0   47s  VERDICT: STRONG (4 conversations, worst follow-up 4.16 s, opening 22.85 s, code words ok)
+  vision         rc=0    1s  VERDICT: STRONG
+  tool_edit      rc=0    9s  VERDICT: STRONG
+  penalties      rc=0    3s  RESULT PASS
+  interleaved    rc=0   42s   "code_words_ok": true
+  failures: 0, tracebacks: 0
+GATES-DONE 05:25
+== mix plain rc=0
+mix-plain-091 greedy prose 84.49
+mix-plain-091 greedy code 85.68
+mix-plain-091 defaults prose 84.76
+mix-plain-091 defaults code 84.51
+ALL-DONE 12-19 05:26

@@ -589,6 +589,10 @@ apply_preset() {
                 # 030's block, 2,321 to 1,561 primitives a step, 0.4 ms a token served without
                 # the draft (+2.6 to 3.5 %).
                 export SGLANG_MLX_QWEN4_MOE_KERNELS="${SGLANG_MLX_QWEN4_MOE_KERNELS:-1}"
+                # Patch 091: a decode row's sparse attention past the indexer's budget in four
+                # kernels (scores, top-k, in-place two-pass SDPA); bit-identical to mlx-lm, served
+                # without the draft 0.4 to 0.8 ms a token faster from 4K to 30K (+3 to 6 %).
+                export SGLANG_MLX_QWEN4_QSA_KERNELS="${SGLANG_MLX_QWEN4_QSA_KERNELS:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER

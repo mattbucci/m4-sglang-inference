@@ -1,0 +1,172 @@
+{
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "vlm": false,
+  "layers": 40,
+  "mlx": "0.32.4",
+  "steps": 96,
+  "warmup": 16,
+  "chunk": 2048,
+  "cache_limit_gb": 4.0,
+  "load_s": 8.5,
+  "fused": {
+    "moe_router": 40,
+    "decode_linears": 80,
+    "qwen4_hc": [
+      80,
+      40
+    ],
+    "qwen4_gdn": 30,
+    "qwen4_moe": 40,
+    "qwen4_qsa": 10
+  },
+  "depths": [
+    {
+      "depth": 8192,
+      "prefill_s": 10.92,
+      "prefill_tok_s": 750.1,
+      "prefill_chunk_tok_s_first_last": [
+        643.0,
+        793.9
+      ],
+      "active_gb_after_prefill": 30.86,
+      "graph_primitives": {
+        "CustomKernel": 390,
+        "Reshape": 325,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Transpose": 90,
+        "AsType": 72,
+        "Slice": 63,
+        "Gather": 54,
+        "Split": 50,
+        "Flatten": 50,
+        "SliceUpdate": 50,
+        "RMSNorm": 44,
+        "Matmul": 40,
+        "Unflatten": 40,
+        "RoPE": 40,
+        "ExpandDims": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "AsStrided": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1671,
+      "sync": {
+        "median_ms": 16.363,
+        "p10_ms": 15.999,
+        "p90_ms": 16.583,
+        "tok_s": 61.11,
+        "build_median_ms": 2.413,
+        "eval_median_ms": 13.95
+      },
+      "pipelined": {
+        "median_ms": 12.668,
+        "p10_ms": 12.526,
+        "p90_ms": 12.744,
+        "tok_s": 78.94
+      },
+      "gpu_busy_pct_pipelined": 15,
+      "pipelined_while_sampled_ms": 12.747,
+      "trunk_only": {
+        "median_ms": 11.51,
+        "p10_ms": 11.271,
+        "p90_ms": 11.579,
+        "tok_s": 86.88
+      },
+      "head_cost_ms": 1.158,
+      "peak_gb": 34.87
+    },
+    {
+      "depth": 30000,
+      "prefill_s": 39.54,
+      "prefill_tok_s": 758.8,
+      "prefill_chunk_tok_s_first_last": [
+        847.8,
+        727.3
+      ],
+      "active_gb_after_prefill": 35.28,
+      "graph_primitives": {
+        "CustomKernel": 390,
+        "Reshape": 325,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Transpose": 90,
+        "AsType": 72,
+        "Slice": 63,
+        "Gather": 54,
+        "Split": 50,
+        "Flatten": 50,
+        "SliceUpdate": 50,
+        "RMSNorm": 44,
+        "Matmul": 40,
+        "Unflatten": 40,
+        "RoPE": 40,
+        "ExpandDims": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "AsStrided": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1671,
+      "sync": {
+        "median_ms": 16.474,
+        "p10_ms": 15.995,
+        "p90_ms": 16.723,
+        "tok_s": 60.7,
+        "build_median_ms": 2.426,
+        "eval_median_ms": 14.048
+      },
+      "pipelined": {
+        "median_ms": 12.792,
+        "p10_ms": 12.706,
+        "p90_ms": 12.884,
+        "tok_s": 78.17
+      },
+      "gpu_busy_pct_pipelined": 19,
+      "pipelined_while_sampled_ms": 12.8,
+      "trunk_only": {
+        "median_ms": 11.642,
+        "p10_ms": 11.417,
+        "p90_ms": 11.722,
+        "tok_s": 85.9
+      },
+      "head_cost_ms": 1.15,
+      "peak_gb": 38.65
+    }
+  ]
+}

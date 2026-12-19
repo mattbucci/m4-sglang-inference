@@ -1,0 +1,25 @@
+# 2026-12-19 05:49 qwen4 preset with patch 091: mix, gates
+  MLX fused MoE router enabled: patched 40 blocks
+  MLX fused Qwen4 step enabled: patched 80 gated residuals and 40 decoder layers; hyper-connection reads in two launches on decode rows
+  MLX grouped decode linears enabled: hooked 80 modules
+  MLX Qwen4 GatedDeltaNet decode kernel enabled: patched 30 layers
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks
+  MLX Qwen4 MTP adaptive draft count: 0 to 3 per step (Qwen4 step costs)
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+== mix rc=0
+mix-091 greedy prose 73.89
+mix-091 greedy code 89.83
+mix-091 defaults prose 75.18
+mix-091 defaults code 86.11
+  validate       rc=0    5s  --- 3/3 passed in 3.9s ---
+  thinking       rc=0    3s  THINKING VERIFIED
+  codegen        rc=0    2s  VERDICT: STRONG
+  defaults       rc=0    2s  VERDICT: STRONG
+  sessions       rc=0   44s  VERDICT: STRONG (4 conversations, worst follow-up 2.98 s, opening 22.43 s, code words ok)
+  vision         rc=0    2s  VERDICT: STRONG
+  tool_edit      rc=0    8s  VERDICT: STRONG
+  penalties      rc=0    4s  RESULT PASS
+  interleaved    rc=0   40s   "code_words_ok": true
+  failures: 0, tracebacks: 0
+GATES-DONE 05:52

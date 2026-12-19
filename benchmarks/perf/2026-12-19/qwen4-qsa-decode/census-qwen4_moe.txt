@@ -1,0 +1,19 @@
+fusion moe_router: patched 40
+fusion decode_linears: patched 80
+fusion qwen4_hc: patched [80, 40]
+fusion qwen4_gdn: patched 30
+fusion qwen4_moe: patched 40
+loaded mlx-community/Qwen4-35B-A3B-4bit in 6.4s vlm=False layers=40 active=29.95 GB
+
+== depth 8192: prefill 10.3s (792 tok/s) active 32.13 GB
+  sync       16.95 ms  (build 2.39 + eval 14.56)  59.0 tok/s
+  pipelined  13.26 ms  75.43 tok/s
+  trunk only 12.10 ms  (head 1.16 ms)
+  graph      2251 primitives/step   GPU busy 25% (step 13.25 ms while sampled)
+
+== depth 30000: prefill 38.6s (778 tok/s) active 35.04 GB
+  sync       16.88 ms  (build 2.55 + eval 14.33)  59.25 tok/s
+  pipelined  13.46 ms  74.3 tok/s
+  trunk only 12.29 ms  (head 1.17 ms)
+  graph      2251 primitives/step   GPU busy 47.0% (step 13.45 ms while sampled)
+wrote /Users/letsrtfm/AI/m4-sglang-inference/benchmarks/perf/2026-12-19/qwen4-qsa-decode/census-qwen4_moe.json
