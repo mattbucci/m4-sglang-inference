@@ -1,0 +1,354 @@
+From 46767a5a60f8bd1c5fafe3af8010358e78f09b5e Mon Sep 17 00:00:00 2001
+From: patch-replay <patch-replay@local>
+Date: Sat, 19 Dec 2026 21:44:02 -0800
+Subject: [PATCH] 096-mlx-qwen3-5-gdn-kernel
+
+---
+ python/sglang/srt/environ.py                  |   3 +
+ .../hardware_backend/mlx/gated_delta_front.py |  16 ++
+ .../srt/hardware_backend/mlx/model_runner.py  |   8 +
+ .../mlx/qwen3_5_gdn_kernel.py                 | 261 ++++++++++++++++++
+ 4 files changed, 288 insertions(+)
+ create mode 100644 python/sglang/srt/hardware_backend/mlx/qwen3_5_gdn_kernel.py
+
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 9a82758..ecf6bc0 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1288,6 +1288,9 @@ class Envs:
+     # state shift, depthwise conv, silu and q/k norms of a Qwen3.5/3.6 linear
+     # attention layer, ten small launches, become one.
+     SGLANG_MLX_FUSE_GDN_FRONT = EnvBool(False)
++    # With it, a decode row's whole GatedDeltaNet between its projections in one kernel
++    # (qwen3_5_gdn_kernel.py), bit-identical to the front's path.
++    SGLANG_MLX_QWEN3_5_GDN_KERNEL = EnvBool(False)
+     # Grouped quantized linears on a decode step (fused_linears.py): linears
+     # that share an input and a bit width run as one quantized matmul, bit-equal
+     # to the separate calls.
+diff --git a/python/sglang/srt/hardware_backend/mlx/gated_delta_front.py b/python/sglang/srt/hardware_backend/mlx/gated_delta_front.py
+index 7a21962..d498c40 100644
+--- a/python/sglang/srt/hardware_backend/mlx/gated_delta_front.py
++++ b/python/sglang/srt/hardware_backend/mlx/gated_delta_front.py
+@@ -32,10 +32,15 @@ import sys
+ 
+ import mlx.core as mx
+ 
++from sglang.srt.hardware_backend.mlx import qwen3_5_gdn_kernel
++
+ logger = logging.getLogger(__name__)
+ 
+ # One threadgroup per key head: the head width is the threadgroup width.
+ MAX_HEAD_DIM = 1024
++# SGLANG_MLX_QWEN3_5_GDN_KERNEL (patch 096), set by the runner: a decode row's whole mixer
++# between its projections in one kernel (qwen3_5_gdn_kernel.py).
++FULL_KERNEL = False
+ _FLOAT_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+ 
+ # Inputs are indexed directly, never through a typed pointer: MLX binds an
+@@ -174,6 +179,17 @@ def _call_decode_front(
+         return self._sglang_stock_call(
+             inputs, mask, cache, gdn_sink=gdn_sink, target_verify=target_verify
+         )
++    if FULL_KERNEL and state.dtype == mx.float32 and qwen3_5_gdn_kernel.eligible(self, mixed.dtype):
++        out = qwen3_5_gdn_kernel.gdn_decode(
++            self, mixed, z, b, a, conv_state, state, _conv_weight(self), rows
++        )
++        if out is not None:
++            y, cache[0], cache[1] = out
++            if hasattr(cache, "advance"):
++                cache.advance(1)
++                lang._qwen3_5_advance_left_padding_info(cache, 1)
++                lang._qwen3_5_advance_lengths_info(cache, 1)
++            return lang._target_verify_linear(self.out_proj, y, False)
+ 
+     cache[0], q, k, v = fused_front(
+         conv_state, mixed, _conv_weight(self), self.key_dim, self.head_k_dim
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 33456fa..597adf0 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1388,6 +1388,14 @@ class MlxModelRunner:
+             logger.info(
+                 f"MLX fused GatedDeltaNet front enabled: patched {n_patched} layers"
+             )
++            if envs.SGLANG_MLX_QWEN3_5_GDN_KERNEL.get():
++                from sglang.srt.hardware_backend.mlx import gated_delta_front
++
++                gated_delta_front.FULL_KERNEL = True
++                logger.info(
++                    "MLX Qwen3.5 GatedDeltaNet decode kernel enabled: the whole mixer "
++                    "between its projections in one launch"
++                )
+ 
+         # Optional: linears that share an input fold into one quantized matmul
+         # on a decode step (SGLANG_MLX_FUSE_DECODE_LINEARS=1, fused_linears.py).
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen3_5_gdn_kernel.py b/python/sglang/srt/hardware_backend/mlx/qwen3_5_gdn_kernel.py
+new file mode 100644
+index 0000000..aa3c272
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen3_5_gdn_kernel.py
+@@ -0,0 +1,261 @@
++"""Qwen3.5 / 3.6's GatedDeltaNet on a decode row in one kernel between its projections.
++
++With patch 031 a decode row through mlx-vlm's ``Qwen3_5GatedDeltaNet`` is its input
++projections, 031's front (conv state shift, depthwise conv, SiLU and the q / k norms in
++one launch), the gates (``compute_g`` and ``sigmoid(b)``, a compiled pair), mlx-vlm's
++delta-rule kernel and the gated RMSNorm (``mx.fast.rms_norm`` and a compiled float32
++SiLU gate), then the output projection. Here one kernel a value head does everything
++between the projections and writes the next conv window and recurrent state.
++
++Patch 089's kernel for Qwen4, with Qwen3.5's arithmetic:
++
++    the front        031's: the conv over float32 taps, the SiLU as ``acc / (1 + exp(-acc))``
++                     in float32, the q / k RMS norms over the head summed in channel order,
++                     each rounded once to the model dtype
++    the gates        mlx-vlm's ``compute_g`` and ``sigmoid(b)``, as 089 restates mlx-lm's
++    the delta rule   mlx-vlm's kernel, four elements a lane, as 089
++    the gated norm   ``rms_norm(y, w)`` as MLX rounds it, times ``silu(z)`` in float32
++
++so a decode row gives 031's output, conv window and state bit for bit
++(``test_qwen3_5_gdn_kernel_unit.py``). Decode rows of a batch (each request one row),
++no mask, live caches, key and value heads of 128.
++"""
++
++from __future__ import annotations
++
++import logging
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++# Simdgroups a value head: three take the conv parts, one the gates; all share the
++# value rows of the state.
++_TY = 16
++
++_HEADER = r"""
++template <typename U>
++inline U mlx_sigmoid(U x) {
++  U e = static_cast<U>(metal::precise::exp(metal::abs(x)));
++  U y = static_cast<U>(1) / (static_cast<U>(1) + e);
++  return (x < 0) ? y : (static_cast<U>(1) - y);
++}
++
++template <typename U>
++inline U mlx_log1p(U x) {
++  float xf = float(x);
++  float xp1 = 1.0f + xf;
++  float out = xp1 == 1.0f ? xf : xf * (metal::log(xp1) / (xp1 - 1.0f));
++  return static_cast<U>(out);
++}
++
++template <typename U>
++inline U mlx_softplus(U x) {
++  if (metal::isnan(x))
++    return metal::numeric_limits<U>::quiet_NaN();
++  constexpr U inf = metal::numeric_limits<U>::infinity();
++  U zero = static_cast<U>(0);
++  U hi = metal::max(x, zero);
++  U lo = metal::min(x, zero);
++  return (lo == -inf || hi == inf) ? hi : (hi + mlx_log1p(static_cast<U>(metal::exp(lo - hi))));
++}
++"""
++
++# grid (32, TY, B * HV), threadgroup (32, TY, 1): one value head of one row a threadgroup.
++# Simdgroups 0, 1, 2 run the front for this head's q, k and v channels (four a lane),
++# simdgroup 3 the gates; every simdgroup then owns DV / TY value rows of the state.
++_SOURCE = r"""
++  const uint z_idx = threadgroup_position_in_grid.z;
++  const uint row = z_idx / HV;
++  const uint hv = z_idx % HV;
++  const uint hk = hv / RATIO;
++  const uint lane = thread_position_in_threadgroup.x;
++  const uint ty = thread_position_in_threadgroup.y;
++  const uint sg = simdgroup_index_in_threadgroup;
++
++  constexpr uint STRIDE4 = DK / 4;
++  constexpr int NDV = DV / TY;
++  constexpr uint KD = (uint)(HK * DK);
++  constexpr uint VD = (uint)(HV * DV);
++  constexpr uint CD = 2u * KD + VD;
++  constexpr uint KEEP = (uint)K - 1u;
++
++  const device T* qkv_r = qkv + (size_t)row * CD;
++  const device T* cs_r = conv_state + (size_t)row * KEEP * CD;
++  device T* cso_r = conv_state_out + (size_t)row * KEEP * CD;
++
++  threadgroup float sq[DK];
++  threadgroup float sk[DK];
++  threadgroup float sv[DV];
++  threadgroup float sy[DV];
++  threadgroup float qsq[DK];
++  threadgroup float ksq[DK];
++  threadgroup float shr[4];
++
++  const size_t st_off = ((size_t)row * HV + hv) * DV * DK;
++  device const float4* si4 = reinterpret_cast<device const float4*>(recurrent_state + st_off) + lane;
++  device float4* so4 = reinterpret_cast<device float4*>(recurrent_state_out + st_off) + lane;
++  float4 st4[NDV];
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    st4[j] = si4[(size_t)dv * STRIDE4];
++  }
++
++  // Patch 031's front: float32 conv over float32 taps, SiLU in float32.
++  uint part = sg;
++  float o4[4];
++  for (int i = 0; sg < 3u && i < 4; ++i) {
++    uint d = 4u * lane + i;
++    uint c = part == 0u ? hk * DK + d : (part == 1u ? KD + hk * DK + d : 2u * KD + hv * DV + d);
++    float acc = 0.0f;
++    for (uint j = 0; j < KEEP; ++j) {
++      T s = cs_r[(size_t)j * CD + c];
++      acc += float(s) * conv_w[(size_t)j * CD + c];
++    }
++    T xv = qkv_r[c];
++    acc += float(xv) * conv_w[(size_t)KEEP * CD + c];
++    float o = acc / (1.0f + exp(-acc));
++    o4[i] = o;
++    if (part == 2u) sv[d] = float(static_cast<T>(o));
++    else if (part == 0u) qsq[d] = o * o;
++    else ksq[d] = o * o;
++    // Each q / k channel belongs to RATIO value heads: the first of them writes its window.
++    if (part == 2u || (hv % RATIO) == 0u) {
++      for (uint j = 1; j < KEEP; ++j) cso_r[(size_t)(j - 1) * CD + c] = cs_r[(size_t)j * CD + c];
++      cso_r[(size_t)(KEEP - 1) * CD + c] = xv;
++    }
++  }
++
++  if (sg == 3u && lane == 0u) {
++    // mlx-vlm compute_g and sigmoid(b).
++    T av = alpha[row * HV + hv] + dt_bias[hv];
++    T sp = mlx_softplus(av);
++    shr[2] = metal::precise::exp(-metal::precise::exp(float(A_log[hv])) * float(sp));
++    shr[3] = float(mlx_sigmoid(beta[row * HV + hv]));
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (part < 2u) {
++    // 031's q / k RMS norm: the head's squares summed in channel order, then 1 / DK or DK^-0.5.
++    float ss = 0.0f;
++    for (uint i = 0; i < DK; ++i) ss += (part == 0u ? qsq[i] : ksq[i]);
++    float inv = rsqrt(ss / float(DK) + 1e-6f);
++    for (int i = 0; i < 4; ++i) {
++      float r = o4[i] * inv;
++      if (part == 0u) sq[4u * lane + i] = float(static_cast<T>(r / float(DK)));
++      else sk[4u * lane + i] = float(static_cast<T>(r * rsqrt(float(DK))));
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float4 qv = reinterpret_cast<threadgroup float4*>(sq)[lane];
++  float4 kv_vec = reinterpret_cast<threadgroup float4*>(sk)[lane];
++
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    float4 s4 = st4[j] * shr[2];
++    float kv = 0.0f;
++    kv += s4.x * kv_vec.x;
++    kv += s4.y * kv_vec.y;
++    kv += s4.z * kv_vec.z;
++    kv += s4.w * kv_vec.w;
++    kv = simd_sum(kv);
++    float delta = (sv[dv] - kv) * shr[3];
++    s4.x = s4.x + kv_vec.x * delta;
++    s4.y = s4.y + kv_vec.y * delta;
++    s4.z = s4.z + kv_vec.z * delta;
++    s4.w = s4.w + kv_vec.w * delta;
++    float out = 0.0f;
++    out += s4.x * qv.x;
++    out += s4.y * qv.y;
++    out += s4.z * qv.z;
++    out += s4.w * qv.w;
++    out = simd_sum(out);
++    if (lane == 0u) sy[dv] = float(static_cast<T>(out));
++    so4[(size_t)dv * STRIDE4] = s4;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (sg == 0u) {
++    // mlx-vlm Qwen3_5RMSNormGated: rms_norm(y, w), then times silu(z) in float32.
++    float po = 0.0f;
++    uint base = 4u * lane;
++    float xs[4];
++    for (int i = 0; i < 4; ++i) {
++      xs[i] = sy[base + i];
++      po += xs[i] * xs[i];
++    }
++    po = simd_sum(po);
++    float inv = metal::precise::rsqrt(po / (float)DV + norm_eps);
++    size_t zo = (size_t)row * VD + hv * DV;
++    for (int i = 0; i < 4; ++i) {
++      uint d = base + i;
++      T normalized = static_cast<T>(xs[i] * inv);
++      normalized = norm_weight[d] * normalized;
++      float zf = float(z[zo + d]);
++      float gate = zf * mlx_sigmoid<float>(zf);
++      output[zo + d] = static_cast<T>(gate * float(normalized));
++    }
++  }
++"""
++
++_kernel_cache: dict = {}
++
++
++def _kernel():
++    if "k" not in _kernel_cache:
++        _kernel_cache["k"] = mx.fast.metal_kernel(
++            name="sglang_qwen3_5_gdn_decode",
++            input_names=["qkv", "z", "beta", "alpha", "conv_state", "conv_w", "A_log", "dt_bias",
++                         "recurrent_state", "norm_weight", "norm_eps"],
++            output_names=["output", "conv_state_out", "recurrent_state_out"],
++            header=_HEADER,
++            source=_SOURCE,
++        )
++    return _kernel_cache["k"]
++
++
++_failed: set = set()
++_validated: set = set()
++
++
++def eligible(m, dtype) -> bool:
++    """The module's shapes and dtypes are the kernel's."""
++    return (
++        dtype not in _failed and dtype in (mx.bfloat16, mx.float16)
++        and m.head_k_dim == 128 and m.head_v_dim == 128
++        and m.num_v_heads % m.num_k_heads == 0
++        and m.conv_kernel_size >= 2
++        and m.conv1d.weight.shape == (m.conv_dim, m.conv_kernel_size, 1)
++        and "bias" not in m.conv1d
++        and m.norm.weight.dtype == dtype and m.A_log.dtype == dtype and m.dt_bias.dtype == dtype
++    )
++
++
++def gdn_decode(m, mixed, z, b, a, conv_state, state, conv_w, rows: int):
++    """``(y [rows, 1, value_dim], conv window, state)`` for one decode row a request, from the
++    input projections, or None when the kernel fails (the caller takes 031's path)."""
++    hk, hv, dk, dv, k = m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim, m.conv_kernel_size
++    cd, vd = m.conv_dim, hv * dv
++    dtype = mixed.dtype
++    eps = m.__dict__.get("_sglang_norm_eps")
++    if eps is None:
++        eps = mx.array(m.norm.eps, mx.float32)
++        object.__setattr__(m, "_sglang_norm_eps", eps)
++    try:
++        y, conv, new_state = _kernel()(
++            inputs=[mixed, z, b, a, conv_state, conv_w, m.A_log, m.dt_bias, state, m.norm.weight, eps],
++            template=[("T", dtype), ("HK", hk), ("HV", hv), ("DK", dk), ("DV", dv), ("K", k), ("TY", _TY),
++                      ("RATIO", hv // hk)],
++            grid=(32, _TY, rows * hv), threadgroup=(32, _TY, 1),
++            output_shapes=[(rows, 1, vd), (rows, k - 1, cd), state.shape],
++            output_dtypes=[dtype, dtype, mx.float32],
++        )
++        if dtype not in _validated:
++            # A Metal compile error surfaces at evaluation: meet it here, not in a step.
++            mx.eval(y, conv, new_state)
++            _validated.add(dtype)
++    except Exception:
++        _failed.add(dtype)
++        logger.warning("Qwen3.5 GatedDeltaNet decode kernel failed; using patch 031's path", exc_info=True)
++        return None
++    return y, conv, new_state
+-- 
+2.48.1
+
