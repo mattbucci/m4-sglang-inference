@@ -16,6 +16,8 @@ no server, no download.
      drafts are kept, nothing is replayed.
   5. Steps shared with another request, then drafting again.
   6. Requests keep their own head state.
+  7. Lazy drafts (patch 093): the same proposals as an array; decode returns the
+     ordinary loop's tokens, a drafted stop token is cut when read.
 
   python scripts/eval/test_qwen_mtp_draft_unit.py   (sglang-100 env)
 """
@@ -86,6 +88,95 @@ def decode(r, rid, ids, steps=STEPS):
         _, toks = lt.step(r, [rid])
         out.append(toks[0])
     return out, r._lookup_state.get(rid)
+
+
+def lazy_drafts(r, ids, ref):
+    """SGLANG_MLX_LAZY_DRAFTS: proposals stay on the GPU until finalize."""
+    admit(r, "z", ids)
+    eager = r._dspark_ctx["z"]
+    twin = qm.QwenMtpContext(r._dspark)
+    twin.commit(mx.concatenate(eager.held, axis=1), 0)
+    stream = ids + [ref[0]]
+    want = eager.propose_stream(stream, 3)
+    got = twin.propose_lazy(stream, 3)
+    check("lazy proposals are the eager ones", got.tolist()[0] == want and got.dtype == mx.int32
+          and (twin.position, twin.guessed) == (eager.position, eager.guessed), (got.tolist(), want))
+    for ctx in (eager, twin):
+        ctx.commit(mx.zeros((1, 2, TEXT["hidden_size"])), len(ids))
+    want = eager.propose_stream(stream + [5, 6], 2)
+    got = twin.propose_lazy(stream + [5, 6], 2)
+    check("the next lazy proposal drops last round's guesses as the eager one does",
+          got.tolist()[0] == want and (twin.position, twin.guessed) == (eager.position, eager.guessed))
+    check("a stream past the committed position gets no lazy proposal", twin.propose_lazy(stream + [1], 3) is None)
+    lt.drop(r, "z")
+
+    r._lazy_drafts = True
+    try:
+        out, state = decode(r, "l", ids)
+        check("lazy drafts: decode returns the ordinary loop's greedy tokens", out == ref, (out, ref))
+        check("lazy drafts: drafting forwards ran", state is not None and state.draft_forward_ct > 0,
+              None if state is None else state.summary())
+        lt.drop(r, "l")
+
+        n_prompt = len(ids)
+
+        def oracle(pattern, stop=None):
+            calls = [0]
+
+            def propose_lazy(self, stream, count):
+                plan = pattern[calls[0] % len(pattern)]
+                calls[0] += 1
+                k = len(stream) - n_prompt
+                draft = list(ref[k : k + count])
+                if isinstance(plan, int) and plan < len(draft):
+                    draft[plan:] = [(t + 1) % 200 for t in draft[plan:]]
+                return mx.array([draft], dtype=mx.int32) if draft else None
+
+            return mock.patch.object(qm.QwenMtpContext, "propose_lazy", propose_lazy)
+
+        for pattern in ([None], [2, None, 0], [0], [3, 1]):
+            with oracle(pattern):
+                out, state = decode(r, "o", ids)
+            check(f"lazy pattern {pattern}: tokens are the ordinary loop's", out == ref, (out, ref))
+            if pattern != [0]:
+                check(f"lazy pattern {pattern}: drafts are kept", state.correct_draft_ct > 0, state.summary())
+            check(f"lazy pattern {pattern}: nothing is replayed", state.replay_row_ct == 0, state.summary())
+            lt.drop(r, "o")
+
+        # A lazy draft is cut at a stop token when it is read, as clip cuts a host draft.
+        stop_at = ref[9]
+        first = ref.index(stop_at)
+        lt.admit(r, "s", ids, stop=[stop_at])
+        r._dspark_commit("s", 0)
+        out = [r._req_token_ids["s"][-1]]
+        with oracle([None]):
+            for _ in range(first):
+                _, toks = lt.step(r, ["s"])
+                out.append(toks[0])
+        state = r._lookup_state.get("s")
+        check("lazy drafts: no token past a drafted stop token enters the stream",
+              out == ref[: first + 1] and len(state.stream) <= n_prompt + first + 1,
+              f"stop token at output {first}, stream holds {len(state.stream) - n_prompt} outputs")
+        lt.drop(r, "s")
+
+        # Penalties read the drafts on the host: such a request proposes eagerly.
+        from sglang.srt.hardware_backend.mlx.sampling import draft_penalty
+
+        calls = []
+        admit(r, "p", ids)
+        spec = draft_penalty(output_ids=[ref[0]], frequency=0.0, presence=0.5, repetition=1.0, min_new_tokens=0)
+        vocab = TEXT["vocab_size"]
+        r._req_penalties = {}
+        r.set_request_penalties({"p": (mx.zeros((vocab,)), None, spec)})
+        with mock.patch.object(qm.QwenMtpContext, "propose_lazy", lambda *a: calls.append(1)):
+            lt.step(r, ["p"])
+        state = r._lookup_state.get("p")
+        check("a penalized request proposes on the host", not calls and state is not None and state.draft_forward_ct == 1,
+              (calls, None if state is None else state.summary()))
+        r.set_request_penalties({"p": None})
+        lt.drop(r, "p")
+    finally:
+        r._lazy_drafts = False
 
 
 def main():
@@ -191,6 +282,9 @@ def main():
           and r._dspark_ctx["p"].fed != r._dspark_ctx["q"].fed)
     lt.drop(r, "p")
     lt.drop(r, "q")
+
+    print("7. lazy drafts (patch 093)")
+    lazy_drafts(r, ids, ref)
 
     print(f"\n{'ALL PASS' if not tiny.FAILS else 'FAILED: ' + ', '.join(tiny.FAILS)}")
     sys.exit(1 if tiny.FAILS else 0)

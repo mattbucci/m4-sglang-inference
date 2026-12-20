@@ -1,0 +1,137 @@
+{
+ "model": "mlx-community/Qwen4-35B-A3B-4bit",
+ "fusions": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa",
+ "mlx": "0.32.4",
+ "depths": [
+  {
+   "depth": 1024,
+   "plain": {
+    "pipelined_ms": 11.985,
+    "sync_ms": 15.408,
+    "build_ms": 2.261
+   },
+   "parts": {
+    "head_layer_ms": 0.609,
+    "pick_ms": 1.161,
+    "lm_head_argmax_ms": 1.126,
+    "lm_head_32k_argmax_ms": 0.162
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.526,
+     "verify_ms": 21.642,
+     "cycle_ms": 24.182
+    },
+    "k1-lazy": {
+     "propose_ms": 0.165,
+     "verify_ms": 23.484,
+     "cycle_ms": 23.639
+    },
+    "k1-overlap": {
+     "propose_ms": 0.416,
+     "verify_ms": 19.352,
+     "cycle_ms": 19.818
+    },
+    "k2": {
+     "propose_ms": 4.856,
+     "verify_ms": 25.328,
+     "cycle_ms": 30.186
+    },
+    "k2-lazy": {
+     "propose_ms": 0.266,
+     "verify_ms": 29.206,
+     "cycle_ms": 29.469
+    },
+    "k2-overlap": {
+     "propose_ms": 0.935,
+     "verify_ms": 24.644,
+     "cycle_ms": 25.575
+    },
+    "k3": {
+     "propose_ms": 7.139,
+     "verify_ms": 29.226,
+     "cycle_ms": 36.35
+    },
+    "k3-lazy": {
+     "propose_ms": 0.364,
+     "verify_ms": 34.958,
+     "cycle_ms": 35.312
+    },
+    "k3-overlap": {
+     "propose_ms": 1.525,
+     "verify_ms": 30.343,
+     "cycle_ms": 31.814
+    }
+   }
+  },
+  {
+   "depth": 8192,
+   "plain": {
+    "pipelined_ms": 12.719,
+    "sync_ms": 16.701,
+    "build_ms": 2.68
+   },
+   "parts": {
+    "head_layer_ms": 0.559,
+    "pick_ms": 1.146,
+    "lm_head_argmax_ms": 1.118,
+    "lm_head_32k_argmax_ms": 0.162
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.523,
+     "verify_ms": 24.609,
+     "cycle_ms": 27.122
+    },
+    "k1-lazy": {
+     "propose_ms": 0.194,
+     "verify_ms": 26.534,
+     "cycle_ms": 26.713
+    },
+    "k1-overlap": {
+     "propose_ms": 0.418,
+     "verify_ms": 21.772,
+     "cycle_ms": 22.2
+    },
+    "k2": {
+     "propose_ms": 4.801,
+     "verify_ms": 28.128,
+     "cycle_ms": 32.93
+    },
+    "k2-lazy": {
+     "propose_ms": 0.304,
+     "verify_ms": 31.388,
+     "cycle_ms": 31.7
+    },
+    "k2-overlap": {
+     "propose_ms": 0.836,
+     "verify_ms": 26.954,
+     "cycle_ms": 27.793
+    },
+    "k3": {
+     "propose_ms": 7.249,
+     "verify_ms": 32.228,
+     "cycle_ms": 39.484
+    },
+    "k3-lazy": {
+     "propose_ms": 0.398,
+     "verify_ms": 37.71,
+     "cycle_ms": 38.106
+    },
+    "k3-overlap": {
+     "propose_ms": 1.463,
+     "verify_ms": 32.043,
+     "cycle_ms": 33.596
+    }
+   }
+  }
+ ],
+ "fused": {
+  "moe_router": "40",
+  "decode_linears": "80",
+  "qwen4_hc": "[80, 40]",
+  "qwen4_gdn": "30",
+  "qwen4_moe": "40",
+  "qwen4_qsa": "10"
+ }
+}

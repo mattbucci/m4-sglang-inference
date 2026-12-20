@@ -597,6 +597,10 @@ apply_preset() {
                 # chained on the ordinary path and feeds the head (+1.6 % on the six-prompt mix,
                 # +2.5 % prose; omp turns unchanged). Inert without a drafter.
                 export SGLANG_MLX_LOOKUP_CHAIN="${SGLANG_MLX_LOOKUP_CHAIN:-1}"
+                # Patch 093: the MTP head's drafts stay on the GPU, which runs them while the host
+                # builds the verify forward (same text; +4 to 6 % decode_ab, +4 % omp turns, +6 %
+                # on the six-prompt mix). Inert without a drafter.
+                export SGLANG_MLX_LAZY_DRAFTS="${SGLANG_MLX_LAZY_DRAFTS:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER
