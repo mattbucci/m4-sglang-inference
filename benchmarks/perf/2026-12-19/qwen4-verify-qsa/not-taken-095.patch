@@ -1,0 +1,222 @@
+From 81e458de933eadb09815b39f8c1825c7ecdcfe0b Mon Sep 17 00:00:00 2001
+From: patch-replay <patch-replay@local>
+Date: Sat, 19 Dec 2026 19:53:56 -0800
+Subject: [PATCH] 095-mlx-qwen4-verify-qsa
+
+---
+ python/sglang/srt/environ.py                  |   3 +
+ .../srt/hardware_backend/mlx/model_runner.py  |  12 +-
+ .../hardware_backend/mlx/qwen4_qsa_kernels.py | 106 ++++++++++++++----
+ 3 files changed, 99 insertions(+), 22 deletions(-)
+
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 9a82758..06dbbfd 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1322,6 +1322,9 @@ class Envs:
+     # A verify forward's rows take Qwen4's GatedDeltaNet and hyper-connection decode kernels
+     # (with SGLANG_MLX_QWEN4_GDN_KERNEL / SGLANG_MLX_QWEN4_HC_KERNELS).
+     SGLANG_MLX_QWEN4_VERIFY_KERNELS = EnvBool(False)
++    # With it, verify rows past the sparse-attention budget select and attend a row at a time
++    # through the decode kernels (with SGLANG_MLX_QWEN4_QSA_KERNELS).
++    SGLANG_MLX_QWEN4_VERIFY_QSA = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 33456fa..1d9beed 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1451,17 +1451,25 @@ class MlxModelRunner:
+         # Optional: a verify forward's rows through the GatedDeltaNet and hyper-connection
+         # kernels above (SGLANG_MLX_QWEN4_VERIFY_KERNELS=1, patch 094).
+         if envs.SGLANG_MLX_QWEN4_VERIFY_KERNELS.get():
+-            from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels, qwen4_hc_kernels
++            from sglang.srt.hardware_backend.mlx import (
++                qwen4_gdn_kernels,
++                qwen4_hc_kernels,
++                qwen4_qsa_kernels,
++            )
+ 
+             qwen4_gdn_kernels.VERIFY_ROWS = envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get()
+             qwen4_hc_kernels.VERIFY_ROWS = (
+                 envs.SGLANG_MLX_FUSE_QWEN4_STEP.get() and envs.SGLANG_MLX_QWEN4_HC_KERNELS.get()
+             )
++            qwen4_qsa_kernels.VERIFY_ROWS = (
++                envs.SGLANG_MLX_QWEN4_QSA_KERNELS.get() and envs.SGLANG_MLX_QWEN4_VERIFY_QSA.get()
++            )
+             logger.info(
+                 "MLX Qwen4 verify rows through the decode kernels: GatedDeltaNet %s, "
+-                "hyper-connections %s",
++                "hyper-connections %s, sparse-attention selection %s",
+                 qwen4_gdn_kernels.VERIFY_ROWS,
+                 qwen4_hc_kernels.VERIFY_ROWS,
++                qwen4_qsa_kernels.VERIFY_ROWS,
+             )
+ 
+         # Optional: Qwen4's sparse-attention selection on a decode row in three kernels
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
+index a149c40..7fddfc3 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
+@@ -28,8 +28,13 @@ attention over it are the stock forward's, bit for bit
+ MLX's SDPA and keeps the in-place attention only if the two agree bit for bit; with
+ ``MLX_SDPA_BLOCKS`` set (which changes MLX's block count) it gathers.
+ 
+-Decode rows only: batch one, one row, no left padding, text positions; anything else
+-takes mlx-lm's path. The ideas follow
++Decode rows: batch one, one row, no left padding, text positions. With ``VERIFY_ROWS``
++(patch 095) a verify forward's rows past the budget take the selection kernels one row at
++a time, each at its own length, as the decode row at that position selects; mlx-lm's
++several-row selection scores every row against all blocks, masks the ones past each row
++and sorts each row, some seventy launches a layer. Each row then attends as a decode row
++does, where mlx-lm's fused several-row kernel, built for prefill, costs a two-row verify
++forward about 1 ms at 8K to 30K. Anything else takes mlx-lm's path. The ideas follow
+ Rapid-MLX 1.1.9's fused QSA decode (``rapid_mlx/kernels/qwen4_fused_qsa_decode.py``,
+ Apache-2.0), which keeps its own index cache and rounds the scores; this keeps
+ mlx-lm's cache and arithmetic.
+@@ -43,9 +48,15 @@ import os
+ 
+ import mlx.core as mx
+ 
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import in_verify_rows
++
+ logger = logging.getLogger(__name__)
+ 
+ _SELECT_THREADS = 1024
++# SGLANG_MLX_QWEN4_VERIFY_QSA (patch 095), set by the runner: a verify forward of up to
++# VERIFY_MAX_ROWS rows selects and attends a row at a time through the decode kernels.
++VERIFY_ROWS = False
++VERIFY_MAX_ROWS = 8
+ 
+ _SCORES_SOURCE = r"""
+   // One simdgroup a tile of 8 key blocks; the MMA rows are the query heads (padded to 8).
+@@ -346,6 +357,18 @@ def _decode_row(idx, x, cache, positions) -> bool:
+     )
+ 
+ 
++def _verify_rows(idx, x, cache, positions) -> bool:
++    """A verify forward's rows, every one past the budget, on a cache the kernels read."""
++    if not (VERIFY_ROWS and in_verify_rows()) or idx.training or positions is not None or cache is None:
++        return False
++    if x.ndim != 3 or x.shape[0] != 1 or not 1 < x.shape[1] <= VERIFY_MAX_ROWS:
++        return False
++    if getattr(cache, "left_padding", None) is not None or not isinstance(cache.offset, int):
++        return False
++    first = cache.offset + 1
++    return first > idx.token_budget and _selectable(idx, cache.values, first)
++
++
+ def _selectable(idx, values, kv_len: int) -> bool:
+     k = idx.block_topk
+     return (
+@@ -415,7 +438,13 @@ def indexed_sdpa(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, v
+     return out.reshape(1, h, 1, d)
+ 
+ 
++# A measurement knob: False leaves a verify forward's selection to mlx-lm.
++VERIFY_SELECT = True
++
++
+ def _indexer_call(self, x, cache=None, positions=None):
++    if VERIFY_SELECT and _verify_rows(self, x, cache, positions):
++        return _indexer_rows(self, x, cache)
+     if not _decode_row(self, x, cache, positions):
+         return self._sglang_qsa_base_call(x, cache, positions)
+     from mlx_lm.models.qwen4_exp.layers import _rope
+@@ -442,6 +471,29 @@ def _indexer_call(self, x, cache=None, positions=None):
+         return self._sglang_qsa_select_stock(q, cache, kv_len)
+ 
+ 
++def _indexer_rows(self, x, cache):
++    """mlx-lm's ``QSAIndexer`` for a verify forward's rows: the cache update and queries as
++    mlx-lm prepares them, then each row's selection at its own length."""
++    from mlx_lm.models.qwen4_exp.layers import _rope
++
++    rows = x.shape[1]
++    qk = self.index_qk_proj(x)
++    split = self.n_heads * self.head_dim
++    q = qk[..., :split].reshape(1, rows, self.n_heads, self.head_dim)
++    raw_k = qk[..., split:].reshape(1, rows, self.head_dim)
++    offset = cache.offset
++    self._update_cache(raw_k, cache, None, None)
++    q = self.q_layernorm(q).transpose(0, 2, 1, 3)
++    q = _rope(q, offset, None, self.rope, self.mrope).astype(mx.float32)
++    try:
++        picks = [select(self, q[:, :, i : i + 1], cache.values, offset + 1 + i) for i in range(rows)]
++    except Exception:
++        logger.warning("Qwen4 QSA selection kernels failed; using the stock selection", exc_info=True)
++        type(self)._sglang_qsa_disabled = True
++        picks = [self._sglang_qsa_select_stock(q[:, :, i : i + 1], cache, offset + 1 + i) for i in range(rows)]
++    return mx.concatenate([t for t, _ in picks], axis=1), mx.concatenate([v for _, v in picks], axis=1)
++
++
+ def _select_stock(self, q, cache, kv_len):
+     """mlx-lm's decode-row selection from the prepared float32 queries (the fallback)."""
+     r = self.compress_ratio
+@@ -458,30 +510,44 @@ def _select_stock(self, q, cache, kv_len):
+ 
+ 
+ def _sparse_call(self, q, keys, values, tok, valid):
++    rows = q.shape[2]
+     if (
+-        q.shape[0] == 1 and q.shape[2] == 1 and tok.dtype == mx.int32 and keys.ndim == 4
++        q.shape[0] == 1 and tok.dtype == mx.int32 and keys.ndim == 4
+         and keys.shape == values.shape and keys.dtype == values.dtype == q.dtype
+     ):
+-        state = _SDPA_STATE["verified"]
+-        if (
+-            state is not False and "MLX_SDPA_BLOCKS" not in os.environ
+-            and q.shape[3] % 32 == 0 and q.shape[3] <= 256 and q.shape[1] % keys.shape[1] == 0
+-            and tok.shape[-1] > 1024
+-        ):
+-            out = indexed_sdpa(q, keys, values, tok, valid, self.scale)
+-            if state:
+-                return out
+-            k, v = gather(keys, values, tok)
+-            want = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
+-            _SDPA_STATE["verified"] = bool(mx.array_equal(out, want))
+-            if not _SDPA_STATE["verified"]:
+-                logger.warning("Qwen4 QSA in-place attention differs from MLX's SDPA; gathering instead")
+-            return want
+-        k, v = gather(keys, values, tok)
+-        return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
++        if rows == 1:
++            return _sparse_row(self, q, keys, values, tok, valid)
++        if VERIFY_ROWS and rows <= VERIFY_MAX_ROWS and in_verify_rows():
++            # mlx-lm's several-row kernel is built for prefill and is slow on a few queries:
++            # each verify row attends as a decode row does.
++            return mx.concatenate([
++                _sparse_row(self, q[:, :, i : i + 1], keys, values, tok[:, i : i + 1], valid[:, i : i + 1])
++                for i in range(rows)
++            ], axis=2)
+     return self._sglang_qsa_base_sparse(q, keys, values, tok, valid)
+ 
+ 
++def _sparse_row(self, q, keys, values, tok, valid):
++    """One query row over its selected positions: in place once checked, else gather and SDPA."""
++    state = _SDPA_STATE["verified"]
++    if (
++        state is not False and "MLX_SDPA_BLOCKS" not in os.environ
++        and q.shape[3] % 32 == 0 and q.shape[3] <= 256 and q.shape[1] % keys.shape[1] == 0
++        and tok.shape[-1] > 1024
++    ):
++        out = indexed_sdpa(q, keys, values, tok, valid, self.scale)
++        if state:
++            return out
++        k, v = gather(keys, values, tok)
++        want = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
++        _SDPA_STATE["verified"] = bool(mx.array_equal(out, want))
++        if not _SDPA_STATE["verified"]:
++            logger.warning("Qwen4 QSA in-place attention differs from MLX's SDPA; gathering instead")
++        return want
++    k, v = gather(keys, values, tok)
++    return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
++
++
+ _swapped: dict = {}
+ 
+ 
+-- 
+2.48.1
+
