@@ -1,0 +1,44 @@
+=== plain 21:53 
+  draft: 0 lazy: 0
+  rc=0 plain greedy prose 101.23 plain greedy code 101.26 plain defaults prose 98.46 plain defaults code 98.83 
+  tracebacks: 0
+benchmarks/perf/2026-12-19/qwen36-mtp-lazy/fit.sh: line 24: 98835 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+=== k1 21:54 DSPARK_DRAFT=/Users/letsrtfm/AI/models/mtp-drafts/Qwen3.6-35B-A3B-mtp SGLANG_MLX_DSPARK_DRAFTS=1 SGLANG_MLX_LAZY_DRAFTS=1
+  draft: 1 lazy: 1
+  rc=0 k1 greedy prose 111.52 k1 greedy code 120.44 k1 defaults prose 104.15 k1 defaults code 113.68 
+  tracebacks: 0
+benchmarks/perf/2026-12-19/qwen36-mtp-lazy/fit.sh: line 25: 99494 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+=== k2 21:54 DSPARK_DRAFT=/Users/letsrtfm/AI/models/mtp-drafts/Qwen3.6-35B-A3B-mtp SGLANG_MLX_DSPARK_DRAFTS=2 SGLANG_MLX_LAZY_DRAFTS=1
+  draft: 1 lazy: 1
+  rc=0 k2 greedy prose 107.41 k2 greedy code 133.36 k2 defaults prose 101.64 k2 defaults code 119.13 
+  tracebacks: 0
+benchmarks/perf/2026-12-19/qwen36-mtp-lazy/fit.sh: line 26:   222 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+=== k1-eager 21:55 DSPARK_DRAFT=/Users/letsrtfm/AI/models/mtp-drafts/Qwen3.6-35B-A3B-mtp SGLANG_MLX_DSPARK_DRAFTS=1 SGLANG_MLX_LAZY_DRAFTS=0
+  draft: 1 lazy: 0
+  rc=0 k1-eager greedy prose 106.26 k1-eager greedy code 115.88 k1-eager defaults prose 97.64 k1-eager defaults code 108.07 
+  tracebacks: 0
+benchmarks/perf/2026-12-19/qwen36-mtp-lazy/fit.sh: line 27:   955 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+plain:
+  greedy/prose     101.2 tok/s   9.88 ms a token
+  greedy/code      101.3 tok/s   9.88 ms a token
+  defaults/prose    98.5 tok/s  10.16 ms a token
+  defaults/code     98.8 tok/s  10.12 ms a token
+k1:
+  greedy/prose     111.5 tok/s  16.12 ms a forward  1.80 tokens a forward   79.8 % of drafts kept  332 of 332 forwards drafting
+  greedy/code      120.4 tok/s  16.15 ms a forward  1.94 tokens a forward   94.5 % of drafts kept  307 of 307 forwards drafting
+  defaults/prose   104.2 tok/s  16.57 ms a forward  1.73 tokens a forward   73.2 % of drafts kept  343 of 346 forwards drafting
+  defaults/code    113.7 tok/s  16.57 ms a forward  1.88 tokens a forward   88.9 % of drafts kept  315 of 317 forwards drafting
+k2:
+  greedy/prose     107.4 tok/s  20.82 ms a forward  2.24 tokens a forward   62.1 % of drafts kept  266 of 267 forwards drafting
+  greedy/code      133.4 tok/s  20.92 ms a forward  2.79 tokens a forward   89.7 % of drafts kept  214 of 214 forwards drafting
+  defaults/prose   101.6 tok/s  21.92 ms a forward  2.23 tokens a forward   61.8 % of drafts kept  267 of 268 forwards drafting
+  defaults/code    119.1 tok/s  21.98 ms a forward  2.62 tokens a forward   82.0 % of drafts kept  225 of 228 forwards drafting
+FIT-DONE 21:56

@@ -125,7 +125,10 @@ def compare(paths):
         dr = sum(r["server"]["drafted"] for r in rows)
         rates = [r["decode_tok_s"] for r in a["rows"] if r.get("decode_tok_s")]
         same = sum(1 for r in a["rows"] if r["turn"] in base and base[r["turn"]]["text"] == r["text"])
-        print(f"| {a['arm']} | {len(rows)} | {tok / fw:.2f} | {100 * kept / max(1, dr):.1f} % | "
+        # An arm without a draft logs no lookup lines: its forwards are its tokens.
+        per_forward = f"{tok / fw:.2f}" if fw else "1.00"
+        kept_share = f"{100 * kept / dr:.1f} %" if dr else "-"
+        print(f"| {a['arm']} | {len(a['rows'])} | {per_forward} | {kept_share} | "
               f"{statistics.median(rates):.1f} | {same} of {len(a['rows'])} |")
 
 
@@ -178,7 +181,8 @@ def main():
         if compare_rows:
             tok = sum(r["server"]["tokens"] for r in compare_rows)
             fw = sum(r["server"]["forwards"] for r in compare_rows)
-            print(f"{a.arm}: {tok / fw:.2f} tokens a forward over {len(compare_rows)} turns")
+            if fw:
+                print(f"{a.arm}: {tok / fw:.2f} tokens a forward over {len(compare_rows)} turns")
 
 
 if __name__ == "__main__":

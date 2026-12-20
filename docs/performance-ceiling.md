@@ -34,7 +34,7 @@ The ceiling is for one token per pass over the weights: a preset that drafts (`q
 
 | Preset | Weights read per token | Decode 1K | Decode 32K | Prefill 1K | Prefill 32K |
 |---|---:|---:|---:|---:|---:|
-| qwen36 | 1.67 GB | 98.0 of 143.7 (68 %) | 64.8 of 103.8 (62 %) | 851 of 1,519 (56 %) | 583 of 997 (58 %) |
+| qwen36 | 1.67 GB | 97.4 of 143.7 (68 %) | 63.5 of 103.8 (61 %) | 830 of 1,519 (55 %) | 548 of 997 (55 %) |
 | coder-30b | 1.71 GB | 88.6 of 134.0 (66 %) | 33.0 of 49.2 (67 %) | 981 of 1,285 (76 %) | 333 of 411 (81 %) |
 | qwen3-moe | 1.71 GB | 89.1 of 134.0 (66 %) | 33.1 of 49.2 (67 %) | 969 of 1,285 (75 %) | 342 of 411 (83 %) |
 | nemotron-30b | 2.03 GB | 91.8 of 119.5 (77 %) | 78.8 of 109.8 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |

@@ -1,7 +1,7 @@
 # Apple Silicon Inference: SGLang + MLX on M4 Pro
 
 Long-context LLM inference on an Apple M4 Pro Mac mini (64 GB unified memory) with SGLang's
-native MLX backend: **SGLang v1.0.0** (`168f85b`) + 84 patches ([patches/README.md](patches/README.md)).
+native MLX backend: **SGLang v1.0.0** (`168f85b`) + 85 patches ([patches/README.md](patches/README.md)).
 The target workload is single-user agentic coding at long context (tool-call-heavy multi-turn
 sessions over 10K–100K-token codebase prefixes), where decode speed at depth matters more
 than peak batch throughput. Known issues and open work are
@@ -12,7 +12,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 - **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 92 tok/s
   on a prompt mix with its MTP head (84 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
-  model: 98.0 / 80.8 / 64.8, codegen, vision and video STRONG, thinking VERIFIED.
+  model: 118 tok/s on the mix with its MTP head (100 plain); codegen, vision, video STRONG.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**, 26 sealed instances: qwen36 patches 25 of 26 and resolves 12 in 96 min; the
@@ -34,7 +34,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 | Preset | Checkpoint (mlx-community) | Type | Wts | tok/s @1K / 8K / 32K | TTFT @32K | Context |
 |--------|---------------------------|------|:---:|:--------------------:|:---------:|:--------|
-| `qwen36` | `Qwen3.6-35B-A3B-4bit` | MoE+DeltaNet+VL | 17 GB | 98.0 / 80.8 / 64.8 | 56 s | **256K validated** |
+| `qwen36` | `Qwen3.6-35B-A3B-4bit` + MTP head | MoE+DeltaNet+VL | 17 GB | 97.4 / 79.9 / 63.5 | 60 s | **256K validated** |
 | `coder-30b` | `Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ` | MoE (3B active) | 16 GB | 88.6 / 57.7 / 33.0 | 98 s | 32K measured, 256K label |
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 89.1 / 58.6 / 33.1 | 96 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
@@ -131,13 +131,13 @@ Checkpoint audits and in-house builds: [docs/quality.md](docs/quality.md).
 
 | Preset | Model | Notes |
 |--------|-------|-------|
-| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | agentic + vision; `MODEL=<dir>` serves an in-house build (docs/quality.md) |
+| `qwen36` [OK] | Qwen3.6-35B-A3B MoE+DeltaNet+VL | agentic + vision; MTP draft (095), off past 64K or with `DSPARK_DRAFT=`; `MODEL=<dir>` serves an in-house build |
 | `coder-30b` [OK] | Qwen3-Coder-30B-A3B-DWQ MoE | fastest decode, direct chat-completion codegen |
 | `qwen3-moe` [OK] | Qwen3-30B-A3B-DWQ MoE | |
 | `qwen3-32b` [OK] | Qwen3-32B-DWQ dense | 32K ceiling (dense attention) |
 | `qwen35` [OK] | Qwen3.5-27B DeltaNet hybrid+VL | |
 | `qwen35-9b-8bit` [OK] | Qwen3.5-9B 8-bit | 10 GB resident |
-| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4; `DSPARK_DRAFT=` turns the draft off); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` serves the Qwopus coding fine-tune (in-house build, validator 3/3) |
+| `qwen36-27b` [OK] | Qwen3.6-27B dense DeltaNet+VL | `MODEL=mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B (validator 4/4); `MODEL=mattbucci/Qwopus3.8-27B-Coder-Flash-MLX-4bit` the Qwopus coding fine-tune (validator 3/3) |
 | `devstral` [OK] | Devstral 24B + image VLM | custom chat template (`scripts/devstral_chat_template.jinja`) |
 | `nemotron-30b` [OK] | NemotronH Mamba2+Attn+MoE | `nemotron_3` reasoning parser; eight slots, decode steps of several requests run as one forward (patch 060) |
 | `flint` [OK] | Recursive Flint 40B-A2.5B coding-agent MoE | oQ8e default; `MODEL=RecursiveSI/flint-int4` decodes 56 % faster in 20 GB less, also oQ6e / oQ4e; [docs/flint.md](docs/flint.md) |
@@ -169,7 +169,7 @@ Receipts: `benchmarks/perf/2026-11-10/concurrent/VERDICT.md`, `benchmarks/perf/2
 ## Quick start
 
 ```bash
-./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 84 patches + gates
+./scripts/setup.sh                          # conda env, SGLang v1.0.0, MLX deps, 85 patches + gates
 source scripts/common.sh                    # SGLANG_USE_MLX=1 and the MLX env; always before launching
 
 ./scripts/launch.sh qwen4                   # PRODUCTION (any preset from the table above)
@@ -214,7 +214,7 @@ Python 3.12, ~200 GB disk for models. Reference rig: Mac mini (Mac16,11), M4 Pro
 
 | Component | Version |
 |-----------|---------|
-| SGLang | **v1.0.0** (`168f85b`) + 84 patches |
+| SGLang | **v1.0.0** (`168f85b`) + 85 patches |
 | MLX | 0.32.4 |
 | mlx-lm | git `736ab0d` (0.32.3.dev, carries the Flint model) |
 | mlx-vlm | 0.6.5 |

@@ -28,6 +28,7 @@ from sglang.srt.hardware_backend.mlx.dspark_policy import (  # noqa: E402
     gemma4_moe_policy,
     inkling2_policy,
     qwen4_policy,
+    qwen36_moe_policy,
 )
 
 
@@ -169,6 +170,27 @@ class GemmaMoe(unittest.TestCase):
         p = gemma4_moe_policy(1)
         feed(p, "r", (0.98,), steps=60, drafted=1)
         self.assertEqual(p.choose("r", depth=1000), 1)
+
+
+class Qwen36Moe(unittest.TestCase):
+    """Qwen3.6-35B-A3B's MTP head (patch 095): two drafts to 8K, past it a drafting forward grows."""
+
+    def test_prior_takes_two_short_and_one_deep(self):
+        p = qwen36_moe_policy(2)
+        for depth in (500, 4000, 8000):
+            self.assertEqual(p.choose(f"r{depth}", depth=depth), 2)
+        self.assertEqual(p.choose("deep", depth=30000), 1)
+
+    def test_prose_acceptance_takes_one(self):
+        p = qwen36_moe_policy(2)
+        feed(p, "r", (0.75, 0.4), steps=200, drafted=2)
+        self.assertEqual(p.choose("r", depth=4000), 1)
+
+    def test_low_acceptance_stops(self):
+        p = qwen36_moe_policy(2)
+        feed(p, "r", (0.4, 0.3), steps=200, drafted=1)
+        picks = [p.choose("r", depth=8000) for _ in range(16)]
+        self.assertGreaterEqual(picks.count(0), 14)
 
 
 class Observe(unittest.TestCase):

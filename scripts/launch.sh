@@ -385,6 +385,21 @@ apply_preset() {
             # rows round differently); =0 keeps solo text under load. The 256K
             # recipe pins MAX_RUNNING=1.
             export SGLANG_MLX_BATCH_MROPE_DECODE="${SGLANG_MLX_BATCH_MROPE_DECODE:-1}"
+            # The checkpoint's MTP head drafts for a request decoding alone
+            # (scripts/extract_qwen_mtp.sh Qwen/Qwen3.6-35B-A3B writes it once), with
+            # lazy drafts (093), undrafted steps chained (092) and Qwen3.6's adaptive
+            # draft count (095): six-prompt mix 99.5 -> 117.8 tok/s, decode_ab +23 to
+            # 34 % to 8K and +13 % at 30K, omp turns +3 to 4 %. A context over 64K
+            # (the long-context recipes) runs without it; DSPARK_DRAFT= (empty) too.
+            MTP_HEAD="${MTP_DRAFTS:-$HOME/AI/models/mtp-drafts}/Qwen3.6-35B-A3B-mtp"
+            if [[ "$MODEL" == mlx-community/Qwen3.6-35B-A3B-4bit && -f "$MTP_HEAD/config.json" \
+                  && "${ENV_CTX:-0}" -le 65600 ]]; then
+                DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}"
+                export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-2}"
+                export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
+                export SGLANG_MLX_LOOKUP_CHAIN="${SGLANG_MLX_LOOKUP_CHAIN:-1}"
+                export SGLANG_MLX_LAZY_DRAFTS="${SGLANG_MLX_LAZY_DRAFTS:-1}"
+            fi
             CTX=32768; MAX_RUNNING=8; CHUNKED=4096
             REASONING="--reasoning-parser qwen3"
             TEMPLATE_KWARGS="${TEMPLATE_KWARGS-$PRESERVE_THINKING}"
