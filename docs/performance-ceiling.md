@@ -59,14 +59,22 @@ Only fewer bytes per token do: a lower-bit recipe, or a drafter that verifies se
 on one pass over the weights, which is how `qwen36-27b` and `gemma4-31b` reach 142 to 174 %
 of the one-token ceiling.
 
-**MoE decode carries a fixed cost per step (60 to 77 %).** A step reads 1.5 to 2.7 GB, which
-the bus moves in 6 to 11 ms, and spends another 3 to 5 ms that no byte accounts for. On qwen36
-the folded step is 10.15 ms against 7.9 to 8.2 ms of bytes, built from about 1,850 GPU
-primitives at 2 to 5 µs each plus 2.0 ms of host graph build that overlaps the GPU. By block:
-GatedDeltaNet 3.74 ms, the MoE block 4.01 ms, attention 0.95 ms at short depth and 2.14 ms at
-8K, the head 1.29 ms on its read. Small matrices also read slower than the bus: one-row
-quantized matmuls on 2,048-wide weights stream at 123 to 162 GB/s in isolation against
-169 to 179 GB/s on 4,096 and 8,192-wide ones. Detail: `benchmarks/perf/2026-11-10/micro/VERDICT.md`.
+**MoE decode is paced by the GPU beyond its bytes (60 to 77 %).** A step reads 1.5 to 2.7 GB,
+which the bus moves in 6 to 11 ms, and the GPU spends another 2 to 4 ms. On qwen36 the folded
+step is 9.7 ms at 512 tokens against 7.9 to 8.2 ms of bytes. By block, GPU time at 1K:
+- the 30 GatedDeltaNet mixers, 3.9 ms;
+- the 40 MoE blocks, 4.9 ms;
+- the 10 attention mixers, 1.4 ms.
+
+Spinning host work into each pipelined step costs qwen36 nothing up to about 2 ms, and Flint
+up to about 1 ms on its int4 build. Served qwen36 matches its raw step within 0.2 ms. So fewer launches do not
+shorten these steps. Folding qwen36's GatedDeltaNet between its projections into one kernel
+left the step unchanged, because the mixer's time is its projections.
+
+Small matrices read slower than the bus. One-row quantized matmuls on 2,048-wide weights
+stream at 123 to 162 GB/s in isolation, against 169 to 179 GB/s on 4,096 and 8,192-wide ones,
+and an expert's matrices are smaller still. Detail: `benchmarks/perf/2026-12-19/moe-host-delay/`,
+`benchmarks/perf/2026-12-19/qwen36-gdn-kernel/`, `benchmarks/perf/2026-11-10/micro/VERDICT.md`.
 
 **Qwen4's step is paced by the GPU at 11.5 ms against 7.8 ms of bytes.** Its four residual
 streams and their gated mixing made a decode step of about 6,000 MLX primitives, and the step
@@ -115,7 +123,7 @@ Kapitsa's deep decode shows the attention read can run at the bus rate. Prefill 
 
 | Lever | Bound it attacks | Estimated size |
 |---|---|---|
-| Fewer launches per MoE step (fold routing, DeltaNet front, norms) | fixed step cost | up to 15 % decode on MoE at short depth |
+| Faster small quantized matvecs (experts and projections at 2,048 wide and below) | GPU time beyond the bytes on MoE steps | 2 to 4 ms a step on qwen36 and Flint; no kernel here beats MLX's yet |
 | Less GPU work per Qwen4 step (Rapid-MLX's fused sparse-attention decode, casts and small launches left on the step) | GPU time beyond the bytes | the step is 11.5 ms against 7.8 ms of bytes; Rapid-MLX is 0.9 to 1.4 ms faster |
 | Single-query attention kernel reading KV at the bus rate | deep decode | up to 20 % at 128K on Flint, less on qwen36 |
 | Batched decode on by default for hybrid presets | shared weight reads | 2x aggregate at 8 streams on qwen36 |
