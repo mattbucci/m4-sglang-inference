@@ -1,0 +1,310 @@
+{
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "vlm": false,
+  "layers": 40,
+  "mlx": "0.33.0",
+  "steps": 96,
+  "warmup": 16,
+  "chunk": 2048,
+  "cache_limit_gb": 4.0,
+  "load_s": 6.5,
+  "fused": {
+    "moe_router": 40,
+    "decode_linears": 80,
+    "qwen4_hc": [
+      80,
+      40
+    ],
+    "qwen4_gdn": 30,
+    "qwen4_moe": 40,
+    "qwen4_qsa": 10
+  },
+  "depths": [
+    {
+      "depth": 24,
+      "prefill_s": 2.06,
+      "prefill_tok_s": 11.6,
+      "prefill_chunk_tok_s_first_last": [
+        11.7,
+        11.7
+      ],
+      "active_gb_after_prefill": 30.02,
+      "graph_primitives": {
+        "CustomKernel": 350,
+        "Reshape": 265,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Transpose": 80,
+        "Slice": 73,
+        "AsType": 62,
+        "Gather": 54,
+        "Split": 50,
+        "SliceUpdate": 50,
+        "Flatten": 40,
+        "Matmul": 40,
+        "Unflatten": 40,
+        "ExpandDims": 34,
+        "RMSNorm": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "RoPE": 30,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "AsStrided": 10,
+        "Depends": 10,
+        "ScaledDotProductAttention": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1551,
+      "sync": {
+        "median_ms": 14.636,
+        "p10_ms": 14.333,
+        "p90_ms": 14.858,
+        "tok_s": 68.33,
+        "build_median_ms": 1.706,
+        "eval_median_ms": 12.93
+      },
+      "pipelined": {
+        "median_ms": 11.729,
+        "p10_ms": 11.618,
+        "p90_ms": 11.828,
+        "tok_s": 85.26
+      },
+      "gpu_busy_pct_pipelined": 23,
+      "pipelined_while_sampled_ms": 11.817,
+      "trunk_only": {
+        "median_ms": 10.686,
+        "p10_ms": 10.423,
+        "p90_ms": 10.803,
+        "tok_s": 93.58
+      },
+      "head_cost_ms": 1.043,
+      "floor_embed_head_loop": {
+        "step_ms": 2.116,
+        "build_ms": 0.948
+      },
+      "pipelined_recheck": {
+        "median_ms": 12.0,
+        "p10_ms": 11.876,
+        "p90_ms": 12.084,
+        "tok_s": 83.33
+      },
+      "knockouts": {
+        "hyper-connections (GatedResidual x2)": {
+          "modules": 80,
+          "step_ms_without": 11.033,
+          "cost_ms": 0.696,
+          "cost_pct": 5.9,
+          "build_cost_ms": -0.339
+        },
+        "linear_attn (DeltaNet)": {
+          "modules": 30,
+          "step_ms_without": 8.441,
+          "cost_ms": 3.288,
+          "cost_pct": 28.0,
+          "build_cost_ms": 0.261
+        },
+        "mlp (whole block)": {
+          "modules": 40,
+          "step_ms_without": 8.042,
+          "cost_ms": 3.687,
+          "cost_pct": 31.4,
+          "build_cost_ms": 0.241
+        },
+        "mlp.switch_mlp (routed experts)": {
+          "modules": 40,
+          "step_ms_without": 11.955,
+          "cost_ms": -0.226,
+          "cost_pct": -1.9,
+          "build_cost_ms": -0.109
+        },
+        "mlp.shared_expert": {
+          "modules": 40,
+          "step_ms_without": 11.984,
+          "cost_ms": -0.255,
+          "cost_pct": -2.2,
+          "build_cost_ms": -0.31
+        },
+        "mlp.gate (router logits)": {
+          "modules": 40,
+          "step_ms_without": 11.973,
+          "cost_ms": -0.244,
+          "cost_pct": -2.1,
+          "build_cost_ms": -0.142
+        },
+        "ple (n-gram embedding)": {
+          "modules": 1,
+          "step_ms_without": 11.59,
+          "cost_ms": 0.139,
+          "cost_pct": 1.2,
+          "build_cost_ms": -0.053
+        },
+        "self_attn (sparse attention)": {
+          "modules": 10,
+          "step_ms_without": 10.736,
+          "cost_ms": 0.993,
+          "cost_pct": 8.5,
+          "build_cost_ms": 0.117
+        }
+      },
+      "peak_gb": 30.7
+    },
+    {
+      "depth": 8192,
+      "prefill_s": 9.76,
+      "prefill_tok_s": 839.8,
+      "prefill_chunk_tok_s_first_last": [
+        882.9,
+        842.5
+      ],
+      "active_gb_after_prefill": 32.71,
+      "graph_primitives": {
+        "CustomKernel": 390,
+        "Reshape": 325,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Transpose": 90,
+        "AsType": 72,
+        "Slice": 63,
+        "Gather": 54,
+        "Split": 50,
+        "SliceUpdate": 50,
+        "RMSNorm": 44,
+        "Flatten": 40,
+        "Matmul": 40,
+        "Unflatten": 40,
+        "RoPE": 40,
+        "ExpandDims": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "AsStrided": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1661,
+      "sync": {
+        "median_ms": 16.138,
+        "p10_ms": 15.88,
+        "p90_ms": 16.336,
+        "tok_s": 61.96,
+        "build_median_ms": 2.031,
+        "eval_median_ms": 14.107
+      },
+      "pipelined": {
+        "median_ms": 12.711,
+        "p10_ms": 12.495,
+        "p90_ms": 12.812,
+        "tok_s": 78.67
+      },
+      "gpu_busy_pct_pipelined": 18,
+      "pipelined_while_sampled_ms": 12.726,
+      "trunk_only": {
+        "median_ms": 11.275,
+        "p10_ms": 11.238,
+        "p90_ms": 11.324,
+        "tok_s": 88.69
+      },
+      "head_cost_ms": 1.436,
+      "floor_embed_head_loop": {
+        "step_ms": 2.108,
+        "build_ms": 1.281
+      },
+      "pipelined_recheck": {
+        "median_ms": 12.728,
+        "p10_ms": 12.578,
+        "p90_ms": 12.808,
+        "tok_s": 78.57
+      },
+      "knockouts": {
+        "hyper-connections (GatedResidual x2)": {
+          "modules": 80,
+          "step_ms_without": 11.498,
+          "cost_ms": 1.213,
+          "cost_pct": 9.5,
+          "build_cost_ms": 0.02
+        },
+        "linear_attn (DeltaNet)": {
+          "modules": 30,
+          "step_ms_without": 9.085,
+          "cost_ms": 3.626,
+          "cost_pct": 28.5,
+          "build_cost_ms": 0.448
+        },
+        "mlp (whole block)": {
+          "modules": 40,
+          "step_ms_without": 8.626,
+          "cost_ms": 4.085,
+          "cost_pct": 32.1,
+          "build_cost_ms": 0.238
+        },
+        "mlp.switch_mlp (routed experts)": {
+          "modules": 40,
+          "step_ms_without": 12.461,
+          "cost_ms": 0.25,
+          "cost_pct": 2.0,
+          "build_cost_ms": -0.139
+        },
+        "mlp.shared_expert": {
+          "modules": 40,
+          "step_ms_without": 12.446,
+          "cost_ms": 0.265,
+          "cost_pct": 2.1,
+          "build_cost_ms": -0.114
+        },
+        "mlp.gate (router logits)": {
+          "modules": 40,
+          "step_ms_without": 12.451,
+          "cost_ms": 0.26,
+          "cost_pct": 2.0,
+          "build_cost_ms": -0.147
+        },
+        "ple (n-gram embedding)": {
+          "modules": 1,
+          "step_ms_without": 12.145,
+          "cost_ms": 0.566,
+          "cost_pct": 4.5,
+          "build_cost_ms": -0.038
+        },
+        "self_attn (sparse attention)": {
+          "modules": 10,
+          "step_ms_without": 10.466,
+          "cost_ms": 2.245,
+          "cost_pct": 17.7,
+          "build_cost_ms": 0.451
+        }
+      },
+      "peak_gb": 35.72
+    }
+  ]
+}

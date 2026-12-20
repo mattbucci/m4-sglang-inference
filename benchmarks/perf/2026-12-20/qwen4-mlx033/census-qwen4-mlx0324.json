@@ -1,0 +1,168 @@
+{
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "vlm": false,
+  "layers": 40,
+  "mlx": "0.32.4",
+  "steps": 96,
+  "warmup": 16,
+  "chunk": 2048,
+  "cache_limit_gb": 4.0,
+  "load_s": 9.7,
+  "fused": {
+    "moe_router": 40,
+    "decode_linears": 80,
+    "qwen4_hc": [
+      80,
+      40
+    ],
+    "qwen4_gdn": 30,
+    "qwen4_moe": 40,
+    "qwen4_qsa": 10
+  },
+  "depths": [
+    {
+      "depth": 24,
+      "prefill_s": 0.81,
+      "prefill_tok_s": 29.7,
+      "prefill_chunk_tok_s_first_last": [
+        29.9,
+        29.9
+      ],
+      "active_gb_after_prefill": 30.03,
+      "graph_primitives": {
+        "CustomKernel": 350,
+        "Reshape": 265,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Transpose": 80,
+        "Slice": 73,
+        "AsType": 62,
+        "Gather": 54,
+        "Split": 50,
+        "Flatten": 50,
+        "SliceUpdate": 50,
+        "Matmul": 40,
+        "Unflatten": 40,
+        "ExpandDims": 34,
+        "RMSNorm": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "RoPE": 30,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "AsStrided": 10,
+        "Depends": 10,
+        "ScaledDotProductAttention": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1561,
+      "sync": {
+        "median_ms": 14.989,
+        "p10_ms": 14.797,
+        "p90_ms": 15.271,
+        "tok_s": 66.71,
+        "build_median_ms": 2.117,
+        "eval_median_ms": 12.872
+      },
+      "pipelined": {
+        "median_ms": 11.703,
+        "p10_ms": 11.545,
+        "p90_ms": 11.825,
+        "tok_s": 85.45
+      },
+      "gpu_busy_pct_pipelined": 33,
+      "pipelined_while_sampled_ms": 11.752,
+      "trunk_only": {
+        "median_ms": 10.641,
+        "p10_ms": 10.497,
+        "p90_ms": 10.712,
+        "tok_s": 93.98
+      },
+      "head_cost_ms": 1.062,
+      "floor_embed_head_loop": {
+        "step_ms": 2.121,
+        "build_ms": 1.341
+      },
+      "pipelined_recheck": {
+        "median_ms": 11.739,
+        "p10_ms": 11.66,
+        "p90_ms": 12.423,
+        "tok_s": 85.19
+      },
+      "knockouts": {
+        "hyper-connections (GatedResidual x2)": {
+          "modules": 80,
+          "step_ms_without": 10.849,
+          "cost_ms": 0.854,
+          "cost_pct": 7.3,
+          "build_cost_ms": 0.004
+        },
+        "linear_attn (DeltaNet)": {
+          "modules": 30,
+          "step_ms_without": 8.271,
+          "cost_ms": 3.432,
+          "cost_pct": 29.3,
+          "build_cost_ms": 0.385
+        },
+        "mlp (whole block)": {
+          "modules": 40,
+          "step_ms_without": 7.879,
+          "cost_ms": 3.824,
+          "cost_pct": 32.7,
+          "build_cost_ms": 0.341
+        },
+        "mlp.switch_mlp (routed experts)": {
+          "modules": 40,
+          "step_ms_without": 11.658,
+          "cost_ms": 0.045,
+          "cost_pct": 0.4,
+          "build_cost_ms": -0.296
+        },
+        "mlp.shared_expert": {
+          "modules": 40,
+          "step_ms_without": 11.695,
+          "cost_ms": 0.008,
+          "cost_pct": 0.1,
+          "build_cost_ms": -0.221
+        },
+        "mlp.gate (router logits)": {
+          "modules": 40,
+          "step_ms_without": 11.702,
+          "cost_ms": 0.001,
+          "cost_pct": 0.0,
+          "build_cost_ms": -0.231
+        },
+        "ple (n-gram embedding)": {
+          "modules": 1,
+          "step_ms_without": 11.393,
+          "cost_ms": 0.31,
+          "cost_pct": 2.6,
+          "build_cost_ms": -0.12
+        },
+        "self_attn (sparse attention)": {
+          "modules": 10,
+          "step_ms_without": 10.456,
+          "cost_ms": 1.247,
+          "cost_pct": 10.7,
+          "build_cost_ms": 0.231
+        }
+      },
+      "peak_gb": 30.69
+    }
+  ]
+}

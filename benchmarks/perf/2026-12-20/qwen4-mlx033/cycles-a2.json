@@ -1,0 +1,108 @@
+{
+ "model": "mlx-community/Qwen4-35B-A3B-4bit",
+ "fusions": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa",
+ "submit_parts": 5,
+ "mlx": "0.32.4",
+ "depths": [
+  {
+   "depth": 1024,
+   "plain": {
+    "pipelined_ms": 11.681,
+    "sync_ms": 12.587,
+    "build_ms": 5.083
+   },
+   "parts": {
+    "head_layer_ms": 0.547,
+    "pick_ms": 1.144,
+    "lm_head_argmax_ms": 1.114,
+    "lm_head_32k_argmax_ms": 0.166
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.425,
+     "verify_ms": 16.779,
+     "cycle_ms": 19.204
+    },
+    "k1-lazy": {
+     "propose_ms": 0.428,
+     "verify_ms": 17.662,
+     "cycle_ms": 18.103
+    },
+    "k2": {
+     "propose_ms": 4.687,
+     "verify_ms": 20.193,
+     "cycle_ms": 24.874
+    },
+    "k2-lazy": {
+     "propose_ms": 0.831,
+     "verify_ms": 22.672,
+     "cycle_ms": 23.496
+    },
+    "k3": {
+     "propose_ms": 6.974,
+     "verify_ms": 24.374,
+     "cycle_ms": 31.389
+    },
+    "k3-lazy": {
+     "propose_ms": 1.843,
+     "verify_ms": 28.548,
+     "cycle_ms": 30.375
+    }
+   }
+  },
+  {
+   "depth": 8192,
+   "plain": {
+    "pipelined_ms": 12.416,
+    "sync_ms": 13.396,
+    "build_ms": 5.595
+   },
+   "parts": {
+    "head_layer_ms": 0.548,
+    "pick_ms": 1.143,
+    "lm_head_argmax_ms": 1.113,
+    "lm_head_32k_argmax_ms": 0.16
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.443,
+     "verify_ms": 19.335,
+     "cycle_ms": 21.776
+    },
+    "k1-lazy": {
+     "propose_ms": 0.44,
+     "verify_ms": 20.298,
+     "cycle_ms": 20.738
+    },
+    "k2": {
+     "propose_ms": 4.683,
+     "verify_ms": 23.025,
+     "cycle_ms": 27.696
+    },
+    "k2-lazy": {
+     "propose_ms": 0.838,
+     "verify_ms": 25.199,
+     "cycle_ms": 26.075
+    },
+    "k3": {
+     "propose_ms": 8.653,
+     "verify_ms": 29.239,
+     "cycle_ms": 37.771
+    },
+    "k3-lazy": {
+     "propose_ms": 1.288,
+     "verify_ms": 30.85,
+     "cycle_ms": 33.033
+    }
+   }
+  }
+ ],
+ "fused": {
+  "moe_router": "40",
+  "decode_linears": "80",
+  "qwen4_hc": "[80, 40]",
+  "qwen4_gdn": "30",
+  "qwen4_moe": "40",
+  "qwen4_qsa": "10"
+ }
+}
