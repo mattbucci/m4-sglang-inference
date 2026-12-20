@@ -1,0 +1,310 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 72923ce384..919116befc 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1325,6 +1325,9 @@ class Envs:
+     # A verify forward's rows take Qwen4's GatedDeltaNet and hyper-connection decode kernels
+     # (with SGLANG_MLX_QWEN4_GDN_KERNEL / SGLANG_MLX_QWEN4_HC_KERNELS).
+     SGLANG_MLX_QWEN4_VERIFY_KERNELS = EnvBool(False)
++    # A verify forward's rows (up to four) take the Qwen4 / Qwen3.6 MoE decode kernels, each row
++    # computed as a one-row step computes it (qwen4_moe_kernels.py, patch 097).
++    SGLANG_MLX_MOE_VERIFY_KERNELS = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 4545215088..4804039fac 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1456,6 +1456,17 @@ class MlxModelRunner:
+             n_patched = patch_qwen36_moe(self.model)
+             logger.info(f"MLX Qwen3.6 MoE decode kernels enabled: patched {n_patched} blocks")
+ 
++        # Optional: a verify forward's rows through those MoE kernels, each row as a one-row step
++        # computes it (SGLANG_MLX_MOE_VERIFY_KERNELS=1, patch 097).
++        if envs.SGLANG_MLX_MOE_VERIFY_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx import qwen4_moe_kernels
++
++            qwen4_moe_kernels.VERIFY_ROWS = True
++            logger.info(
++                "MLX MoE verify kernels enabled: verify rows (up to "
++                f"{qwen4_moe_kernels.MAX_ROWS}) take the MoE decode kernels"
++            )
++
+         # Optional: a verify forward's rows through the GatedDeltaNet and hyper-connection
+         # kernels above (SGLANG_MLX_QWEN4_VERIFY_KERNELS=1, patch 094).
+         if envs.SGLANG_MLX_QWEN4_VERIFY_KERNELS.get():
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py
+index c794822236..39b953552b 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py
+@@ -19,9 +19,16 @@ sum, ``qdot``, one ``simd_sum``), the SwiGLU rounds where MLX's compiled one
+ does, and the combine is patch 030's, so the output matches the 030 + 086 path
+ bit for bit (``test_qwen4_moe_kernels_unit.py``).
+ 
+-The router keeps mlx-lm's float32 matmul, over a float32 copy of the bf16 weight
+-made once: ``gate(x.astype(float32))`` casts the weight on every row, 40 casts of
+-1 MB a step, which cost a GPU-paced step more than the launches the kernels save.
++The router computes mlx-lm's float32 logits from the bf16 weight as stored, in a
++kernel with the layout of MLX's one-row matrix-vector kernel (checked against the
++matmul on first use; a weight it does not reproduce keeps a float32 copy made once).
++``gate(x.astype(float32))`` casts the 1 MB weight on every row, 40 casts a step,
++which cost a GPU-paced step more than the launches the kernels save.
++
++With ``VERIFY_ROWS`` (patch 097) a verify forward's rows, up to ``MAX_ROWS``, take
++the same kernels, each row with its own experts and each computed as a one-row step
++computes it: the router kernel's rows equal the one-row matmul, where MLX's
++several-row matmul rounds differently.
+ 
+ One row, batch one, 4-bit affine experts in groups of 64, hidden and expert
+ widths that are multiples of 512.
+@@ -50,6 +57,11 @@ logger = logging.getLogger(__name__)
+ _UP_ROWS = 2
+ _DOWN_ROWS = 2
+ 
++# Several rows of one sequence (a drafting forward's verify rows) through the same kernels, each
++# row with its own experts (SGLANG_MLX_MOE_VERIFY_KERNELS, patch 097); up to MAX_ROWS rows.
++VERIFY_ROWS = False
++MAX_ROWS = 4
++
+ _HEADER = r"""
+ // MLX 0.32's load_vector for 4 bits: the sum in groups of four, the values pre-scaled
+ // so a masked nibble multiplies in place.
+@@ -94,6 +106,7 @@ _UP_SOURCE = r"""
+   constexpr int KG = K / GS;         // scale groups a row
+   constexpr int BPE = N / (NSG * ROWS);
+   int b = int(threadgroup_position_in_grid.y);
++  const int tok = int(threadgroup_position_in_grid.z);   // the row of a verify forward
+ 
+   const device uint16_t* w0;
+   const device uint16_t* w1;
+@@ -118,7 +131,7 @@ _UP_SOURCE = r"""
+     slot = b / BPE;
+     row = size_t((b % BPE) * (NSG * ROWS) + int(sg) * ROWS);
+     if (slot < TOPK) {
+-      row += size_t(inds[slot]) * N;
++      row += size_t(inds[tok * TOPK + slot]) * N;
+       w0 = (const device uint16_t*)g_w; s0 = g_s; b0 = g_b;
+       w1 = (const device uint16_t*)u_w; s1 = u_s; b1 = u_b;
+     } else {
+@@ -132,7 +145,7 @@ _UP_SOURCE = r"""
+   for (int k = 0; k < K; k += 512) {
+     const int kk = k + int(lane) * 16;
+     float xt[16];
+-    const float sum = mlx_load16(x + kk, xt);
++    const float sum = mlx_load16(x + size_t(tok) * K + kk, xt);
+     const int gi = kk / GS;
+     for (int r = 0; r < ROWS; ++r) {
+       if (r >= nrows) break;
+@@ -147,14 +160,14 @@ _UP_SOURCE = r"""
+     if (r >= nrows) break;
+     const T g = static_cast<T>(simd_sum(ag[r]));
+     if (slot < 0) {
+-      if (lane == 0) sgate[0] = g;
++      if (lane == 0) sgate[tok] = g;
+       continue;
+     }
+     const T u = static_cast<T>(simd_sum(au[r]));
+     if (lane == 0) {
+       const T sig = mlx_sigmoid<T>(g);
+       const T silu = g * sig;
+-      act[size_t(slot) * N + (b % BPE) * (NSG * ROWS) + int(sg) * ROWS + r] = silu * u;
++      act[(size_t(tok) * (TOPK + 1) + slot) * N + (b % BPE) * (NSG * ROWS) + int(sg) * ROWS + r] = silu * u;
+     }
+   }
+ """
+@@ -165,10 +178,11 @@ _DOWN_SOURCE = r"""
+   constexpr int KW = I / 4;
+   constexpr int KG = I / GS;
+   const int row0 = int(threadgroup_position_in_grid.y) * ROWS;
++  const int tok = int(threadgroup_position_in_grid.z);
+   threadgroup T part[(TOPK + 1) * ROWS];
+ 
+   const bool routed = slot < TOPK;
+-  const size_t row = routed ? size_t(inds[slot]) * H + row0 : size_t(row0);
++  const size_t row = routed ? size_t(inds[tok * TOPK + slot]) * H + row0 : size_t(row0);
+   const device uint16_t* w = (const device uint16_t*)(routed ? d_w : sd_w);
+   const device T* sc = routed ? d_s : sd_s;
+   const device T* bi = routed ? d_b : sd_b;
+@@ -177,7 +191,7 @@ _DOWN_SOURCE = r"""
+   for (int k = 0; k < I; k += 512) {
+     const int kk = k + int(lane) * 16;
+     float xt[16];
+-    const float sum = mlx_load16(act + size_t(slot) * I + kk, xt);
++    const float sum = mlx_load16(act + (size_t(tok) * (TOPK + 1) + slot) * I + kk, xt);
+     const int gi = kk / GS;
+     for (int r = 0; r < ROWS; ++r) {
+       const size_t rr = row + r;
+@@ -194,10 +208,45 @@ _DOWN_SOURCE = r"""
+   if (slot == 0 && int(lane) < ROWS) {
+     float total = 0;
+     for (int e = 0; e < TOPK; e++) {
+-      total += float(part[e * ROWS + lane]) * float(scores[e]);
++      total += float(part[e * ROWS + lane]) * float(scores[tok * TOPK + e]);
++    }
++    float g = 1.0f / (1.0f + exp(-float(sgate[tok])));
++    y[size_t(tok) * H + row0 + lane] = static_cast<T>(total + g * float(part[TOPK * ROWS + lane]));
++  }
++"""
++
++# The router's float32 logits from its bf16 weight as stored, each row as MLX's one-row
++# matrix-vector kernel computes ``x.astype(float32) @ weight.T`` for a 256 x 2048 weight
++# (the layout of patch 036's Flint router): a simdgroup owns four experts, a lane four
++# consecutive columns of every 128, then a shuffle-down reduction. Checked against that
++# matmul on first use; a weight it does not reproduce keeps a float32 copy.
++_ROUTER_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint row = (thread_position_in_grid.x / 32) * 4;
++  const size_t tok = thread_position_in_grid.y;
++  float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  int bn = lane * 4;
++  for (int i = 0; i < D / 128; i++) {
++    float v[4];
++    for (int tn = 0; tn < 4; tn++) {
++      v[tn] = static_cast<float>(x[tok * D + bn + tn]);
++    }
++    for (int tm = 0; tm < 4; tm++) {
++      for (int tn = 0; tn < 4; tn++) {
++        result[tm] += static_cast<float>(w[size_t(row + tm) * D + bn + tn]) * v[tn];
++      }
++    }
++    bn += 128;
++  }
++  for (int tm = 0; tm < 4; tm++) {
++    for (ushort sn = 16; sn >= 1; sn >>= 1) {
++      result[tm] += simd_shuffle_down(result[tm], sn);
++    }
++  }
++  if (lane == 0) {
++    for (int tm = 0; tm < 4; tm++) {
++      logits[tok * E + row + tm] = result[tm];
+     }
+-    float g = 1.0f / (1.0f + exp(-float(sgate[0])));
+-    y[row0 + lane] = static_cast<T>(total + g * float(part[TOPK * ROWS + lane]));
+   }
+ """
+ 
+@@ -224,6 +273,40 @@ def _kernels():
+     return _kernel_cache["up"], _kernel_cache["down"]
+ 
+ 
++def _router_logits(weight: mx.array, x: mx.array) -> mx.array:
++    if "router" not in _kernel_cache:
++        _kernel_cache["router"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_router", input_names=["w", "x"], output_names=["logits"], source=_ROUTER_SOURCE)
++    experts, dim = weight.shape
++    rows = x.shape[1]
++    return _kernel_cache["router"](
++        inputs=[weight, x], template=[("D", dim), ("E", experts)], grid=(experts // 4 * 32, rows, 1),
++        threadgroup=(32, 1, 1), output_shapes=[(1, rows, experts)], output_dtypes=[mx.float32])[0]
++
++
++def _router(m):
++    """How the block's float32 router runs, decided once a block: ``"kernel"`` (the bf16 weight
++    through ``_router_logits``), a float32 copy of the weight, or None (the module's own call)."""
++    got = m.__dict__.get("_sglang_moe_router", False)
++    if got is not False:
++        return got
++    choice = None
++    gate = m.gate
++    if type(gate) is nn.Linear and "bias" not in gate and gate.weight.dtype != mx.float32:
++        w = gate.weight
++        choice = w.astype(mx.float32)
++        if w.dtype == mx.bfloat16 and w.ndim == 2 and w.shape[0] % 4 == 0 and w.shape[1] % 128 == 0:
++            x = (mx.random.normal((1, 1, w.shape[1]), key=mx.random.key(0)) * 2).astype(mx.bfloat16)
++            want = x.astype(mx.float32) @ choice.T
++            got = _router_logits(w, x)
++            if bool(mx.array_equal(got, want)):
++                choice = "kernel"
++        if choice is not None and choice != "kernel":
++            mx.eval(choice)
++    object.__setattr__(m, "_sglang_moe_router", choice)
++    return choice
++
++
+ def _quantized(p, shape) -> bool:
+     return (
+         "scales" in p and "biases" in p
+@@ -236,14 +319,14 @@ def _quantized(p, shape) -> bool:
+ class _Launch:
+     """One block's launches, built once: the decode loop calls the same shapes every step."""
+ 
+-    __slots__ = ("router_w", "up", "down", "up_consts", "down_consts", "validated", "has_eg")
++    __slots__ = ("router", "up", "down", "up_consts", "down_consts", "validated", "has_eg")
+ 
+ 
+ def _build_launch(m, x: mx.array, has_eg: bool):
+     """``has_eg``: the up kernel computes the shared expert's gate logit (Qwen4); without it the
+     caller passes the logit in (Qwen3.6, whose 8-bit gate folds with the router)."""
+     sm, sh, eg = m.switch_mlp, m.shared_expert, m.shared_expert_gate
+-    k = x.shape[-1]
++    k, rows = x.shape[-1], x.shape[1]
+     if x.dtype not in (mx.bfloat16, mx.float16) or k % 512 or "weight" not in sm.gate_proj:
+         return None
+     e, n = sm.gate_proj.weight.shape[0], sm.gate_proj.weight.shape[1]
+@@ -265,24 +348,22 @@ def _build_launch(m, x: mx.array, has_eg: bool):
+     launch = _Launch()
+     launch.has_eg = has_eg
+     # mlx-lm routes ``gate(x.astype(float32))``: a bf16 router weight is cast to float32 by the
+-    # matmul on every row. Cast once; the matmul and its result are the same.
+-    launch.router_w = None
+-    if has_eg and type(m.gate) is nn.Linear and "bias" not in m.gate and m.gate.weight.dtype != mx.float32:
+-        launch.router_w = m.gate.weight.astype(mx.float32)
+-        mx.eval(launch.router_w)
++    # matmul on every row. The router kernel reads the bf16 weight and multiplies in float32 as
++    # that matmul does for one row (each row of a verify forward too); else a float32 copy made once.
++    launch.router = _router(m) if has_eg else None
+     launch.up = dict(
+         template=[("T", x.dtype), ("K", k), ("N", n), ("GS", 64), ("TOPK", top_k), ("ROWS", _UP_ROWS),
+                   ("NSG", 2), ("HAS_EG", int(has_eg))],
+-        grid=(32, 2 * (int(has_eg) + (top_k + 1) * (n // (2 * _UP_ROWS))), 1),
++        grid=(32, 2 * (int(has_eg) + (top_k + 1) * (n // (2 * _UP_ROWS))), rows),
+         threadgroup=(32, 2, 1),
+-        output_shapes=[(top_k + 1, n), (1,)],
++        output_shapes=[(rows * (top_k + 1), n), (rows,)],
+         output_dtypes=[x.dtype, x.dtype],
+     )
+     launch.down = dict(
+         template=[("T", x.dtype), ("I", n), ("H", k), ("GS", 64), ("TOPK", top_k), ("ROWS", _DOWN_ROWS)],
+-        grid=(32, (top_k + 1) * (k // _DOWN_ROWS), 1),
++        grid=(32, (top_k + 1) * (k // _DOWN_ROWS), rows),
+         threadgroup=(32, top_k + 1, 1),
+-        output_shapes=[(1, 1, k)],
++        output_shapes=[(1, rows, k)],
+         output_dtypes=[x.dtype],
+     )
+     q = lambda p: (p.weight, p.scales, p.biases)
+@@ -295,14 +376,15 @@ def _build_launch(m, x: mx.array, has_eg: bool):
+ 
+ 
+ def moe_decode(m, x: mx.array) -> mx.array | None:
+-    """The block on one row, as patch 030 computes it (with 032's fold for Qwen3.6), or None."""
+-    if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] != 1:
++    """The block on one row, or on each row of a verify forward with ``VERIFY_ROWS``, as patch 030
++    computes it (with 032's fold for Qwen3.6), or None."""
++    if x.ndim != 3 or x.shape[0] != 1 or not (x.shape[1] == 1 or (VERIFY_ROWS and 1 < x.shape[1] <= MAX_ROWS)):
+         return None
+     launches = m.__dict__.get("_sglang_moe_launches")
+     if launches is None:
+         launches = {}
+         object.__setattr__(m, "_sglang_moe_launches", launches)
+-    key = (x.dtype, x.shape[-1])
++    key = (x.dtype, x.shape[-1], x.shape[1])
+     launch = launches.get(key, False)
+     if launch is False:
+         launch = launches[key] = _build_launch(m, x, has_eg=_is_qwen4_moe(type(m)))
+@@ -310,8 +392,12 @@ def moe_decode(m, x: mx.array) -> mx.array | None:
+         return None
+     up, down = _kernels()
+     if launch.has_eg:
+-        x32 = x.astype(mx.float32)
+-        logits = x32 @ launch.router_w.T if launch.router_w is not None else m.gate(x32)
++        if isinstance(launch.router, str):
++            logits = _router_logits(m.gate.weight, x)
++        elif launch.router is not None:
++            logits = x.astype(mx.float32) @ launch.router.T
++        else:
++            logits = m.gate(x.astype(mx.float32))
+     else:
+         logits, sgate = decode_linears((m.gate, m.shared_expert_gate), x)
+     inds, scores = fused_route(logits, m.top_k)

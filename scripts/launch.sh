@@ -609,6 +609,11 @@ apply_preset() {
                 # 030's block, 2,321 to 1,561 primitives a step, 0.4 ms a token served without
                 # the draft (+2.6 to 3.5 %).
                 export SGLANG_MLX_QWEN4_MOE_KERNELS="${SGLANG_MLX_QWEN4_MOE_KERNELS:-1}"
+                # Patch 097: the router's float32 logits from its bf16 weight in one kernel with
+                # MLX's one-row matrix-vector layout, where 090 reads a float32 copy (2 MB a block
+                # against 1 MB); bit-identical, raw step 0.3 ms faster at 24 tokens and 8K
+                # (benchmarks/perf/2026-12-20/qwen4-router-kernel/).
+                export SGLANG_MLX_QWEN4_ROUTER_KERNEL="${SGLANG_MLX_QWEN4_ROUTER_KERNEL:-1}"
                 # Patch 091: a decode row's sparse attention past the indexer's budget in four
                 # kernels (scores, top-k, in-place two-pass SDPA); bit-identical to mlx-lm, served
                 # without the draft 0.4 to 0.8 ms a token faster from 4K to 30K (+3 to 6 %).

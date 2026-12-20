@@ -1,0 +1,170 @@
+{
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "vlm": false,
+  "layers": 40,
+  "mlx": "0.32.4",
+  "steps": 96,
+  "warmup": 16,
+  "chunk": 2048,
+  "cache_limit_gb": 4.0,
+  "load_s": 9.2,
+  "fused": {
+    "moe_router": 40,
+    "decode_linears": 80,
+    "qwen4_hc": [
+      80,
+      40
+    ],
+    "qwen4_gdn": 30,
+    "qwen4_moe": 40,
+    "qwen4_qsa": 10
+  },
+  "depths": [
+    {
+      "depth": 24,
+      "prefill_s": 1.35,
+      "prefill_tok_s": 17.8,
+      "prefill_chunk_tok_s_first_last": [
+        17.8,
+        17.8
+      ],
+      "active_gb_after_prefill": 30.03,
+      "graph_primitives": {
+        "CustomKernel": 390,
+        "Reshape": 265,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Slice": 73,
+        "Gather": 54,
+        "Split": 50,
+        "SliceUpdate": 50,
+        "Transpose": 40,
+        "ExpandDims": 34,
+        "RMSNorm": 34,
+        "Broadcast": 32,
+        "Multiply": 32,
+        "RoPE": 30,
+        "AsType": 22,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "Flatten": 10,
+        "AsStrided": 10,
+        "Depends": 10,
+        "ScaledDotProductAttention": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1401,
+      "sync": {
+        "median_ms": 14.873,
+        "p10_ms": 14.707,
+        "p90_ms": 15.046,
+        "tok_s": 67.24,
+        "build_median_ms": 2.268,
+        "eval_median_ms": 12.605
+      },
+      "pipelined": {
+        "median_ms": 11.43,
+        "p10_ms": 11.36,
+        "p90_ms": 11.532,
+        "tok_s": 87.49
+      },
+      "gpu_busy_pct_pipelined": 27,
+      "pipelined_while_sampled_ms": 11.464,
+      "trunk_only": {
+        "median_ms": 10.352,
+        "p10_ms": 10.248,
+        "p90_ms": 10.407,
+        "tok_s": 96.6
+      },
+      "head_cost_ms": 1.078,
+      "peak_gb": 30.57
+    },
+    {
+      "depth": 8192,
+      "prefill_s": 10.18,
+      "prefill_tok_s": 805.0,
+      "prefill_chunk_tok_s_first_last": [
+        872.8,
+        779.0
+      ],
+      "active_gb_after_prefill": 31.98,
+      "graph_primitives": {
+        "CustomKernel": 430,
+        "Reshape": 325,
+        "QuantizedMatmul": 95,
+        "Squeeze": 93,
+        "Slice": 63,
+        "Gather": 54,
+        "Split": 50,
+        "Transpose": 50,
+        "SliceUpdate": 50,
+        "RMSNorm": 44,
+        "RoPE": 40,
+        "ExpandDims": 34,
+        "Broadcast": 32,
+        "AsType": 32,
+        "Multiply": 32,
+        "Quantize": 17,
+        "Sum": 12,
+        "Sigmoid": 12,
+        "Flatten": 10,
+        "AsStrided": 10,
+        "BitwiseXor": 4,
+        "Concatenate": 4,
+        "Contiguous": 2,
+        "Remainder": 2,
+        "Divide": 2,
+        "CompiledSigmoidBroadcastBroadcastMultiply": 2,
+        "Add": 2,
+        "Equal": 1,
+        "Select": 1,
+        "Abs": 1,
+        "Maximum": 1,
+        "Sqrt": 1,
+        "Sign": 1,
+        "Convolution": 1,
+        "ArgReduce": 1
+      },
+      "graph_primitive_total": 1511,
+      "sync": {
+        "median_ms": 15.801,
+        "p10_ms": 15.547,
+        "p90_ms": 16.082,
+        "tok_s": 63.29,
+        "build_median_ms": 2.839,
+        "eval_median_ms": 12.962
+      },
+      "pipelined": {
+        "median_ms": 12.148,
+        "p10_ms": 12.089,
+        "p90_ms": 12.432,
+        "tok_s": 82.32
+      },
+      "gpu_busy_pct_pipelined": 10.5,
+      "pipelined_while_sampled_ms": 12.328,
+      "trunk_only": {
+        "median_ms": 11.183,
+        "p10_ms": 11.077,
+        "p90_ms": 11.265,
+        "tok_s": 89.42
+      },
+      "head_cost_ms": 0.965,
+      "peak_gb": 35.36
+    }
+  ]
+}

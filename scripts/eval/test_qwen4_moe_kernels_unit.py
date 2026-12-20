@@ -11,6 +11,9 @@ a bf16 router, no download, no server.
      the stock forward; one launch is built per dtype and width.
   3. Swap: patch_qwen4_moe swaps the block (also on top of patch 030), is idempotent,
      and leaves the swapped-from call reachable.
+  4. Router (patch 097, with its flag): a 256 x 2048 bf16 router (the checkpoint's) takes the kernel, whose
+     logits equal the float32 matmul bit for bit; this test's 64-expert router tiles
+     differently in MLX, fails the first-use check and keeps a float32 copy.
 
   python scripts/eval/test_qwen4_moe_kernels_unit.py   (sglang-100-qwen4 env)
 """
@@ -131,6 +134,22 @@ y = alone.layers[0](x)
 check("a stock block through the kernels stays near mlx-lm",
       max_diff(y, stock(x)) / max(float(mx.max(mx.abs(stock(x).astype(mx.float32)))), 1e-6) < 0.02)
 check("the swapped-from call is reachable", bool(mx.array_equal(alone.layers[0]._sglang_moe_base_call(x), stock(x))))
+
+print("4. router (patch 097)")
+gate = nn.Module()
+gate.gate = nn.Linear(2048, 256, bias=False)
+gate.gate.weight = (mx.random.normal((256, 2048)) * 0.03).astype(mx.bfloat16)
+check("without SGLANG_MLX_QWEN4_ROUTER_KERNEL the router keeps a float32 copy", not isinstance(mk._router(gate), str))
+gate.__dict__.pop("_sglang_moe_router")
+mk.ROUTER_KERNEL = True
+check("a 256 x 2048 bf16 router takes the kernel", mk._router(gate) == "kernel")
+check("a 64-expert router keeps a float32 copy", not isinstance(mk._router(base), str))
+equal = True
+for i in range(16):
+    x = (mx.random.normal((1, 1, 2048)) * (0.5, 2.0, 8.0)[i % 3]).astype(mx.bfloat16)
+    want = x.astype(mx.float32) @ gate.gate.weight.astype(mx.float32).T
+    equal = equal and bool(mx.array_equal(mk._router_logits(gate.gate.weight, x), want))
+check("router kernel logits equal the float32 matmul on sixteen rows", equal)
 
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:
