@@ -1,0 +1,28 @@
+  094 1024: rows 1: 1620 primitives, build 2.18 ms, sync 15.17, pipelined 12.02, +4 ms spin 12.78
+  094 1024: rows 2: 2430 primitives, build 2.08 ms, sync 19.50, pipelined 16.11, +4 ms spin 17.30
+  094 1024: rows 3: 2430 primitives, build 2.12 ms, sync 22.92, pipelined 19.45, +4 ms spin 19.55
+  094 1024: rows 4: 2430 primitives, build 2.12 ms, sync 26.95, pipelined 23.03, +4 ms spin 22.88
+  094 8192: rows 1: 1670 primitives, build 2.60 ms, sync 15.84, pipelined 12.49, +4 ms spin 14.49
+  094 8192: rows 2: 3130 primitives, build 2.81 ms, sync 21.88, pipelined 18.10, +4 ms spin 20.57
+  094 8192: rows 3: 3130 primitives, build 2.78 ms, sync 25.12, pipelined 21.60, +4 ms spin 23.10
+  094 8192: rows 4: 3190 primitives, build 2.75 ms, sync 30.05, pipelined 25.95, +4 ms spin 26.43
+  094 parts: rows 1: lm_head 1.146 ms (x1 = 1.15), moe 0.117 ms (x40 = 4.69), gdn 0.105 ms (x30 = 3.15), hc 0.036 ms (x80 = 2.87)
+  094 parts: rows 2: lm_head 1.123 ms (x1 = 1.12), moe 0.162 ms (x40 = 6.47), gdn 0.098 ms (x30 = 2.93), hc 0.041 ms (x80 = 3.26)
+  094 parts: rows 3: lm_head 1.244 ms (x1 = 1.24), moe 0.210 ms (x40 = 8.42), gdn 0.124 ms (x30 = 3.71), hc 0.050 ms (x80 = 3.98)
+  094 parts: rows 4: lm_head 1.646 ms (x1 = 1.65), moe 0.262 ms (x40 = 10.50), gdn 0.149 ms (x30 = 4.49), hc 0.056 ms (x80 = 4.50)
+  094 fidelity: oracle {"positions": 96, "kl_mean": 0.048937596421254205, "kl_max": 0.590512752532959, "max_logit_diff": 7.109375}
+  094 fidelity: wrong {"positions": 94, "kl_mean": 0.04981882795927866, "kl_max": 0.590512752532959, "max_logit_diff": 7.109375}
+PROBES-DONE 19:35
+benchmarks/perf/2026-12-19/qwen4-verify-rows/probes.sh: line 22: 11795 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+benchmarks/perf/2026-12-19/qwen4-verify-rows/probes.sh: line 33: 12901 Terminated: 15          ( while true; do
+    sleep 30; display_asleep || pmset displaysleepnow;
+done ) > /dev/null 2>&1
+| depth | plain ms / tok/s | base1 ms / tok/s | rows1 ms / tok/s | delta vs first | same text |
+|---|---|---|---|---|---|
+| 479 | 11.94 / 83.7 | 8.72 / 114.7 | 8.39 / 119.1 | +37.0%, +42.3% | yes, yes |
+| 3799 | 13.65 / 73.3 | 9.74 / 102.6 | 9.89 / 101.1 | +40.1%, +38.0% | yes, no |
+| 7583 | 13.58 / 73.6 | 10.72 / 93.3 | 9.60 / 104.2 | +26.7%, +41.5% | no, no |
+| 30391 | 13.73 / 72.8 | 11.07 / 90.3 | 10.68 / 93.6 | +24.0%, +28.5% | yes, yes |
+PLAIN-DONE 19:37

@@ -138,8 +138,20 @@ def main():
     ap.add_argument("--lazy", action="store_true")
     ap.add_argument("--submit-parts", type=int, default=5,
                     help="SGLANG_MLX_DECODE_SUBMIT_PARTS as the preset sets it (patches 038, 075); 1 is off")
+    ap.add_argument("--hc-rows", type=int, default=0, help="qwen4_hc_kernels.MAX_ROWS (0 keeps it)")
+    ap.add_argument("--verify-kernels", default="",
+                    help="SGLANG_MLX_QWEN4_VERIFY_KERNELS: verify rows through these kernels (gdn, hc)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if a.verify_kernels:
+        from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels, qwen4_hc_kernels
+
+        qwen4_gdn_kernels.VERIFY_ROWS = "gdn" in a.verify_kernels.split(",")
+        qwen4_hc_kernels.VERIFY_ROWS = "hc" in a.verify_kernels.split(",")
+    if a.hc_rows:
+        from sglang.srt.hardware_backend.mlx import qwen4_hc_kernels
+
+        qwen4_hc_kernels.MAX_ROWS = a.hc_rows
 
     from sglang.srt.hardware_backend.mlx.qwen4_mtp_draft import _context_cls, load_qwen4_mtp
 

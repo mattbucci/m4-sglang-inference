@@ -601,6 +601,10 @@ apply_preset() {
                 # builds the verify forward (same text; +4 to 6 % decode_ab, +4 % omp turns, +6 %
                 # on the six-prompt mix). Inert without a drafter.
                 export SGLANG_MLX_LAZY_DRAFTS="${SGLANG_MLX_LAZY_DRAFTS:-1}"
+                # Patch 094: a verify forward's rows take the GatedDeltaNet kernel (wrong drafts cut by
+                # running it again over the kept rows) and the hyper-connection kernels up to four rows
+                # (+4 % on the six-prompt mix, +3.5 / +6 % omp turns thinking off / on). Inert without a drafter.
+                export SGLANG_MLX_QWEN4_VERIFY_KERNELS="${SGLANG_MLX_QWEN4_VERIFY_KERNELS:-1}"
                 # MLX_MAX_MB_PER_BUFFER= (empty) keeps MLX's own limit.
                 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER-200}"
                 [[ -n "$MLX_MAX_MB_PER_BUFFER" ]] || unset MLX_MAX_MB_PER_BUFFER

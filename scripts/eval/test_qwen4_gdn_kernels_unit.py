@@ -6,10 +6,13 @@ qwen4_gdn_kernels.py). Random weights at Qwen4's head geometry (key and value he
   1. Decode rows: after a stock prefill, eight one-token steps through the kernel give
      the stock forward's output, conv window and recurrent state bit for bit, in bf16,
      with plain and 4-bit input projections.
-  2. Scope: a prefill (several rows), a masked call, a batch of two and a first step
+  2. Verify rows (patch 094): two to MAX_ROWS rows through the several-row kernel give
+     each row's output, the conv window and the state of as many one-row steps bit for
+     bit, and gdn_cut gives the caches after any number of kept rows.
+  3. Scope: a prefill (several rows), a masked call, a batch of two and a first step
      with no state take the stock forward; one launch is built per dtype.
-  3. Swap: patch_qwen4_gdn swaps the module, is idempotent, and leaves the stock call
-     reachable for prefill.
+  4. Swap: patch_qwen4_gdn swaps the module, is idempotent, leaves the stock call
+     reachable for prefill, and runs a verify forward's rows through the kernels.
 
   python scripts/eval/test_qwen4_gdn_kernels_unit.py   (sglang-100-qwen4 env)
 """
@@ -98,7 +101,50 @@ for quantize in (False, True):
     label = "4-bit" if quantize else "plain"
     check(f"{label} projections: eight steps bit-identical (output, conv window, state)", exact, f"max diff {worst}")
 
-print("2. scope")
+print("2. verify rows (patch 094)")
+for quantize in (False, True):
+    m = build(4, quantize)
+    start = ArraysCache(2)
+    m((mx.random.normal((1, 9, 256)) * 0.5).astype(mx.bfloat16), None, start)
+    label = "4-bit" if quantize else "plain"
+    for rows in (2, 3, 4, gk.MAX_ROWS):
+        xs = (mx.random.normal((1, rows, 256)) * 0.5).astype(mx.bfloat16)
+        many = ArraysCache(2)
+        many[0], many[1] = start[0], start[1]
+        got, record = gk.gdn_rows(m, xs, many)
+        one = ArraysCache(2)
+        one[0], one[1] = start[0], start[1]
+        after = []
+        outs = []
+        for i in range(rows):
+            outs.append(gk.gdn_decode(m, xs[:, i : i + 1], one))
+            after.append((one[0], one[1]))
+        alone = mx.concatenate(outs, axis=1)
+        mx.eval(got, alone, many[0], many[1], one[0], one[1])
+        check(f"{label}, {rows} rows: each output row, the conv window and the state are one-row steps' bit for bit",
+              bool(mx.array_equal(got, alone)) and bool(mx.array_equal(many[0], one[0]))
+              and bool(mx.array_equal(many[1], one[1])), f"max diff {max_diff(got, alone)}")
+        cuts_ok = True
+        for kept in range(rows):
+            conv, state = gk.gdn_cut(record, kept)
+            want_conv, want_state = (start[0], start[1]) if kept == 0 else after[kept - 1]
+            cuts_ok = cuts_ok and bool(mx.array_equal(conv, want_conv)) and bool(mx.array_equal(state, want_state))
+        check(f"{label}, {rows} rows: cut after each kept row gives that many one-row steps' caches", cuts_ok)
+    stock = ArraysCache(2)
+    stock[0], stock[1] = start[0], start[1]
+    xs = (mx.random.normal((1, 4, 256)) * 0.5).astype(mx.bfloat16)
+    want = m(xs, None, stock)
+    k4 = ArraysCache(2)
+    k4[0], k4[1] = start[0], start[1]
+    got, _ = gk.gdn_rows(m, xs, k4)
+    rel = max_diff(got, want) / max(float(mx.max(mx.abs(want.astype(mx.float32)))), 1e-6)
+    check(f"{label}: four kernel rows stay within 2 % of the stock four-row forward", rel < 0.02, rel)
+too_many = ArraysCache(2)
+too_many[0], too_many[1] = start[0], start[1]
+check("more rows than MAX_ROWS take the stock forward",
+      gk.gdn_rows(m, mx.random.normal((1, gk.MAX_ROWS + 1, 256)).astype(mx.bfloat16), too_many) is None)
+
+print("3. scope")
 m = build(1, False)
 cache = ArraysCache(2)
 m(mx.random.normal((1, 5, 256)).astype(mx.bfloat16), None, cache)
@@ -110,7 +156,7 @@ gk.gdn_decode(m, mx.random.normal((1, 1, 256)).astype(mx.bfloat16), cache)
 gk.gdn_decode(m, mx.random.normal((1, 1, 256)).astype(mx.bfloat16), cache)
 check("one launch per dtype", len(m.__dict__["_sglang_gdn_launches"]) == 1, m.__dict__["_sglang_gdn_launches"])
 
-print("3. swap")
+print("4. swap")
 holder = nn.Module()
 holder.layers = [build(2, False), build(3, False)]
 ref = copy.deepcopy(holder.layers[0])
@@ -126,6 +172,23 @@ check("decode through the swapped class matches the stock forward",
       bool(mx.array_equal(holder.layers[0](tok, None, c1), ref(tok, None, c2))))
 masked = holder.layers[0](tok, mx.array([[True]]), c1)
 check("a masked call runs (stock forward)", masked.shape == (1, 1, 256))
+from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows  # noqa: E402
+
+c3 = ArraysCache(2)
+c3[0], c3[1] = c1[0], c1[1]
+xs = mx.random.normal((1, 3, 256)).astype(mx.bfloat16)
+cs, cr = ArraysCache(2), ArraysCache(2)
+cs[0], cs[1] = cr[0], cr[1] = c1[0], c1[1]
+with verify_rows():
+    stock_rows = holder.layers[0](xs, None, cs)
+check("without SGLANG_MLX_QWEN4_VERIFY_KERNELS a verify forward's rows keep the stock forward",
+      bool(mx.array_equal(stock_rows, ref(xs, None, cr))))
+gk.VERIFY_ROWS = True  # SGLANG_MLX_QWEN4_VERIFY_KERNELS, as the runner sets it
+with verify_rows():
+    rows_out = holder.layers[0](xs, None, c1)
+steps = mx.concatenate([gk.gdn_decode(holder.layers[0], xs[:, i : i + 1], c3) for i in range(3)], axis=1)
+check("a verify forward's rows through the swapped class run the kernels",
+      bool(mx.array_equal(rows_out, steps)) and bool(mx.array_equal(c1[1], c3[1])))
 
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:

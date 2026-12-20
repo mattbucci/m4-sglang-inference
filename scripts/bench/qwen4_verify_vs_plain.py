@@ -18,6 +18,7 @@ import argparse
 import glob
 import json
 import os
+import sys
 from pathlib import Path
 
 import mlx.core as mx
@@ -36,13 +37,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="mlx-community/Qwen4-35B-A3B-4bit")
     ap.add_argument("--steps", type=int, default=96)
+    ap.add_argument("--fuse", default="", help="the census's fusions to install, e.g. the preset's "
+                    "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa")
+    ap.add_argument("--verify-kernels", default="",
+                    help="SGLANG_MLX_QWEN4_VERIFY_KERNELS: verify rows through these kernels (gdn, hc)")
+    ap.add_argument("--hc-rows", type=int, default=0, help="qwen4_hc_kernels.MAX_ROWS (0 keeps it)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels, qwen4_hc_kernels
+    from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+
+    if a.verify_kernels:
+        qwen4_gdn_kernels.VERIFY_ROWS = "gdn" in a.verify_kernels.split(",")
+        qwen4_hc_kernels.VERIFY_ROWS = "hc" in a.verify_kernels.split(",")
+    if a.hc_rows:
+        qwen4_hc_kernels.MAX_ROWS = a.hc_rows
     from mlx_lm.utils import load_model
     from transformers import AutoTokenizer
 
     snap = glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/models--{a.model.replace('/', '--')}/snapshots/*/"))[0]
     model, _ = load_model(Path(snap))
+    if a.fuse:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import mlx_decode_census as census
+
+        census.install_fusions(model, a.fuse.split(","))
     tok = AutoTokenizer.from_pretrained(snap)
     rendered = tok.apply_chat_template([{"role": "user", "content": PROMPT}], tokenize=False,
                                        add_generation_prompt=True, enable_thinking=False)
@@ -59,7 +78,8 @@ def main():
         stream.append(int(mx.argmax(logits).item()))
     mx.eval(ref_logits)
 
-    res = {"prompt_tokens": len(ids), "steps": a.steps}
+    res = {"prompt_tokens": len(ids), "steps": a.steps, "fuse": a.fuse, "verify_kernels": a.verify_kernels,
+           "hc_rows": a.hc_rows}
     for mode in ("oracle", "wrong"):
         cache = model.make_cache()
         mx.eval(model(mx.array([ids]), cache=cache))
@@ -72,7 +92,8 @@ def main():
                 drafts = [(stream[pos + 1] + 7) % 1000 + 5, (stream[pos + 2] + 11) % 1000 + 5]
             rows = [stream[pos]] + drafts
             capture.arm()
-            out = model(mx.array([rows]), cache=cache)[0]
+            with verify_rows():
+                out = model(mx.array([rows]), cache=cache)[0]
             rec = capture.take()
             kept = 1
             for j, d in enumerate(drafts):

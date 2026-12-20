@@ -9,7 +9,8 @@ qwen4_hc_kernels.py). Random weights, no download, no server.
      final mixer (no inject gates) too.
   2. Scope: more than 16 rows, float32 activations, unquantized projections and a module
      in training return None (the caller takes the composed path); one launch is built
-     per input shape.
+     per input shape. With VERIFY_ROWS (patch 094) a verify forward of up to
+     VERIFY_MAX_ROWS rows takes the kernels, each row as it runs alone.
   3. Swap: a tiny 4-bit Qwen4 patched with hc_kernels keeps prefill bit-identical to the
      patch 086 path (prefill rows never reach the kernels), decodes within bf16 rounding
      of it, and patching again without hc_kernels restores the 086 logits bit for bit.
@@ -131,6 +132,22 @@ check("one launch per input shape", len(m2.__dict__["_sglang_hc_launches"]) == 2
 
 hk.MAX_ROWS = 1
 check("two rows take the composed path in the server", hk.hc_read(module(H, R, 4, 64), mx.random.normal((1, 2, 4 * H)).astype(mx.bfloat16)) is None)
+
+from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows  # noqa: E402
+
+hk.VERIFY_ROWS = True  # SGLANG_MLX_QWEN4_VERIFY_KERNELS (patch 094), as the runner sets it
+mv = module(H, R, 4, 64)
+x4 = mx.random.normal((1, hk.VERIFY_MAX_ROWS, 4 * H)).astype(mx.bfloat16)
+check("outside a verify forward, several rows take the composed path", hk.hc_read(mv, x4) is None)
+with verify_rows():
+    many = hk.hc_read(mv, x4)
+    five = hk.hc_read(mv, mx.random.normal((1, hk.VERIFY_MAX_ROWS + 1, 4 * H)).astype(mx.bfloat16))
+alone = [hk.hc_read(mv, x4[:, i : i + 1]) for i in range(hk.VERIFY_MAX_ROWS)]
+check("a verify forward's rows take the kernels, each row as it runs alone bit for bit (patch 094)",
+      many is not None and all(bool(mx.array_equal(many[j][:, i : i + 1], alone[i][j]))
+                               for i in range(hk.VERIFY_MAX_ROWS) for j in range(2)))
+check("more verify rows than VERIFY_MAX_ROWS take the composed path", five is None)
+hk.VERIFY_ROWS = False
 
 print("3. swap")
 cfg = copy.deepcopy(CFG)

@@ -7,6 +7,8 @@ random Qwen4 built from mlx-lm's own classes; no download, no server.
      would: the attention keys and block keys, the GatedDeltaNet conv and recurrent
      states, the n-gram layer's short-conv window and token history. The next
      forward's logits then match as well.
+  1b. The same through the GatedDeltaNet kernels of patch 094 (heads of 128, bf16): the
+     capture records the kernels' rows and cuts the states with them.
   2. mark / restore puts every cache back to where the drafting forward started.
   3. The head: release names load (fold, expert split, block inject), the input
      fusion matches the upstream formula, a chain of drafts runs on its own cache, and
@@ -104,6 +106,41 @@ for rows, kept in [(3, 1), (3, 2), (4, 1), (2, 1), (6, 3)]:
     b = model(nxt, cache=ref)
     s2, w2 = same([a], [b], tol=5e-3)
     check(f"{rows} rows cut to {kept}: caches as a {kept}-row forward, next logits match", ok and s and s2, (worst, w2))
+
+print("1b. rollback through the GatedDeltaNet kernels (patch 094)")
+from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels as gk  # noqa: E402
+from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows  # noqa: E402
+
+wide = copy.deepcopy(CFG)
+# The kernels take key and value heads of 128, in bf16.
+wide["text_config"].update(linear_key_head_dim=128, linear_value_head_dim=128)
+mx.random.seed(1)
+kmodel = Model(ModelArgs.from_dict(wide))
+kparams = [(k, (mx.random.normal(v.shape) * 0.05).astype(mx.bfloat16))
+           for k, v in __import__("mlx.utils", fromlist=["tree_flatten"]).tree_flatten(kmodel.parameters())]
+kmodel.load_weights(kparams)
+mx.eval(kmodel.parameters())
+check("the kernels swap the GatedDeltaNet layers", gk.patch_qwen4_gdn(kmodel) == 3)
+gk.VERIFY_ROWS = True  # SGLANG_MLX_QWEN4_VERIFY_KERNELS, as the runner sets it
+kcapture = rb.Qwen4StateCapture(kmodel)
+for rows, kept in [(3, 1), (4, 0), (4, 2), (6, 5)]:
+    base = kmodel.make_cache()
+    mx.eval(kmodel(prompt, cache=base))
+    ref = copy.deepcopy(base)
+    draft_rows = mx.array([[101 + j for j in range(rows)]])
+    kcapture.arm()
+    with verify_rows():
+        mx.eval(kmodel(draft_rows, cache=base))
+    rec = kcapture.take()
+    kinds = {k for r in rec.values() for k in r if k.startswith("gdn")}
+    ok = kcapture.accept(cache=base, records=rec, kept=kept, rows=rows)
+    kcapture.set_offset(base, 37 + kept)
+    if kept:
+        with verify_rows():
+            mx.eval(kmodel(draft_rows[:, :kept], cache=ref))
+    s, worst = same(state_arrays(base), state_arrays(ref), tol=2e-2)
+    check(f"{rows} kernel rows cut to {kept}: recorded by the kernels, caches as a {kept}-row forward",
+          kinds == {"gdn_kernel"} and ok and s, (kinds, ok, worst))
 
 print("2. mark / restore")
 base = model.make_cache()
