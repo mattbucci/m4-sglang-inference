@@ -12,7 +12,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 - **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 92 tok/s
   on a prompt mix with its MTP head (84 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
-  model: 118 tok/s on the mix with its MTP head (100 plain); codegen, vision, video STRONG.
+  model: 118 tok/s on the mix with its MTP head (103 plain); codegen, vision, video STRONG.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**, 26 sealed instances: qwen36 patches 25 of 26 and resolves 12 in 96 min; the
@@ -34,7 +34,7 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 | Preset | Checkpoint (mlx-community) | Type | Wts | tok/s @1K / 8K / 32K | TTFT @32K | Context |
 |--------|---------------------------|------|:---:|:--------------------:|:---------:|:--------|
-| `qwen36` | `Qwen3.6-35B-A3B-4bit` + MTP head | MoE+DeltaNet+VL | 17 GB | 97.4 / 79.9 / 63.5 | 60 s | **256K validated** |
+| `qwen36` | `Qwen3.6-35B-A3B-4bit` + MTP head | MoE+DeltaNet+VL | 17 GB | 98.5 / 80.8 / 64.5 | 60 s | **256K validated** |
 | `coder-30b` | `Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ` | MoE (3B active) | 16 GB | 88.6 / 57.7 / 33.0 | 98 s | 32K measured, 256K label |
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 89.1 / 58.6 / 33.1 | 96 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
