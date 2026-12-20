@@ -11,7 +11,7 @@ the vision tower of the cached mlx-community/Qwen4-35B-A3B-4bit (about 1 GB, bf1
   4. Chunked inputs: the trunk's per-chunk embeddings and deltas, joined, equal the
      whole prompt's, from any start (a prefix-cache hit) and any chunk size.
 
-  HF_HUB_OFFLINE=1 python scripts/eval/test_qwen4_vision_unit.py   (sglang-100-qwen4 env)
+  HF_HUB_OFFLINE=1 python scripts/eval/test_qwen4_vision_unit.py   (sglang-101-qwen4 env)
 """
 import glob
 import json
@@ -67,7 +67,7 @@ print("2. tower")
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402

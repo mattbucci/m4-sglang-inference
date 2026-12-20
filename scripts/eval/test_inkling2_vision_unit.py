@@ -14,7 +14,7 @@ the vision tower of the cached mlx-community/Inkling-2-Mini-4bit.
      embed_inputs on the whole prompt, from any start (a prefix-cache hit) and any chunk
      size; decode past the prompt unbinds; a text-only chunk gets no embeddings.
 
-  HF_HUB_OFFLINE=1 python scripts/eval/test_inkling2_vision_unit.py   (sglang-100-inkling env)
+  HF_HUB_OFFLINE=1 python scripts/eval/test_inkling2_vision_unit.py   (sglang-101-inkling env)
 """
 import glob
 import io
@@ -38,11 +38,11 @@ try:
     from mlx_lm.models.inkling2.processor import Processor
     from mlx_lm.models.inkling2.vision import VisionModel
 except ImportError:
-    print("SKIP: this env's mlx-lm has no inkling2 (run in sglang-100-inkling)")
+    print("SKIP: this env's mlx-lm has no inkling2 (run in sglang-101-inkling)")
     sys.exit(0)
 
 from sglang.srt.hardware_backend.mlx import inkling2_vision  # noqa: E402
-from sglang.srt.multimodal.processors import inkling2 as proc  # noqa: E402
+from sglang.srt.multimodal.processors import inkling2_mlx as proc  # noqa: E402
 
 REPO = "mlx-community/Inkling-2-Mini-4bit"
 fails = []

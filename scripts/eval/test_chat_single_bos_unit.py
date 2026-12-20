@@ -9,7 +9,7 @@ Uses the cached gemma-4-26b-a4b-it-4bit and Qwen3.6-35B-A3B-4bit tokenizers; no 
      the text and the encoded prompt starts with exactly one BOS.
   2. A prompt without a leading BOS, or a tokenizer that adds none (Qwen), is left alone.
 
-  HF_HUB_OFFLINE=1 python scripts/eval/test_chat_single_bos_unit.py   (sglang-100 env)
+  HF_HUB_OFFLINE=1 python scripts/eval/test_chat_single_bos_unit.py   (sglang-101 env)
 """
 import os
 import sys

@@ -9,7 +9,7 @@ With the preset's decode kernels on, after a prefill, forwards of R = 1..4 rows 
 Also the graph's primitive count and its build time. The caches move back after each
 forward so the depth stays put.
 
-    python scripts/bench/qwen4_verify_rows_split.py --out <json>   (sglang-100-qwen4 env)
+    python scripts/bench/qwen4_verify_rows_split.py --out <json>   (sglang-101-qwen4 env)
 """
 import argparse
 import collections

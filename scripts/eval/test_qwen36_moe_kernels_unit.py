@@ -13,7 +13,7 @@ mlx-community/Qwen3.6-35B-A3B-4bit, no download, no server.
   3. Swap: patch_qwen36_moe swaps the block (also on top of patch 030), is idempotent, and
      leaves the swapped-from call reachable; patch_qwen4_moe leaves it alone.
 
-  python scripts/eval/test_qwen36_moe_kernels_unit.py   (sglang-100 env)
+  python scripts/eval/test_qwen36_moe_kernels_unit.py   (sglang-101 env)
 """
 import copy
 import importlib.util
@@ -28,7 +28,7 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
 if importlib.util.find_spec("mlx_vlm.models.qwen3_5_moe") is None:
-    print("SKIP: this env's mlx-vlm has no qwen3_5_moe (run in sglang-100)")
+    print("SKIP: this env's mlx-vlm has no qwen3_5_moe (run in sglang-101)")
     raise SystemExit(0)
 
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock  # noqa: E402

@@ -1,0 +1,1505 @@
+diff --git a/python/sglang/srt/arg_groups/mamba_hook.py b/python/sglang/srt/arg_groups/mamba_hook.py
+index 0aa4d0440a..cae3171702 100644
+--- a/python/sglang/srt/arg_groups/mamba_hook.py
++++ b/python/sglang/srt/arg_groups/mamba_hook.py
+@@ -160,7 +160,12 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
+ 
+ def validate_mamba_no_buffer(view, model_arch: str):
+     assert view.page_size in (1, None), "no_buffer only supports page_size=1."
+-    assert view.disable_overlap_schedule, (
++    from sglang.srt.environ import envs
++    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++    assert view.disable_overlap_schedule or (
++        use_mlx() and envs.SGLANG_MLX_HYBRID_OVERLAP.get()
++    ), (
+         "no_buffer do not support overlap schedule. Try to set disable_overlap_schedule=True."
+     )
+     assert view.attention_backend != "trtllm_mha", (
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index 5cadb67f0d..38958c39de 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -523,6 +523,15 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
+             layer_type == "mamba"
+             for layer_type in getattr(hf_config, "layer_types", [])
+         )
++    # The MLX backend keeps sliding-window prefix KV in auxiliary snapshots
++    # and needs the same no_buffer bookkeeping as a hybrid SSM model.
++    from sglang.srt.hardware_backend.mlx.swa_prefix import (
++        mlx_snapshots_sliding_window_prefix,
++    )
++
++    in_branch = in_branch or mlx_snapshots_sliding_window_prefix(
++        hf_config, disable_radix_cache=bool(view.disable_radix_cache)
++    )
+     # Specs registered by config predicate (archs=[]) are only reachable
+     # through the HF config, not the architecture name.
+     spec = get_linear_attn_spec(hf_config)
+@@ -550,7 +559,11 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
+             declared["mamba_radix_cache_strategy"] = "extra_buffer"
+         else:
+             declared["mamba_radix_cache_strategy"] = "no_buffer"
+-            declared["disable_overlap_schedule"] = True
++            # MLX can keep its pipelined decode loop: the runner hands the
++            # radix insert the pre-lookahead auxiliary state (model_runner
++            # ``_lookahead_aux_base``).
++            if not (use_mlx() and envs.SGLANG_MLX_HYBRID_OVERLAP.get()):
++                declared["disable_overlap_schedule"] = True
+     return declared
+ 
+ 
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 14b892b479..1ccd1794cf 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1382,6 +1382,20 @@ class Envs:
+     SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
+     # MLX buffer-cache cap in GB.
+     SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
++    # MLX wired-memory limit in GB. Unset: the max recommended working set.
++    # 0: no wired limit (no residency-set traffic).
++    SGLANG_MLX_WIRED_LIMIT_GB = EnvFloat(None)
++    # Keep the pipelined (overlap) decode loop for hybrid models that use the
++    # radix cache. The runner snapshots the auxiliary state a chained
++    # lookahead step was built on, so a request that finishes under the
++    # lookahead still donates the state that matches its radix key.
++    SGLANG_MLX_HYBRID_OVERLAP = EnvBool(False)
++    # Chained decode steps skip prepare_for_decode, so the scheduler owns one
++    # pool slot per fresh decode launch and a finished request donates only
++    # that much of its output to the radix tree. With this set, the release
++    # allocates the slots for the rest of the committed output first, so the
++    # whole reply is keyed.
++    SGLANG_MLX_COMMIT_CHAINED = EnvBool(False)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_contract.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_contract.py
+index f4b824f52f..517797720e 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_contract.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_contract.py
+@@ -83,18 +83,32 @@ def get_container_window_size(model: Any) -> int | None:
+     return first_present_attr(language_model_container(model), WINDOW_SIZE_ATTRS)
+ 
+ 
++def _window_declaration(container: Any) -> tuple[Any, int | None]:
++    """``(layer_types, window)`` from the container, else from its ``args``.
++
++    mlx-lm models keep their ``ModelArgs`` on ``args``; some (flint, ...)
++    expose ``layer_types`` and the scalar window only there.
++    """
++    for source in (container, getattr(container, "args", None)):
++        if source is None:
++            continue
++        layer_types = getattr(source, "layer_types", None)
++        window_size = first_present_attr(source, WINDOW_SIZE_ATTRS)
++        if layer_types and window_size is not None:
++            return layer_types, window_size
++    return None, None
++
++
+ def get_layer_window_sizes(model: Any) -> dict[int, int | None]:
+     """Per-layer sliding-window sizes from the mlx-lm container convention.
+ 
+     Containers such as gpt_oss or olmo3 expose ``layer_types`` (one entry
+     per layer, ``"sliding_attention"`` marking windowed layers) plus a
+-    scalar window (see ``WINDOW_SIZE_ATTRS``).  Returns
+-    ``{layer_idx: window or None}``, or ``{}`` when the model does not
++    scalar window (see ``WINDOW_SIZE_ATTRS``), directly or on ``args``.
++    Returns ``{idx: window or None}``, or ``{}`` when the model does not
+     follow the convention.
+     """
+-    container = language_model_container(model)
+-    layer_types = getattr(container, "layer_types", None)
+-    window_size = first_present_attr(container, WINDOW_SIZE_ATTRS)
++    layer_types, window_size = _window_declaration(language_model_container(model))
+     if not layer_types or window_size is None:
+         return {}
+     return {
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+index 78f371bc10..8872fab3aa 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+@@ -109,6 +109,22 @@ class ContiguousAttentionKVCache:
+             return ()
+         return (self.keys, self.values)
+ 
++    def reserve(self, required: int) -> None:
++        """Pre-size to at least *required* tokens; only valid while empty.
++
++        Dropping any existing buffers lets the next write lazily allocate at
++        the new size — one allocation at the exact target instead of the
++        doubling ladder, whose 131072→262144 step transiently holds old+new
++        buffers plus a copy across every attention layer (the observed 192K
++        prefill killer).
++        """
++        if required <= self.max_seq_len:
++            return
++        assert self.offset == 0, "reserve() requires an empty cache"
++        self.max_seq_len = required
++        self.keys = None
++        self.values = None
++
+     def _grow(self, required: int) -> None:
+         """Double the buffer until it can hold *required* tokens."""
+         new_max = self.max_seq_len
+@@ -187,11 +203,49 @@ class WindowedAttentionKVCache:
+ 
+     @property
+     def state(self):
+-        """Arrays for ``mx.eval`` unpacking."""
++        """Arrays for ``mx.eval`` unpacking (the live buffers, no copy)."""
+         if self.keys is None:
+             return ()
+         return (self.keys, self.values)
+ 
++    @state.setter
++    def state(self, value) -> None:
++        """Install buffers holding exactly the kept trailing window.
++
++        The counterpart of :meth:`snapshot_state`: ``value`` is ``()`` for an
++        empty cache or ``(keys, values)`` with ``kept`` tokens on axis 2. The
++        next :meth:`_append` grows the buffer to its working capacity and
++        copies the window forward, so no capacity is assumed here. ``offset``
++        is restored separately (it is a plain attribute).
++        """
++        if not value:
++            self.keys = None
++            self.values = None
++            self._local = 0
++            return
++        keys, values = value
++        self.keys = keys
++        self.values = values
++        self._local = keys.shape[2]
++
++    def snapshot_state(self):
++        """Compact state for an auxiliary-state snapshot.
++
++        Only the kept trailing window (``min(local, window)`` tokens) can ever
++        be read again, so a prefix snapshot stores just that slice -- about
++        ``2 * window`` tokens less than the live buffer after a prefill
++        chunk. ``state`` keeps returning the live buffers because it is handed
++        to ``mx.async_eval`` every step, where a slice would cost a copy.
++        """
++        if self.keys is None:
++            return ()
++        kept = min(self._local, self.window)
++        start = self._local - kept
++        return (
++            self.keys[:, :, start : self._local, :],
++            self.values[:, :, start : self._local, :],
++        )
++
+     def reset(self) -> None:
+         """Reset for reuse, keeping allocated buffers."""
+         self.offset = 0
+@@ -277,6 +331,15 @@ class PoolBackedAttentionKVCache:
+     Each ``update_and_fetch`` gathers this layer's prefix from the pool
+     on demand, keeping operations in the lazy compute graph.  Convert to
+     ``ContiguousAttentionKVCache`` via ``to_contiguous`` after the forward pass.
++
++    Consecutive forwards on one instance append, as on every other cache:
++    the first call gathers the pool prefix and the chunks already fetched
++    stay in front of each later one. A chunk split across two calls (the
++    runner's last-position logits run the trunk on all but the last token,
++    then the model on that token) therefore attends to the same keys as a
++    single call. Re-gathering ``slots[:offset]`` on the later call instead
++    would drop the first call's tokens: the pool holds nothing for them
++    until the request syncs after the forward.
+     """
+ 
+     __slots__ = (
+@@ -328,10 +391,14 @@ class PoolBackedAttentionKVCache:
+     def update_and_fetch(
+         self, keys: mx.array, values: mx.array
+     ) -> tuple[mx.array, mx.array]:
+-        """Gather cached prefix from pool, concatenate with new K/V."""
++        """Append new K/V; return the pool prefix plus every chunk fetched so far."""
+         S = keys.shape[2]
+ 
+-        if self.offset > 0:
++        if self._full_keys is not None:
++            # A chunk is already in front: extend it, the pool prefix included.
++            k_all = mx.concatenate([self._full_keys, keys], axis=2)
++            v_all = mx.concatenate([self._full_values, values], axis=2)
++        elif self.offset > 0:
+             k_cached, v_cached = self._pool.get_kv(
+                 self._layer_idx, self._slots[: self.offset]
+             )
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 95aa361510..db3f47cb01 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -222,8 +222,11 @@ class MLXAttentionWrapper(nn.Module):
+         object.__setattr__(self, "_has_q_norm", hasattr(inner, "q_norm"))
+         object.__setattr__(self, "_has_k_norm", hasattr(inner, "k_norm"))
+         # Only pass sinks when the module has them: the kwarg requires a
+-        # recent mlx and must not constrain models without sinks.
++        # recent mlx and must not constrain models without sinks. gpt_oss
++        # names the learned per-head sink ``sinks``; flint ``softmax_offset``.
+         sinks = getattr(inner, "sinks", None)
++        if sinks is None:
++            sinks = getattr(inner, "softmax_offset", None)
+         object.__setattr__(self, "_sinks", sinks)
+         object.__setattr__(
+             self, "_sink_kwargs", {} if sinks is None else {"sinks": sinks}
+@@ -301,7 +304,10 @@ class MLXAttentionWrapper(nn.Module):
+         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
+         window = self._window_size
+ 
+-        if ctx.aot.rope is not None and window is None:
++        if inner.rope is None:
++            # NoPE layer (flint's full-attention layers): no rotation at all.
++            pass
++        elif ctx.aot.rope is not None and window is None:
+             # AOT path: real .metallib RoPE + fused scatter into this layer's
+             # pool buffer.
+             queries, keys = self._rope_custom_aot(
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index 2d38aad435..4d9e32c073 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -66,7 +66,13 @@ class _CacheSnapshot:
+ 
+ 
+ def _snapshot_cache(cache: Any) -> _CacheSnapshot:
+-    state = _clone_tree(getattr(cache, "state", ()))
++    # A cache may offer a compact ``snapshot_state()`` next to its live
++    # ``state`` (WindowedAttentionKVCache: the kept window instead of the
++    # whole working buffer); ``state`` stays the eval-time view.
++    if hasattr(cache, "snapshot_state"):
++        state = _clone_tree(cache.snapshot_state())
++    else:
++        state = _clone_tree(getattr(cache, "state", ()))
+     meta_state = (
+         _clone_tree(cache.meta_state) if hasattr(cache, "meta_state") else _MISSING
+     )
+@@ -81,6 +87,28 @@ def _snapshot_cache(cache: Any) -> _CacheSnapshot:
+     return _CacheSnapshot(state=state, meta_state=meta_state, attrs=attrs)
+ 
+ 
++class FrozenCacheView:
++    """What ``_snapshot_cache`` reads from a layer cache, pinned at one moment.
++
++    Holds array handles only (no data copies, no evaluation), so taking one
++    per snapshot layer before a chained decode step costs a few small
++    allocations. The model then rebinds or overwrites the live cache's
++    entries with the next step's lazy arrays while this view keeps the state
++    the step was built on.
++    """
++
++    def __init__(self, cache: Any):
++        if hasattr(cache, "snapshot_state"):
++            self.state = _clone_tree(cache.snapshot_state())
++        else:
++            self.state = _clone_tree(getattr(cache, "state", ()))
++        if hasattr(cache, "meta_state"):
++            self.meta_state = _clone_tree(cache.meta_state)
++        for name in _CACHE_ATTRS:
++            if hasattr(cache, name):
++                setattr(self, name, _clone_tree(getattr(cache, name)))
++
++
+ def _restore_cache(cache: Any, snapshot: _CacheSnapshot) -> None:
+     cache.state = _clone_tree(snapshot.state)
+     if snapshot.meta_state is not _MISSING and hasattr(cache, "meta_state"):
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 0ca71de48b..9f25a61219 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -10,7 +10,10 @@ layers use a fixed-size ``WindowedAttentionKVCache`` on both KV paths,
+ and auxiliary layers use native ``mlx-lm`` cache objects.
+ 
+ The shared pool stores full-attention layers only, so no cross-request
+-SWA prefix KV exists: a radix prefix hit on a sliding-window model
++SWA prefix KV exists in it.  With the radix cache on, the windowed caches
++are instead snapshotted through the auxiliary-state pool at the prefix
++boundaries the tree names and restored on an exact hit
++(``swa_prefix.py``); with the radix cache off, a sliding-window model
+ recomputes the whole prefix (a trailing-band rebuild is inexact because
+ window receptive fields chain backwards through layers).  The
+ scheduler's slot bookkeeping is untouched.
+@@ -33,7 +36,6 @@ import mlx.core as mx
+ import numpy as np
+ import psutil
+ from mlx.utils import tree_flatten
+-from mlx_lm import load as mlx_lm_load
+ from mlx_lm.utils import quantize_model as mlx_lm_quantize_model
+ 
+ from sglang.srt.environ import envs
+@@ -59,10 +61,12 @@ from sglang.srt.hardware_backend.mlx.kv_cache import (
+     set_context,
+     uses_sliding_window_attention,
+ )
++from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import FrozenCacheView
+ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+     ensure_remote_code_allowed,
+     resolve_model_directory,
+ )
++from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx.sampling import (
+     GREEDY_PARAMS,
+     MlxLazyLogprobs,
+@@ -142,6 +146,9 @@ class MlxPendingDecode:
+     # Never holds a grammar mask on the chained path: grammar batches are
+     # not chain_safe, so their pendings never become a chain root.
+     edit_rows: mx.array | None = None
++    # Nonzero for a chained step that recorded a pre-lookahead auxiliary
++    # state (``MlxModelRunner._lookahead_aux_base``) at launch.
++    chain_seq: int = 0
+ 
+ 
+ _MLX_QUANTIZATION_PRESETS: dict[str, tuple[int, int]] = {
+@@ -197,6 +204,10 @@ class MlxModelRunner:
+     # ``_trunk`` is the headless trunk, resolved in _load_model.
+     _trunk = None
+     _enable_sampling = False
++    _snapshot_swa = False
++    _snapshot_layer_indices: tuple[int, ...] = ()
++    _has_snapshot_state = False
++    _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+ 
+@@ -258,12 +269,28 @@ class MlxModelRunner:
+ 
+         self._load_model()
+ 
+-        # Pin MLX allocations to prevent OS paging
++        # Pin MLX allocations to prevent OS paging. A nonzero wired limit puts
++        # every newly created Metal buffer into a residency set and commits the
++        # set on each add and each release. On macOS 26.x that add/remove and
++        # commit traffic can panic the kernel in IOGPUFamily ("completeMemory()
++        # prepare count underflow", ml-explore/mlx#3186); with no wired limit
++        # MLX never touches the residency set. SGLANG_MLX_WIRED_LIMIT_GB unset
++        # keeps the upstream limit (max recommended working set), 0 skips the
++        # call, and a positive value wires at most that many GB.
+         device_info = mx.device_info()
+         max_wired = int(device_info.get("max_recommended_working_set_size", 0))
++        wired_limit_gb = envs.SGLANG_MLX_WIRED_LIMIT_GB.get()
++        if wired_limit_gb is not None:
++            if wired_limit_gb < 0:
++                raise ValueError(
++                    f"SGLANG_MLX_WIRED_LIMIT_GB must be >= 0, got {wired_limit_gb}"
++                )
++            max_wired = min(int(wired_limit_gb * (1024**3)), max_wired)
+         if max_wired > 0:
+             mx.set_wired_limit(max_wired)
+             logger.info(f"Wired memory limit set to {max_wired / (1024**3):.1f} GB")
++        else:
++            logger.info("Wired memory limit not set; MLX buffers stay pageable")
+ 
+         patch_model_attention(self.model)
+ 
+@@ -292,6 +319,23 @@ class MlxModelRunner:
+                 "MLX runner does not support models with both auxiliary "
+                 "cache state and sliding-window attention layers."
+             )
++        # Sliding-window layers join the auxiliary snapshot set when the radix
++        # cache is on: their windowed caches are stored at the prefix
++        # boundaries the tree names and restored on an exact hit
++        # (hardware_backend/mlx/swa_prefix.py). Without the radix cache nothing
++        # is ever restored, so the per-chunk snapshots are skipped.
++        self._snapshot_swa = (
++            self._cache_layout.has_sliding_window_layers
++            and not self.disable_radix_cache
++        )
++        self._snapshot_layer_indices = tuple(
++            self._cache_layout.auxiliary_layer_indices
++        ) + (
++            tuple(self._cache_layout.swa_attention_layer_indices)
++            if self._snapshot_swa
++            else ()
++        )
++        self._has_snapshot_state = bool(self._snapshot_layer_indices)
+         if self._cache_layout.has_auxiliary_state:
+             self._maybe_adapt_compact_cache_model()
+             self._model_embed, self._model_norm, self._model_lm_head = (
+@@ -311,7 +355,10 @@ class MlxModelRunner:
+             ),
+             "rope",
+         )
+-        self._max_seq_len = 4096  # doubles on overflow
++        # Initial per-request attention-cache capacity. Requests whose known
++        # total length exceeds it are pre-sized at acquisition (reserve());
++        # anything else grows by doubling on overflow.
++        self._max_seq_len = 4096
+ 
+         self._req_caches: dict[str, list[Any]] = {}
+         self._req_token_ids: dict[str, list[int]] = {}
+@@ -323,10 +370,22 @@ class MlxModelRunner:
+         self._req_to_token_pool: ReqToTokenPool | None = None
+         self._req_pool_idx: dict[str, int] = {}
+         self._req_synced_offset: dict[str, int] = {}
++        # Per request: (chain_seq, {layer_idx: FrozenCacheView}) — the
++        # auxiliary state the newest launched-but-unfinalised chained decode
++        # step was built on. A request that finishes while that lookahead is
++        # in flight donates this state, which matches its radix key; the live
++        # caches have already consumed one more token.
++        self._lookahead_aux_base: dict[str, tuple[int, dict[int, Any]]] = {}
++        self._chain_seq = 0
+ 
+         self._pool_size = self._compute_pool_size(pool_size)
+         self._aot_kernels = self._build_aot_kernels()
+ 
++    @property
++    def snapshots_sliding_window_prefix(self) -> bool:
++        """Sliding-window prefix KV is kept in auxiliary-state snapshots."""
++        return self._snapshot_swa
++
+     def _maybe_adapt_compact_cache_model(self):
+         """Install :class:`_CompactCacheModel` when ``make_cache`` is compact.
+ 
+@@ -382,18 +441,40 @@ class MlxModelRunner:
+             )
+         return cache
+ 
+-    def _acquire_cache(self) -> list[Any]:
+-        """Get a reusable cache list from the pool, or create a new one."""
++    def _acquire_cache(self, required_len: int | None = None) -> list[Any]:
++        """Get a reusable cache list from the pool, or create a new one.
++
++        ``required_len`` pre-sizes the full-attention caches to the request's
++        total expected length (copy-free: the caches are empty here), so a
++        deep prefill never walks the doubling ladder. Sliding-window caches
++        are bounded by their window and need no pre-size.
++        """
+         if not self._cache_layout.has_auxiliary_state and self._cache_pool:
+             cache = self._cache_pool.pop()
+             for c in cache:
+                 c.reset()
+-            return cache
+-        return self._new_native_cache()
++        else:
++            cache = self._new_native_cache()
++        if required_len is not None and required_len > self._max_seq_len:
++            for layer_idx in self._cache_layout.full_attention_layer_indices:
++                cache[layer_idx].reserve(required_len)
++        return cache
+ 
+     def _release_cache(self, cache: list[Any]) -> None:
+-        """Return a cache list to the pool for reuse."""
++        """Return a cache list to the pool for reuse.
++
++        Pre-sized deep-request buffers are dropped back to the default size
++        first (``reset()`` keeps allocated buffers), so the pool never hoards
++        multi-GB caches for short requests.
++        """
+         if not self._cache_layout.has_auxiliary_state:
++            for layer_idx in self._cache_layout.full_attention_layer_indices:
++                c = cache[layer_idx]
++                if c.max_seq_len > self._max_seq_len:
++                    c.offset = 0
++                    c.max_seq_len = self._max_seq_len
++                    c.keys = None
++                    c.values = None
+             self._cache_pool.append(cache)
+ 
+     def _first_attention_cache(self, cache: list[Any]) -> Any:
+@@ -401,7 +482,7 @@ class MlxModelRunner:
+ 
+     def _get_auxiliary_state_pool_index(self, req_pool_idx: int) -> Any | None:
+         if (
+-            not self._cache_layout.has_auxiliary_state
++            not self._has_snapshot_state
+             or self._req_to_token_pool is None
+             or not hasattr(self._req_to_token_pool, "get_auxiliary_state_indices")
+         ):
+@@ -419,7 +500,7 @@ class MlxModelRunner:
+         return pool.restore_cache(
+             pool_index,
+             cache,
+-            self._cache_layout.auxiliary_layer_indices,
++            self._snapshot_layer_indices,
+         )
+ 
+     def _store_auxiliary_state(self, req_pool_idx: int, cache: list[Any]) -> None:
+@@ -430,16 +511,37 @@ class MlxModelRunner:
+         pool.store_cache(
+             pool_index,
+             cache,
+-            self._cache_layout.auxiliary_layer_indices,
++            self._snapshot_layer_indices,
+         )
+ 
+-    def store_auxiliary_state_for_request(self, req_id: str) -> None:
+-        """Snapshot native auxiliary state before scheduler-owned radix insert."""
++    def store_auxiliary_state_for_request(
++        self, req_id: str, key_len: int | None = None
++    ) -> bool:
++        """Snapshot the request's auxiliary state for the radix insert.
++
++        *key_len* is the length of the key the scheduler is about to insert.
++        Returns False, storing nothing, when the runner holds no state after
++        exactly that many tokens: the caller must then skip the insert, since
++        auxiliary state cannot be shortened with the key.
++        """
++        if not self._has_snapshot_state:
++            return True
+         req_pool_idx = self._req_pool_idx.get(req_id)
+         cache = self._req_caches.get(req_id)
+         if req_pool_idx is None or cache is None:
+-            return
++            return False
++        # The newest token in the list has been sampled but not consumed by
++        # a finalised step.
++        state_len = len(self._req_token_ids[req_id]) - 1
++        if key_len is not None and key_len != state_len:
++            return False
++        base = self._lookahead_aux_base.get(req_id)
++        if base is not None:
++            # A chained lookahead step is in flight: the live caches are one
++            # token past the request's last committed position.
++            cache = base[1]
+         self._store_auxiliary_state(req_pool_idx, cache)
++        return True
+ 
+     def _select_auxiliary_state_track_len(
+         self,
+@@ -450,7 +552,7 @@ class MlxModelRunner:
+         req: Any | None,
+     ) -> int | None:
+         if (
+-            not self._cache_layout.has_auxiliary_state
++            not self._has_snapshot_state
+             or req is None
+             or new_token_count <= 0
+         ):
+@@ -479,7 +581,7 @@ class MlxModelRunner:
+         if (
+             req is None
+             or track_len is None
+-            or not self._cache_layout.has_auxiliary_state
++            or not self._has_snapshot_state
+         ):
+             return
+         pool = self._get_auxiliary_state_pool()
+@@ -503,7 +605,7 @@ class MlxModelRunner:
+         pool.store_cache(
+             track_buffer[0],
+             cache,
+-            self._cache_layout.auxiliary_layer_indices,
++            self._snapshot_layer_indices,
+         )
+         req.kv.mamba_last_track_seqlen = track_len
+ 
+@@ -512,13 +614,20 @@ class MlxModelRunner:
+     ) -> list[Any]:
+         """Build a prefill cache list gathering *prefix_len* pool tokens.
+ 
+-        Only reachable without sliding-window layers (SWA prefix hits
+-        recompute instead), so every attention layer here is pool-backed.
++        Full-attention layers gather from the pool. Sliding-window layers get
++        an empty windowed cache that the caller restores from the request's
++        auxiliary snapshot (only reachable with
++        ``snapshots_sliding_window_prefix``; otherwise SWA prefix hits
++        recompute and never get here).
+         """
+         assert self._attention_kv_pool is not None
+         slot_ids_mx = mx.array(prefix_slot_ids, dtype=mx.int32)
+         cache = self._new_cache_skeleton()
+         for layer_idx in self._cache_layout.attention_layer_indices:
++            window = self._cache_layout.window_size(layer_idx)
++            if window is not None:
++                cache[layer_idx] = WindowedAttentionKVCache(window)
++                continue
+             cache[layer_idx] = PoolBackedAttentionKVCache(
+                 self._attention_kv_pool,
+                 self._cache_layout.full_kv_pool_index(layer_idx),
+@@ -527,13 +636,24 @@ class MlxModelRunner:
+             )
+         return cache
+ 
+-    def _materialize_pool_backed_attention(self, cache: list[Any]) -> list[Any]:
+-        contiguous_cache = self._acquire_cache()
+-        for layer_idx in self._cache_layout.attention_layer_indices:
++    def _materialize_pool_backed_attention(
++        self, cache: list[Any], required_len: int | None = None
++    ) -> list[Any]:
++        """Copy pool-backed full-attention KV into a contiguous cache.
++
++        ``required_len`` pre-sizes the contiguous caches exactly as a cold
++        prefill's ``_acquire_cache`` does, so a prefix hit's decode does not
++        walk the growth ladder either.
++        """
++        contiguous_cache = self._acquire_cache(required_len)
++        for layer_idx in self._cache_layout.full_attention_layer_indices:
+             pbc = cache[layer_idx]
+             contiguous_cache[layer_idx].update_and_fetch(
+                 pbc._full_keys, pbc._full_values
+             )
++        # Windowed and auxiliary caches already hold the request's state.
++        for layer_idx in self._cache_layout.swa_attention_layer_indices:
++            contiguous_cache[layer_idx] = cache[layer_idx]
+         for layer_idx in self._cache_layout.auxiliary_layer_indices:
+             contiguous_cache[layer_idx] = cache[layer_idx]
+         return contiguous_cache
+@@ -679,14 +799,11 @@ class MlxModelRunner:
+             )
+             return
+ 
+-        # We need the config dict to pass into quantize_model so it knows tied/embedding
+-        # layout. return_config=True is cheap and ignored when no quantization is requested.
+-        loaded = mlx_lm_load(
+-            str(model_dir),
+-            tokenizer_config={"trust_remote_code": self.trust_remote_code},
+-            return_config=True,
++        # The config dict feeds quantize_model (tied/embedding layout); the
++        # tokenizer is SGLang's, so only the model is loaded here.
++        self.model, config = load_text_model(
++            model_dir, trust_remote_code=self.trust_remote_code
+         )
+-        self.model, _tokenizer, config = loaded
+ 
+         if self._quantization in _MLX_QUANTIZATION_PRESETS:
+             bits, group_size = _MLX_QUANTIZATION_PRESETS[self._quantization]
+@@ -897,7 +1014,7 @@ class MlxModelRunner:
+         if self.disable_radix_cache:
+             return
+         num_pool_layers = self._cache_layout.num_full_attention_layers
+-        if self._cache_layout.has_sliding_window_layers:
++        if self._cache_layout.has_sliding_window_layers and not self._snapshot_swa:
+             # Allocating it anyway would burn the whole auto-sized KV budget
+             # (_compute_pool_size fills mem_fraction_static) on a write-only
+             # buffer.  This also disables the fused AOT RoPE + pool-scatter
+@@ -1033,6 +1150,24 @@ class MlxModelRunner:
+             ]
+         )
+         self._attention_kv_pool.set_kv_all_layers(slot_ids_mx, k_all, v_all)
++        self._pool_dirty = True
++
++    def pending_pool_arrays(self) -> list[mx.array]:
++        """Pool buffers with unevaluated scatters, for the caller's ``mx.eval``.
++
++        ``_sync_new_kv_to_pool`` builds each scatter lazily and nothing reads
++        the pool until a prefix hit gathers from it, so left alone the
++        scatters chain across chunks and requests. Every unevaluated scatter
++        pins the request KV buffers it reads (their next in-place write then
++        copies the whole buffer) and the pool version it replaces: a cold
++        13K-token prefill on the flint pool bottomed 6 GB below the radix-off
++        run and the pinned buffers outlived a cache flush. Evaluating the
++        latest buffers runs the chain with donation, in place.
++        """
++        if not self._pool_dirty or self._attention_kv_pool is None:
++            return []
++        self._pool_dirty = False
++        return self._attention_kv_pool.all_buffers()
+ 
+     def _sync_decode_kv_to_pool(self, req_id: str, end: int | None = None) -> None:
+         """Sync un-flushed decode KV for *req_id* to the shared pool, up to
+@@ -1068,6 +1203,11 @@ class MlxModelRunner:
+         scheduler may reuse once released."""
+         if not self.disable_radix_cache:
+             self._sync_decode_kv_to_pool(req_id, end=owned_len)
++            pool_arrays = self.pending_pool_arrays()
++            if pool_arrays:
++                # Outside a forward launch: submit the scatter now so the
++                # released cache is not pinned until the next prefix hit.
++                mx.async_eval(*pool_arrays)
+         self._req_pool_idx.pop(req_id, None)
+ 
+     def decode_batch(self, req_ids: list[str]) -> list[int]:
+@@ -1115,6 +1255,14 @@ class MlxModelRunner:
+         prefills route through the full-prompt paths below.
+         """
+         prefix_len = len(prefix_slot_ids)
++        # Pre-size target: the full prompt (origin_input_ids covers chunks
++        # that have not arrived yet) plus the decode budget. Continuation
++        # chunks reuse this cache via _req_caches, so sizing here covers the
++        # whole chunked prefill.
++        required_len: int | None = None
++        if req is not None:
++            max_new = req.sampling_params.max_new_tokens or 0
++            required_len = len(req.origin_input_ids) + max_new + 8
+         model_kwargs: dict = {}
+         if pixel_values is not None:
+             model_kwargs["pixel_values"] = pixel_values
+@@ -1134,7 +1282,7 @@ class MlxModelRunner:
+             )
+ 
+         if self.disable_radix_cache:
+-            cache = self._acquire_cache()
++            cache = self._acquire_cache(required_len)
+             input_ids = mx.array([new_token_ids], dtype=mx.int32)
+             lazy_token, lazy_logprobs = self._forward_lazy_token(
+                 input_ids,
+@@ -1177,7 +1325,13 @@ class MlxModelRunner:
+         # exact: each rebuilt position needs its own window of exact hidden
+         # states, and that dependency chains back through every layer. Only the
+         # run is clamped -- slot ids and synced offsets stay unclamped.
+-        if prefix_len > 0 and self._cache_layout.has_sliding_window_layers:
++        # With sliding-window snapshots the windowed caches come back from the
++        # auxiliary pool instead, exactly as stored at the matched boundary.
++        if (
++            prefix_len > 0
++            and self._cache_layout.has_sliding_window_layers
++            and not self._snapshot_swa
++        ):
+             trusted_prefix_len = 0
+             run_token_ids = list(full_token_ids[:prefix_len]) + new_token_ids
+         else:
+@@ -1190,11 +1344,11 @@ class MlxModelRunner:
+             )
+             pool_backed_attention = True
+             restored_auxiliary_state = (
+-                not self._cache_layout.has_auxiliary_state
++                not self._has_snapshot_state
+                 or self._restore_auxiliary_state(req_pool_idx, cache)
+             )
+             if (
+-                self._cache_layout.has_auxiliary_state
++                self._has_snapshot_state
+                 and (not restored_auxiliary_state or new_token_count == 0)
+             ) or model_kwargs:
+                 # TODO(MLX): exact full-prefix hits need auxiliary state at
+@@ -1205,7 +1359,7 @@ class MlxModelRunner:
+                 # (model_kwargs set) also take this path: their image tokens
+                 # may sit inside the cached prefix, and the VLM feature merge
+                 # only sees the input_ids it is called with.
+-                cache = self._acquire_cache()
++                cache = self._acquire_cache(required_len)
+                 input_ids = mx.array([full_token_ids or new_token_ids], dtype=mx.int32)
+                 lazy_token, lazy_logprobs = self._forward_lazy_token(
+                     input_ids,
+@@ -1228,7 +1382,7 @@ class MlxModelRunner:
+                     lazy_logprobs=lazy_logprobs,
+                 )
+         else:
+-            cache = self._acquire_cache()
++            cache = self._acquire_cache(required_len)
+             pool_backed_attention = False
+ 
+         if run_token_ids:
+@@ -1241,8 +1395,9 @@ class MlxModelRunner:
+                 and 0 < track_new_count < new_token_count
+                 and not model_kwargs
+             ):
+-                # aux + SWA is rejected at init, so run_token_ids is
+-                # new_token_ids on this branch.
++                # run_token_ids is new_token_ids here: the SWA clamp above
++                # only fires without snapshot state, and then track_len is
++                # None.
+                 input_ids = mx.array([new_token_ids[:track_new_count]], dtype=mx.int32)
+                 # Cache side effects only — this intermediate forward's
+                 # output is never read, so skip the head when possible.
+@@ -1250,7 +1405,7 @@ class MlxModelRunner:
+                     self.model(input_ids, cache=cache)
+                 self._store_tracked_auxiliary_state(req, cache, track_len)
+                 if pool_backed_attention:
+-                    cache = self._materialize_pool_backed_attention(cache)
++                    cache = self._materialize_pool_backed_attention(cache, required_len)
+                     pool_backed_attention = False
+                 extend_tokens = new_token_ids[track_new_count:]
+             else:
+@@ -1281,7 +1436,7 @@ class MlxModelRunner:
+         # This appends a lazy slice-assign onto the forward graph; the
+         # arrays get materialised when the caller evaluates lazy_token.
+         if pool_backed_attention:
+-            cache = self._materialize_pool_backed_attention(cache)
++            cache = self._materialize_pool_backed_attention(cache, required_len)
+ 
+         if new_slot_ids:
+             self._sync_new_kv_to_pool(cache, prefix_len, new_slot_ids)
+@@ -1321,23 +1476,58 @@ class MlxModelRunner:
+         needs_logits: bool = True,
+         logit_edit_row: mx.array | None = None,
+         logprob_spec: MlxLogprobSpec | None = None,
++        req: Any | None = None,
+     ) -> MlxPendingExtend:
+         """Queue chunked-prefill continuation without evaluating.
+ 
+         ``needs_logits=False`` marks a non-final chunk whose next-token
+         output the scheduler discards; the logit head is skipped when the
+         model exposes a headless trunk.
++
++        A continuation chunk tracks the auxiliary state at the last grid
++        boundary it crosses, exactly as the first chunk does: the scheduler's
++        end-of-prefill checkpoint then publishes a state within one grid of
++        the prompt end. Without it a prompt longer than one chunk keeps
++        states only at chunk ends, and a follow-up turn that diverges inside
++        the chat template's generation tail recomputes the whole last chunk.
+         """
+         assert req_id in self._req_caches, (
+             f"extend_start called for unknown request {req_id}"
+         )
+ 
+         cache = self._req_caches[req_id]
++        new_token_count = len(new_token_ids)
++        prefix_len = int(self._first_attention_cache(cache).offset)
++        track_len = None
++        # Radix off: nothing publishes a tracked state (the scheduler's
++        # finish-time Mamba update is radix-only), so no split, no store.
++        if (
++            req is not None
++            and not self.disable_radix_cache
++            and getattr(req, "multimodal_inputs", None) is None
++        ):
++            track_len = self._select_auxiliary_state_track_len(
++                prefix_len=prefix_len,
++                new_token_count=new_token_count,
++                full_len=prefix_len + new_token_count,
++                req=req,
++            )
++        track_new_count = track_len - prefix_len if track_len is not None else None
++        if track_new_count is not None and 0 < track_new_count < new_token_count:
++            head = mx.array([new_token_ids[:track_new_count]], dtype=mx.int32)
++            if self._trunk_forward(head, cache) is None:
++                self.model(head, cache=cache)
++            self._store_tracked_auxiliary_state(req, cache, track_len)
++            run_token_ids = new_token_ids[track_new_count:]
++        else:
++            run_token_ids = new_token_ids
+ 
+-        input_ids = mx.array([new_token_ids], dtype=mx.int32)
++        input_ids = mx.array([run_token_ids], dtype=mx.int32)
+         lazy_token, lazy_logprobs = self._forward_lazy_token(
+             input_ids, cache, needs_logits, req_id, logit_edit_row, logprob_spec
+         )
++        if track_len is not None and track_len == prefix_len + new_token_count:
++            self._store_tracked_auxiliary_state(req, cache, track_len)
+ 
+         if not self.disable_radix_cache and new_slot_ids:
+             synced = self._req_synced_offset[req_id]
+@@ -1421,13 +1611,30 @@ class MlxModelRunner:
+             model_output = self.model(input_ids, cache=cache)
+             logits = self._extract_logits(model_output)
+             return mx.argmax(logits[:, -1, :], axis=-1), None
+-        model_output = self.model(input_ids, cache=cache)
+-        logits = self._extract_logits(model_output)
++        logits = self._last_position_logits(input_ids, cache)
+         edits = logit_edit_row[None, :] if logit_edit_row is not None else None
+         return self._select_tokens_with_logprobs(
+             logits[:, -1, :], [req_id], [cache], edits, logprob_spec
+         )
+ 
++    def _last_position_logits(self, input_ids: mx.array, cache: list[Any]) -> mx.array:
++        """Logits for the chunk's last position only.
++
++        The full model on a whole chunk materialises [chunk, vocab] logits that
++        are then sliced to one row (1.2 GB bf16 at chunk 4096 on a 150K vocab,
++        the largest final-chunk transient). With a headless trunk the chunk is
++        split: trunk on all but the last token (cache side effects only), then
++        the full model on the last token, so every post-head transform the
++        model applies (softcapping, scaling) still runs and only [1, vocab] is
++        produced. Consecutive forwards on one cache are exactly chunked prefill,
++        so the split is numerically the single-call result.
++        """
++        if self._trunk is not None and input_ids.shape[1] > 1:
++            self._trunk(input_ids[:, :-1], cache=cache)
++            input_ids = input_ids[:, -1:]
++        model_output = self.model(input_ids, cache=cache)
++        return self._extract_logits(model_output)
++
+     def _select_tokens_with_logprobs(
+         self,
+         last_logits: mx.array,
+@@ -1556,6 +1763,7 @@ class MlxModelRunner:
+             tokens,
+             *self.cache_state_arrays(caches),
+             *lazy_logprob_arrays(pending.lazy_logprobs),
++            *self.pending_pool_arrays(),
+         )
+ 
+     @staticmethod
+@@ -1901,6 +2109,19 @@ class MlxModelRunner:
+         """
+         caches = prev.caches
+ 
++        chain_seq = 0
++        if self._has_snapshot_state and not self.disable_radix_cache:
++            self._chain_seq += 1
++            chain_seq = self._chain_seq
++            for rid, cache in zip(prev.req_ids, caches):
++                self._lookahead_aux_base[rid] = (
++                    chain_seq,
++                    {
++                        layer_idx: FrozenCacheView(cache[layer_idx])
++                        for layer_idx in self._snapshot_layer_indices
++                    },
++                )
++
+         # After prev's graph ran, each attention KV cache offset was
+         # bumped by one per layer - attention wrapper's `write_token`
+         # mutates the Python offset synchronously at graph-build time.
+@@ -1930,6 +2151,7 @@ class MlxModelRunner:
+             lazy_logprobs=lazy_logprobs,
+             logprob_spec=prev.logprob_spec,
+             edit_rows=prev.edit_rows,
++            chain_seq=chain_seq,
+         )
+ 
+     def decode_batch_finalize(
+@@ -1953,6 +2175,13 @@ class MlxModelRunner:
+         for i, rid in enumerate(pending.req_ids):
+             self._req_token_ids[rid].append(next_tokens[i])
+ 
++        if pending.chain_seq:
++            # This step is no longer a lookahead: its tokens are committed.
++            for rid in pending.req_ids:
++                base = self._lookahead_aux_base.get(rid)
++                if base is not None and base[0] == pending.chain_seq:
++                    del self._lookahead_aux_base[rid]
++
+         self._decode_step_ct += 1
+         if self._clear_steps > 0 and self._decode_step_ct % self._clear_steps == 0:
+             mx.clear_cache()
+@@ -1973,6 +2202,7 @@ class MlxModelRunner:
+             self._release_cache(cache)
+         self._req_pool_idx.pop(req_id, None)
+         self._req_synced_offset.pop(req_id, None)
++        self._lookahead_aux_base.pop(req_id, None)
+ 
+     def clear(self):
+         """Clear all request states."""
+@@ -1983,5 +2213,6 @@ class MlxModelRunner:
+         self._req_caches.clear()
+         self._req_pool_idx.clear()
+         self._req_synced_offset.clear()
++        self._lookahead_aux_base.clear()
+         if self._attention_kv_pool is not None:
+             self._attention_kv_pool.clear()
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+index f7809fe26c..fe6fab3a0a 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+@@ -138,11 +138,25 @@ class MlxModelRunnerStub(ModelRunner):
+                 "--startup-weight-load-mode=overlap is not supported: CUDA only"
+             )
+ 
+-    def __init__(self, *args, mlx_pool_size: int | None = None, **kwargs):
++    def __init__(
++        self,
++        *args,
++        mlx_pool_size: int | None = None,
++        mlx_snapshot_state: bool = False,
++        **kwargs,
++    ):
+         self.validate_startup_weight_load_mode()
+         self._mlx_pool_size = mlx_pool_size
++        # The MLX runner keeps sliding-window prefix KV in auxiliary snapshots
++        # (hardware_backend/mlx/swa_prefix.py); the scheduler-side pools then
++        # need the same slots a hybrid SSM model gets.
++        self._mlx_snapshot_state = mlx_snapshot_state
+         super().__init__(*args, **kwargs)
+ 
++    def _uses_auxiliary_state(self) -> bool:
++        """Hybrid SSM state, or sliding-window prefix snapshots."""
++        return self._mlx_snapshot_state or mambaish_config(self.model_config) is not None
++
+     def load_model(self):
+         """Set only the metadata that downstream code needs, without
+         loading any PyTorch model weights."""
+@@ -215,10 +229,7 @@ class MlxModelRunnerStub(ModelRunner):
+             resolved = min(requested_per_worker, capacity_cap)
+ 
+         aux_state_size = self._explicit_aux_state_size_per_worker()
+-        if (
+-            mambaish_config(self.model_config) is not None
+-            and aux_state_size is not None
+-        ):
++        if self._uses_auxiliary_state() and aux_state_size is not None:
+             ratio = self._aux_state_slots_per_request()
+             resolved = min(resolved, aux_state_size // ratio)
+             if resolved <= 0:
+@@ -285,7 +296,7 @@ class MlxModelRunnerStub(ModelRunner):
+         self.is_hybrid_swa = False
+ 
+         # Create minimal pools
+-        if mambaish_config(self.model_config) is not None:
++        if self._uses_auxiliary_state():
+             auxiliary_state_size = self._explicit_aux_state_size_per_worker()
+             if auxiliary_state_size is None:
+                 auxiliary_state_size = (
+diff --git a/python/sglang/srt/hardware_backend/mlx/swa_prefix.py b/python/sglang/srt/hardware_backend/mlx/swa_prefix.py
+new file mode 100644
+index 0000000000..7ba7745ec7
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/swa_prefix.py
+@@ -0,0 +1,50 @@
++"""Prefix reuse for sliding-window attention on the MLX backend.
++
++The MLX attention KV pool stores full-attention KV only; a sliding-window
++layer keeps a per-request ``WindowedAttentionKVCache`` holding its trailing
++``window`` tokens. Rebuilding that band from pooled KV is inexact (each
++rebuilt position needs its own window of exact hidden states, chaining back
++through every layer), so upstream recomputes the whole prefix on a hit.
++
++The exact alternative is to treat the windowed caches like recurrent state:
++snapshot them at the prefix boundaries the radix tree names (chunk ends and
++mamba-checkpoint-grid points) through the auxiliary-state pool, and restore
++them on an exact-prefix match. The scheduler side then needs the same
++bookkeeping a hybrid SSM model gets (auxiliary-state req-to-token pool,
++MAMBA tree component with the ``no_buffer`` strategy); the predicate below is
++what those sites consult.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++
++def config_declares_sliding_window_layers(hf_config: Any) -> bool:
++    """True when the text config lists per-layer ``layer_types`` with at least
++    one ``sliding_attention`` entry and a ``sliding_window`` width -- the
++    container convention ``get_layer_window_sizes`` reads at model load."""
++    if hf_config is None:
++        return False
++    text_config = (
++        hf_config.get_text_config()
++        if hasattr(hf_config, "get_text_config")
++        else hf_config
++    )
++    layer_types = getattr(text_config, "layer_types", None)
++    window = getattr(text_config, "sliding_window", None)
++    if not layer_types or not window:
++        return False
++    return any(layer_type == "sliding_attention" for layer_type in layer_types)
++
++
++def mlx_snapshots_sliding_window_prefix(
++    hf_config: Any, *, disable_radix_cache: bool
++) -> bool:
++    """Whether this server keeps sliding-window prefix state in auxiliary
++    snapshots: MLX backend, radix cache enabled, sliding-window layers declared."""
++    if disable_radix_cache or not use_mlx():
++        return False
++    return config_declares_sliding_window_layers(hf_config)
+diff --git a/python/sglang/srt/hardware_backend/mlx/text_checkpoint.py b/python/sglang/srt/hardware_backend/mlx/text_checkpoint.py
+new file mode 100644
+index 0000000000..060301b158
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/text_checkpoint.py
+@@ -0,0 +1,109 @@
++"""mlx-lm text-model loading that accepts mlx-vlm's checkpoint layout."""
++
++from __future__ import annotations
++
++import logging
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++from mlx.utils import tree_flatten
++from mlx_lm.utils import _get_classes
++from mlx_lm.utils import load_model as mlx_lm_load_model
++
++logger = logging.getLogger(__name__)
++
++# mlx-vlm wraps a text model as ``Model.language_model``; quantizers that go
++# through its model class (oMLX's oQ series, ...) save a text-only checkpoint
++# with every tensor and per-tensor quantization override under this prefix,
++# which mlx-lm's own model classes do not expect.
++VLM_TEXT_PREFIX = "language_model."
++# mlx-vlm synthesizes a zero DeepSeek-style routing bias for Flint MoE blocks
++# and saves it; mlx-lm's Flint routes without one.
++_SYNTHESIZED_ZERO_SUFFIXES = (".mlp.expert_bias",)
++
++
++def _strip_prefix(name: str) -> str:
++    if name.startswith(VLM_TEXT_PREFIX):
++        return name[len(VLM_TEXT_PREFIX) :]
++    return name
++
++
++def _strip_quantization_keys(config: dict) -> None:
++    """Rename per-tensor quantization overrides to match the stripped weights."""
++    for key in ("quantization", "quantization_config"):
++        section = config.get(key)
++        if isinstance(section, dict):
++            config[key] = {_strip_prefix(k): v for k, v in section.items()}
++
++
++def _drop_synthesized_zero_params(model: Any, weights: dict) -> dict:
++    """Drop all-zero tensors the model declares no parameter for.
++
++    Only the known synthesized names qualify; any other unexpected tensor is
++    left for ``load_weights(strict=True)`` to report.
++    """
++    expected = {name for name, _ in tree_flatten(model.parameters())}
++    dropped = []
++    for name in list(weights):
++        if name in expected or not name.endswith(_SYNTHESIZED_ZERO_SUFFIXES):
++            continue
++        if mx.any(weights[name] != 0).item():
++            raise ValueError(
++                f"checkpoint tensor {name} is not a parameter of "
++                f"{type(model).__name__} and is not all-zero; refusing to drop it"
++            )
++        del weights[name]
++        dropped.append(name)
++    if dropped:
++        logger.info(
++            "Dropped %d all-zero checkpoint tensors without a model parameter "
++            "(e.g. %s)",
++            len(dropped),
++            dropped[0],
++        )
++    return weights
++
++
++def _adapt_model_class(model_class: type, config: dict) -> type:
++    """Subclass whose ``sanitize`` accepts mlx-vlm's text-checkpoint layout."""
++
++    class _AdaptedModel(model_class):
++        def sanitize(self, weights):
++            if not hasattr(self, "language_model") and any(
++                k.startswith(VLM_TEXT_PREFIX) for k in weights
++            ):
++                weights = {_strip_prefix(k): v for k, v in weights.items()}
++                _strip_quantization_keys(config)
++                logger.info(
++                    "Stripped the %r prefix from %d checkpoint tensors",
++                    VLM_TEXT_PREFIX,
++                    len(weights),
++                )
++            if hasattr(model_class, "sanitize"):
++                weights = super().sanitize(weights)
++            return _drop_synthesized_zero_params(self, weights)
++
++    _AdaptedModel.__name__ = model_class.__name__
++    _AdaptedModel.__qualname__ = model_class.__qualname__
++    _AdaptedModel.__module__ = model_class.__module__
++    return _AdaptedModel
++
++
++def load_text_model(model_dir: Path, trust_remote_code: bool) -> tuple[Any, dict]:
++    """Load a text checkpoint through mlx-lm; returns ``(model, config)``.
++
++    The config dict handed to ``get_model_classes`` is the one mlx-lm later
++    reads its per-tensor quantization overrides from, so the adapted
++    ``sanitize`` can rename those keys in place alongside the weights.
++    """
++
++    def get_model_classes(config: dict):
++        model_class, model_args_class = _get_classes(config)
++        return _adapt_model_class(model_class, config), model_args_class
++
++    return mlx_lm_load_model(
++        Path(model_dir),
++        get_model_classes=get_model_classes,
++        trust_remote_code=trust_remote_code,
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index ae884071cf..43a5d7c52b 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -19,6 +19,7 @@ from typing import Optional
+ import mlx.core as mx
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.hardware_backend.mlx.model_runner import (
+     MlxPendingDecode,
+     MlxPendingExtend,
+@@ -41,6 +42,7 @@ from sglang.srt.runtime_context import (
+     get_memory,
+     get_model,
+     get_schedule,
++    get_serving,
+ )
+ from sglang.srt.sampling.grammar_mask import build_grammar_mask
+ from sglang.srt.sampling.logit_bias import apply_logit_bias
+@@ -115,11 +117,17 @@ class MlxTpModelWorker(TpModelWorker):
+             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+             memory_pool_config=self.memory_pool_config,
+             mlx_pool_size=self._mlx_runner.pool_size,
++            mlx_snapshot_state=self._mlx_runner.snapshots_sliding_window_prefix,
+         )
+ 
+         self._mlx_active_rids: set[str] = set()
+         # rid -> req.retraction_count when its MLX state was created.
+         self._req_retraction_count: dict[str, int] = {}
++        # rid -> launches handed to mx.async_eval and not yet finalized. The
++        # overlap loop processes a step's result while the next step, which
++        # still includes a request that just finished, is on the GPU.
++        self._inflight_launches: dict[str, int] = {}
++        self._remove_after_inflight: set[str] = set()
+         self._mlx_pool_initialized = False
+ 
+     def get_pad_input_ids_func(self):
+@@ -168,15 +176,85 @@ class MlxTpModelWorker(TpModelWorker):
+         else:
+             self._mlx_active_rids |= current_rids
+ 
+-    def prepare_for_kv_cache_release(self, req) -> None:
++    def _commit_chained_decode_tokens(self, req, tree_cache) -> None:
++        """Give the scheduler slots for the decode tokens chained steps
++        committed without passing through prepare_for_decode, so the radix
++        key and the pool sync cover the request's whole committed output."""
++        # Every token but the newest sample has been consumed by a finalised step.
++        target = len(req.origin_input_ids) + len(req.output_ids) - 1
++        allocated = req.kv.kv_allocated_len
++        allocator = tree_cache.token_to_kv_pool_allocator
++        if (
++            target <= allocated
++            or allocated != req.kv.kv_committed_len
++            or allocator.page_size != 1
++            # Nothing past the prompt is keyed for these requests.
++            or req.skip_radix_cache_insert
++            or get_serving().strip_thinking_cache
++        ):
++            return
++        from sglang.srt.mem_cache.common import evict_from_tree_cache
++
++        evict_from_tree_cache(tree_cache, target - allocated)
++        locs = allocator.alloc(target - allocated)
++        if locs is None:
++            # Pool exhausted: the request keeps its short key.
++            return
++        tree_cache.req_to_token_pool.write(
++            (req.kv.req_pool_idx, slice(allocated, target)), locs.to(torch.int32)
++        )
++        req.kv.kv_allocated_len = target
++        req.kv.kv_committed_len = target
++
++    def prepare_for_kv_cache_release(self, req, tree_cache=None) -> None:
+         """Write the request's MLX state to the pool at the scheduler's radix
+-        insert point, while the request still owns its req_to_token row."""
++        insert point, while the request still owns its req_to_token row, then
++        drop the runner's per-request state."""
+         if self._mlx_runner.has_request(req.rid):
+-            self._mlx_runner.store_auxiliary_state_for_request(req.rid)
+-            # Prefer the just-snapshotted live auxiliary state for the final
+-            # insert. Any older tracked slot is released during component cleanup.
+-            req.kv.mamba_last_track_seqlen = None
+-            self._mlx_runner.release_request_row(req.rid, req.owned_kv_len())
++            # Only decode steps leave KV and auxiliary state the prefill
++            # finalize did not sync; output_ids holds the prefill token first.
++            if len(req.output_ids) > 1:
++                if (
++                    tree_cache is not None
++                    and envs.SGLANG_MLX_COMMIT_CHAINED.get()
++                    and not self._mlx_runner.disable_radix_cache
++                ):
++                    self._commit_chained_decode_tokens(req, tree_cache)
++                if not self._mlx_runner.store_auxiliary_state_for_request(
++                    req.rid, req.owned_kv_len()
++                ):
++                    # Chained decode steps ran past the length the scheduler
++                    # keys, and auxiliary state cannot be shortened to it.
++                    req.skip_radix_cache_insert = True
++                # Prefer the just-snapshotted live auxiliary state for the final
++                # insert. Any older tracked slot is released during component cleanup.
++                req.kv.mamba_last_track_seqlen = None
++                self._mlx_runner.release_request_row(req.rid, req.owned_kv_len())
++            # The pool now holds everything a later hit reads; the decode-batch
++            # sweep alone keeps a request that never decodes resident for the
++            # server's lifetime.
++            if self._inflight_launches.get(req.rid):
++                self._remove_after_inflight.add(req.rid)
++            else:
++                self._mlx_runner.remove_request(req.rid)
++        self._mlx_active_rids.discard(req.rid)
++        self._req_retraction_count.pop(req.rid, None)
++
++    def _note_launch(self, rids) -> None:
++        for rid in rids:
++            self._inflight_launches[rid] = self._inflight_launches.get(rid, 0) + 1
++
++    def _note_finalized(self, rids) -> None:
++        """Drop a finished request's state once no launch still reads it."""
++        for rid in rids:
++            left = self._inflight_launches.get(rid, 0) - 1
++            if left > 0:
++                self._inflight_launches[rid] = left
++                continue
++            self._inflight_launches.pop(rid, None)
++            if rid in self._remove_after_inflight:
++                self._remove_after_inflight.discard(rid)
++                self._mlx_runner.remove_request(rid)
+ 
+     def _drop_state_if_retracted(self, req: Req) -> None:
+         """Drop the MLX state of a request retracted since its state was made.
+@@ -492,6 +570,7 @@ class MlxTpModelWorker(TpModelWorker):
+             )
+ 
+         self._cleanup_stale_rids(forward_mode, {req.rid for req in reqs})
++        self._note_launch(req.rid for req in reqs)
+ 
+         if forward_mode.is_decode():
+             req_ids = [req.rid for req in reqs]
+@@ -560,6 +639,7 @@ class MlxTpModelWorker(TpModelWorker):
+                         needs_logits=self._chunk_needs_logits(req),
+                         logit_edit_row=edit_rows[req.rid] if edit_rows else None,
+                         logprob_spec=self._logprob_spec_for(logprob_rows, [req.rid]),
++                        req=req,
+                     )
+                 )
+             elif route == "decode":
+@@ -618,6 +698,9 @@ class MlxTpModelWorker(TpModelWorker):
+         for pending in (*pending_prefills, *pending_extends):
+             async_args.extend(self._mlx_runner.cache_state_arrays([pending.cache]))
+             async_args.extend(lazy_logprob_arrays(pending.lazy_logprobs))
++        # Pool scatters queued by this step's prefills/extends go out with the
++        # same submission (see MlxModelRunner.pending_pool_arrays).
++        async_args.extend(self._mlx_runner.pending_pool_arrays())
+         if pending_mixed_decode is not None:
+             async_args.append(pending_mixed_decode.lazy_tokens)
+             async_args.extend(lazy_logprob_arrays(pending_mixed_decode.lazy_logprobs))
+@@ -663,6 +746,7 @@ class MlxTpModelWorker(TpModelWorker):
+         """
+         pending = self._mlx_runner.decode_batch_start_chained(prev_pending)
+         mx.async_eval(pending.lazy_tokens)
++        self._note_launch(pending.req_ids)
+         return MlxLaunch(
+             lazy_tokens=pending.lazy_tokens,
+             prefills=[],
+@@ -745,6 +829,7 @@ class MlxTpModelWorker(TpModelWorker):
+             if step_logprob_rows
+             else LogitsProcessorOutput(next_token_logits=None)
+         )
++        self._note_finalized(req.rid for req in reqs)
+         return GenerationBatchResult(
+             logits_output=logits_output,
+             next_token_ids=next_token_ids,
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index c571573e2a..d9992f00a9 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -569,8 +569,9 @@ class SchedulerBatchResultProcessor:
+                         if discard_finish_reason is None:
+                             self._maybe_collect_routed_experts(req)
+                             self._maybe_collect_indexer_topk(req)
+-                        if batch.decoding_reqs and req in batch.decoding_reqs:
+-                            kv_ops.append(partial(self._prepare_kv_cache_release, req))
++                        # Also for a request its prefill finished: the hook
++                        # is where the MLX worker drops that request's state.
++                        kv_ops.append(partial(self._prepare_kv_cache_release, req))
+                         kv_ops.append(
+                             partial(
+                                 self.request_retirer.release,
+@@ -1759,7 +1760,7 @@ class SchedulerBatchResultProcessor:
+             self.model_worker, "prepare_for_kv_cache_release", None
+         )
+         if callable(prepare_release):
+-            prepare_release(req)
++            prepare_release(req, self.tree_cache)
+ 
+     def _release_finished_req(self, req: Req, *, cache: bool) -> None:
+         if get_disagg().disaggregation_decode_enable_offload_kvcache:
+diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
+index 5bdc3bfd2d..2595979d17 100644
+--- a/python/sglang/srt/mem_cache/allocation.py
++++ b/python/sglang/srt/mem_cache/allocation.py
+@@ -280,6 +280,37 @@ def alloc_paged_token_slots_extend(
+     return out_cache_loc
+ 
+ 
++def _ensure_mlx_auxiliary_capacity(
++    req_to_token_pool: ReqToTokenPool,
++    reqs: list[Req],
++    tree_cache: BasePrefixCache | None,
++) -> bool:
++    """Admission-time eviction for the MLX auxiliary-state pool.
++
++    ``MlxAuxiliaryStateReqToTokenPool`` holds no request state slots, but
++    the same guarantee is needed: every finished request donates its live
++    snapshot slot to the radix tree, so without an eviction pre-pass the tree
++    absorbs the whole pool and per-request allocation asserts on an exhausted
++    free list a few requests in.
++    """
++    allocator = getattr(req_to_token_pool, "mamba_allocator", None)
++    if allocator is None or tree_cache is None or not tree_cache.supports_mamba():
++        return True
++    # The slots these requests take before their first forward: a working slot
++    # unless a request holds one, and a chunk-tracking slot unless it holds one
++    # (the tracking slot falls back to leaf-only caching when none is free).
++    # Reserving the pool sizer's per-request ratio instead evicts cached
++    # conversations for headroom no request takes.
++    needed = sum(
++        int(not req.kv.holds_mamba) + int(req.kv.mamba_ping_pong_track_buffer is None)
++        for req in reqs
++    )
++    available = allocator.schedulable_available_size()
++    if available < needed:
++        tree_cache.evict_for_alloc(KVDemand(state_slots=needed - available))
++    return allocator.schedulable_available_size() >= needed
++
++
+ @capacity_decision
+ def ensure_mamba_capacity(
+     req_to_token_pool: ReqToTokenPool,
+@@ -289,7 +320,7 @@ def ensure_mamba_capacity(
+ ) -> bool:
+     """Reclaim the Mamba slots needed before binding any request rows."""
+     if not req_to_token_pool.holds_state_slots:
+-        return True
++        return _ensure_mlx_auxiliary_capacity(req_to_token_pool, reqs, tree_cache)
+ 
+     needed = sum(state.pending_request_slots(req_to_token_pool, req) for req in reqs)
+     supports_mamba = tree_cache is not None and tree_cache.supports_mamba()
+diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
+index 4a142e9252..6673b4d010 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_builder.py
++++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
+@@ -240,6 +240,20 @@ def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
+     )
+ 
+ 
++def _mlx_sliding_window_snapshot_state(model_config) -> bool:
++    """The MLX backend keeps sliding-window prefix KV in auxiliary snapshots,
++    which the scheduler treats like recurrent state
++    (hardware_backend/mlx/swa_prefix.py)."""
++    from sglang.srt.hardware_backend.mlx.swa_prefix import (
++        mlx_snapshots_sliding_window_prefix,
++    )
++
++    return mlx_snapshots_sliding_window_prefix(
++        model_config.hf_config,
++        disable_radix_cache=get_memory().disable_radix_cache,
++    )
++
++
+ def uses_ssm_state(model_config) -> bool:
+     """Whether the model keeps recurrent/conv state alongside its attention KV."""
+     spec = linear_attn_model_spec(model_config)
+@@ -250,6 +264,7 @@ def uses_ssm_state(model_config) -> bool:
+         or kimi_linear_config(model_config) is not None
+         or glm5_next_config(model_config) is not None
+         or hybrid_lightning_config(model_config) is not None
++        or _mlx_sliding_window_snapshot_state(model_config)
+     )
+ 
+ 
+diff --git a/python/sglang/srt/model_loader/utils.py b/python/sglang/srt/model_loader/utils.py
+index 8a72f12e66..7fe7a7797b 100644
+--- a/python/sglang/srt/model_loader/utils.py
++++ b/python/sglang/srt/model_loader/utils.py
+@@ -195,6 +195,21 @@ def resolve_transformers_arch(model_config: ModelConfig, architectures: list[str
+     return [backend_arch]
+ 
+ 
++class MlxServedModel(nn.Module):
++    """Stand-in for architectures the MLX backend serves through mlx-lm.
++
++    The MLX runner never builds a Torch model, so the Torch registry is not a
++    boot gate there; callers that resolve the architecture for bookkeeping
++    (KV-cache builder, tokenizer manager, multimodal processor) get this class.
++    """
++
++
++def _mlx_serves_through_mlx_lm() -> bool:
++    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++    return use_mlx()
++
++
+ def get_model_architecture(model_config: ModelConfig) -> Tuple[Type[nn.Module], str]:
+     from sglang.srt.models.registry import ModelRegistry
+ 
+@@ -225,6 +240,12 @@ def get_model_architecture(model_config: ModelConfig) -> Tuple[Type[nn.Module],
+         ModelRegistry.is_arch_supported(arch) for arch in architectures
+     )
+ 
++    if not is_native_supported and _mlx_serves_through_mlx_lm():
++        resolved_arch = architectures[0] if architectures else MlxServedModel.__name__
++        setattr(model_config, "_resolved_model_arch", resolved_arch)
++        setattr(model_config, "_resolved_model_impl", ModelImpl.SGLANG)
++        return MlxServedModel, resolved_arch
++
+     if model_config.model_impl == ModelImpl.MINDSPORE:
+         architectures = ["MindSporeForCausalLM"]
+     elif not is_native_supported or model_config.model_impl == ModelImpl.TRANSFORMERS:

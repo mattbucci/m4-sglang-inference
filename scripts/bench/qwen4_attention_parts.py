@@ -19,7 +19,7 @@ The drop against ``base`` is that part's marginal cost; the arms are timed in or
 reverse, and pooled. Knock-outs leave the caches wrong, which changes no timing.
 
   python scripts/bench/qwen4_attention_parts.py --depths 24,8192 --out <json>
-  (sglang-100-qwen4 env; MLX_MAX_MB_PER_BUFFER=200 as the preset; no server may be running)
+  (sglang-101-qwen4 env; MLX_MAX_MB_PER_BUFFER=200 as the preset; no server may be running)
 """
 import argparse
 import json

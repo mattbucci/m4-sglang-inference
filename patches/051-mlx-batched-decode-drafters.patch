@@ -1,0 +1,2802 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+new file mode 100644
+index 0000000000..3cd5d1da97
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -0,0 +1,192 @@
++"""Draft count per DSpark step: maximise expected tokens per millisecond.
++
++A verify forward with ``k`` drafts runs ``k + 1`` rows and keeps
++``1 + h_1 + ... + h_k`` tokens on average, where ``h_j`` is the chance the
++first ``j`` drafts are all accepted. Its cost is the target forward at that
++row count and context depth plus ``k`` draft proposals. Extra rows are cheap
++at 128K (the second row costs 1 ms) and dear at 1K, and sampling lowers
++acceptance well below the greedy rates, so a fixed ``k`` is right only at one
++point of that space.
++
++``DraftPolicy`` keeps, per request, the conditional acceptance of each draft
++position (draft ``i`` accepted given drafts ``< i`` were), as decayed counts
++over a prior, and picks the ``k`` with the most expected tokens per unit cost.
++A request whose acceptance has collapsed drafts nothing, and probes one draft
++every ``probe_every`` steps so it can come back.
++
++The draft count only changes how many tokens a verify can keep: greedy text is
++the same at every ``k``, and sampled decoding keeps its distribution.
++"""
++
++from __future__ import annotations
++
++import bisect
++import math
++from dataclasses import dataclass, field
++
++# Greedy acceptance of the intuit draft by position on inkling2 (issue #50),
++# as unconditional run lengths h_1..h_7; the prior's conditional rates are
++# their ratios.
++GREEDY_RUN_RATES = (0.83, 0.65, 0.48, 0.38, 0.30, 0.22, 0.18)
++
++# Target forward ms by verify rows at four depths: patch 047's expert kernel
++# plus split-KV verify attention (benchmarks/dspark/
++# inkling2-dspark-verify-2026-11-28.json).
++INKLING2_FORWARD_MS = {
++    1024: {1: 34.0, 2: 42.1, 4: 58.6, 8: 93.1},
++    32768: {1: 41.3, 2: 48.2, 4: 67.1, 8: 111.4},
++    65536: {1: 45.9, 2: 56.1, 4: 83.7, 8: 132.4},
++    131072: {1: 67.3, 2: 68.3, 4: 101.7, 8: 184.0},
++}
++# 8.4 ms for seven proposals (same receipt).
++INKLING2_DRAFT_MS_PER_TOKEN = 1.2
++
++
++def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
++    """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
++    rates, prev = [], 1.0
++    for h in run_rates:
++        rates.append(min(1.0, h / prev) if prev > 0 else 0.0)
++        prev = h
++    return tuple(rates)
++
++
++class CostTable:
++    """Target forward ms by (rows, depth): linear in rows between measured row
++    counts, linear in log depth between measured depths, held flat outside."""
++
++    def __init__(self, table: dict[int, dict[int, float]], draft_ms_per_token: float):
++        self.depths = sorted(table)
++        self.rows = [sorted(table[d]) for d in self.depths]
++        self.table = table
++        self.draft_ms_per_token = draft_ms_per_token
++
++    def _at_depth(self, i: int, rows: int) -> float:
++        depth = self.depths[i]
++        known = self.rows[i]
++        if rows <= known[0]:
++            return self.table[depth][known[0]]
++        if rows >= known[-1]:
++            # Past the last measured count, extend the last segment's slope.
++            a, b = known[-2], known[-1]
++            ya, yb = self.table[depth][a], self.table[depth][b]
++            return yb + (yb - ya) / (b - a) * (rows - b)
++        j = bisect.bisect_left(known, rows)
++        a, b = known[j - 1], known[j]
++        if rows == b:
++            return self.table[depth][b]
++        ya, yb = self.table[depth][a], self.table[depth][b]
++        return ya + (yb - ya) * (rows - a) / (b - a)
++
++    def forward_ms(self, rows: int, depth: int) -> float:
++        if depth <= self.depths[0]:
++            return self._at_depth(0, rows)
++        if depth >= self.depths[-1]:
++            return self._at_depth(len(self.depths) - 1, rows)
++        j = bisect.bisect_left(self.depths, depth)
++        lo, hi = self.depths[j - 1], self.depths[j]
++        t = (math.log(depth) - math.log(lo)) / (math.log(hi) - math.log(lo))
++        return (1 - t) * self._at_depth(j - 1, rows) + t * self._at_depth(j, rows)
++
++    def step_ms(self, drafts: int, depth: int, inputs: int = 1) -> float:
++        return (
++            self.forward_ms(inputs + drafts, depth)
++            + drafts * self.draft_ms_per_token
++        )
++
++
++@dataclass
++class _Acceptance:
++    """Decayed trial and success counts per draft position."""
++
++    trials: list[float]
++    accepts: list[float]
++    steps_since_draft: int = 0
++
++
++@dataclass
++class DraftPolicy:
++    max_drafts: int
++    cost: CostTable
++    prior: tuple[float, ...] = field(default_factory=lambda: conditional_rates(GREEDY_RUN_RATES))
++    # Pseudo-trials behind the prior: how many observations it takes to move off it.
++    prior_weight: float = 4.0
++    # Per-observation decay of the counts (half-life ~ 69 drafting steps).
++    decay: float = 0.99
++    # A request drafting nothing tries one draft every this many steps.
++    probe_every: int = 16
++
++    def __post_init__(self):
++        if len(self.prior) < self.max_drafts:
++            last = self.prior[-1] if self.prior else 0.5
++            self.prior = tuple(self.prior) + (last,) * (self.max_drafts - len(self.prior))
++        self._reqs: dict[str, _Acceptance] = {}
++
++    def _state(self, req_id: str) -> _Acceptance:
++        state = self._reqs.get(req_id)
++        if state is None:
++            state = self._reqs[req_id] = _Acceptance(
++                trials=[0.0] * self.max_drafts, accepts=[0.0] * self.max_drafts
++            )
++        return state
++
++    def rates(self, req_id: str) -> tuple[float, ...]:
++        """Conditional acceptance estimate per position for the request."""
++        state = self._state(req_id)
++        w = self.prior_weight
++        return tuple(
++            (state.accepts[i] + w * self.prior[i]) / (state.trials[i] + w)
++            for i in range(self.max_drafts)
++        )
++
++    def expected_tokens(self, req_id: str, drafts: int) -> float:
++        total, run = 1.0, 1.0
++        for a in self.rates(req_id)[:drafts]:
++            run *= a
++            total += run
++        return total
++
++    def scores(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None):
++        """Expected tokens per ms for every allowed draft count."""
++        top = self.max_drafts if room is None else max(0, min(self.max_drafts, room))
++        return [
++            self.expected_tokens(req_id, k) / self.cost.step_ms(k, depth, inputs)
++            for k in range(top + 1)
++        ]
++
++    def choose(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None) -> int:
++        scores = self.scores(req_id, depth, inputs, room)
++        best = max(range(len(scores)), key=scores.__getitem__)
++        state = self._state(req_id)
++        if best == 0 and len(scores) > 1:
++            state.steps_since_draft += 1
++            if state.steps_since_draft >= self.probe_every:
++                state.steps_since_draft = 0
++                return 1
++            return 0
++        state.steps_since_draft = 0
++        return best
++
++    def observe(self, req_id: str, drafted: int, accepted: int) -> None:
++        """Record a verify: ``drafted`` drafts offered, the first ``accepted``
++        kept. Positions past the first rejection were not tried."""
++        if drafted <= 0:
++            return
++        state = self._state(req_id)
++        for i in range(self.max_drafts):
++            state.trials[i] *= self.decay
++            state.accepts[i] *= self.decay
++        for i in range(min(drafted, accepted + 1, self.max_drafts)):
++            state.trials[i] += 1.0
++            if i < accepted:
++                state.accepts[i] += 1.0
++
++    def forget(self, req_id: str) -> None:
++        self._reqs.pop(req_id, None)
++
++
++def inkling2_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(INKLING2_FORWARD_MS, INKLING2_DRAFT_MS_PER_TOKEN),
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+new file mode 100644
+index 0000000000..204975d5ca
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_batch.py
+@@ -0,0 +1,165 @@
++"""Several native-cache requests decoded in one forward (issue #43).
++
++Native cache mode keeps one mlx-lm cache list per request: per visit a
++``CacheList(KVCache | RotatingKVCache, ArraysCache)``. mlx-lm already batches
++these: ``CacheList.merge`` builds ``BatchKVCache`` / ``BatchRotatingKVCache``
++entries with per-row left padding, ``extend`` adds rows, ``filter`` drops them
++and ``extract`` returns one row as an ordinary cache list. Inkling's attention
++reads per-row key positions from a batched cache, so a ``(B, 1)`` decode on
++the merged list gives each row the logits it would get alone.
++
++``NativeBatch`` keeps that merged list for the requests in the running batch:
++a request prefills on its own cache list (chunking and the prefix cache are
++unchanged) and joins; a finished request leaves; a request that needs its own
++list again (a prefix snapshot, drafting alone) is extracted.
++
++With ``SGLANG_MLX_INKLING_BATCH=1`` the runner's request -> cache map is a
++``NativeCacheMap``: a decode step of several requests runs one forward on the
++merged list, and reading a batched request's entry (prefix store, a step it
++decodes alone, drafting) extracts its row back first. Global visits take the
++batched split-KV kernel (patch 057); sliding visits take mlx-lm's reference
++attention, bounded by the 1024-key window.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import mlx.core as mx
++
++
++def _merge(cache_lists: list[list[Any]]) -> list[Any]:
++    """Visit-wise merge of per-request cache lists into one batched list."""
++    return [
++        type(entries[0]).merge(list(entries)) for entries in zip(*cache_lists)
++    ]
++
++
++class NativeBatch:
++    """The running batch's merged cache list, one row per request id.
++
++    ``offsets`` counts each row's tokens on the host (the batched caches keep
++    theirs as device arrays), for sampling positions without a sync.
++    """
++
++    def __init__(self):
++        self.req_ids: list[str] = []
++        self.cache: list[Any] | None = None
++        self.offsets: dict[str, int] = {}
++
++    def __len__(self) -> int:
++        return len(self.req_ids)
++
++    def __contains__(self, req_id: str) -> bool:
++        return req_id in self.req_ids
++
++    def join(self, *, req_id: str, cache: list[Any], offset: int = 0) -> None:
++        """Add a prefilled request holding ``offset`` tokens; its own list is
++        not used afterwards."""
++        if req_id in self.req_ids:
++            raise ValueError(f"request {req_id} is already in the batch")
++        joined = _merge([cache])
++        if self.cache is None:
++            self.cache = joined
++        else:
++            for entry, new in zip(self.cache, joined):
++                entry.extend(new)
++        self.req_ids.append(req_id)
++        self.offsets[req_id] = offset
++
++    def leave(self, req_id: str) -> None:
++        keep = [i for i, rid in enumerate(self.req_ids) if rid != req_id]
++        if len(keep) == len(self.req_ids):
++            raise KeyError(req_id)
++        self.req_ids = [self.req_ids[i] for i in keep]
++        self.offsets.pop(req_id)
++        if not keep:
++            self.cache = None
++            return
++        for entry in self.cache:
++            entry.filter(keep)
++
++    def extract(self, req_id: str) -> list[Any]:
++        """The request's row as an ordinary per-request cache list; the
++        request stays in the batch."""
++        idx = self.req_ids.index(req_id)
++        return [entry.extract(idx) for entry in self.cache]
++
++    def step(self, model: Any, tokens: dict[str, int], **model_kwargs) -> dict[str, mx.array]:
++        """One decode forward over every request in the batch; returns each
++        request's next-token logits (lazy)."""
++        if set(tokens) != set(self.req_ids):
++            raise ValueError("a batched step takes one token for every request in it")
++        inputs = mx.array([[tokens[rid]] for rid in self.req_ids], dtype=mx.int32)
++        logits = self.forward(model, list(self.req_ids), inputs, **model_kwargs)
++        return {rid: logits[i] for i, rid in enumerate(self.req_ids)}
++
++    def forward(self, model: Any, req_ids: list[str], inputs: mx.array, **model_kwargs) -> mx.array:
++        """One decode forward; ``inputs`` is ``(B, 1)`` in ``req_ids`` order
++        (possibly lazy, e.g. a chained step's tokens) and the returned
++        ``(B, vocab)`` last-position logits follow the same order."""
++        if sorted(req_ids) != sorted(self.req_ids):
++            raise ValueError("a batched step takes one token for every request in it")
++        if req_ids != self.req_ids:
++            where = {rid: i for i, rid in enumerate(req_ids)}
++            inputs = inputs[mx.array([where[rid] for rid in self.req_ids])]
++        logits = model(inputs, cache=self.cache, **model_kwargs)[:, -1, :]
++        for rid in self.req_ids:
++            self.offsets[rid] += 1
++        if req_ids != self.req_ids:
++            row = {rid: i for i, rid in enumerate(self.req_ids)}
++            logits = logits[mx.array([row[rid] for rid in req_ids])]
++        return logits
++
++
++class NativeCacheMap(dict):
++    """The runner's request -> cache-list map when native requests decode as a
++    batch. A batched request's entry is a placeholder; reading it extracts the
++    row back into its own list and takes it out of the batch, so any
++    per-request operation (prefix snapshot, drafting alone, a finishing
++    request's insert) sees an ordinary list. ``pop`` drops a batched row
++    without the copy."""
++
++    def __init__(self, batch: NativeBatch, *args):
++        super().__init__(*args)
++        self.batch = batch
++
++    def release(self, req_id: str) -> None:
++        if req_id in self.batch:
++            cache = self.batch.extract(req_id)
++            self.batch.leave(req_id)
++            super().__setitem__(req_id, cache)
++
++    def admit(self, req_id: str, offset: int) -> None:
++        """Move a request's own list into the batch."""
++        self.batch.join(req_id=req_id, cache=super().__getitem__(req_id), offset=offset)
++        super().__setitem__(req_id, None)
++
++    def __getitem__(self, req_id: str) -> list[Any]:
++        self.release(req_id)
++        return super().__getitem__(req_id)
++
++    def get(self, req_id: str, default: Any = None) -> Any:
++        return self[req_id] if req_id in self else default
++
++    def __setitem__(self, req_id: str, cache: list[Any]) -> None:
++        if req_id in self.batch:
++            self.batch.leave(req_id)
++        super().__setitem__(req_id, cache)
++
++    def pop(self, req_id: str, *default: Any) -> Any:
++        if req_id in self.batch:
++            self.batch.leave(req_id)
++            super().pop(req_id)
++            return None
++        return super().pop(req_id, *default)
++
++    def values(self):
++        for req_id in list(self.batch.req_ids):
++            self.release(req_id)
++        return super().values()
++
++    def clear(self) -> None:
++        for req_id in list(self.batch.req_ids):
++            self.batch.leave(req_id)
++        super().clear()
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+new file mode 100644
+index 0000000000..32b8da5947
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+@@ -0,0 +1,337 @@
++# The guide and the reference-visit layout are ported from oMLX (jundot/omlx, Apache-2.0),
++# omlx/patches/inkling2/loopcd.py and model.py.
++"""LoopCD-Logits for looped Inkling 2 checkpoints, on mlx-lm's Inkling model.
++
++Liu et al., "Decoding Looped Transformers Better for (Almost) Free",
++arXiv:2610.02185. A looped model refines its hidden state over the passes of
++its core. LoopCD decodes from the final pass's logits pushed away from the
++first pass's: ``z' = z_R + w (z_R - z_1)``, with the adaptive strength
++``w = w_max (1 - (p1 - p2))`` from the two largest probabilities of ``z_R``,
++so it guides most where the final pass is unsure.
++
++``z_1`` needs the coda (the layers after the looped core) run on the first
++pass's state, with caches of its own: the reference visits. They run after the
++model's ordinary visits and their cache entries follow the ordinary ones, so a
++visit index still names its cache entry for everything that walks the list
++(DSpark's tap capture, the in-place trim, the prefix cache).
++
++With thinking excluded (the default; the paper's author recommends it for
++coding agents) positions inside a thinking block decode unguided and control
++tokens keep the final pass's probabilities. The request's cache list then ends
++with a :class:`ThinkingEntry`. A decode-shaped forward whose rows all lie in a
++thinking block skips its reference visits and keeps the first pass's state
++instead; the next forward that needs a guided row runs the reference visits
++over the kept rows and its own in one block, so a thinking token costs what it
++costs without LoopCD.
++"""
++
++from __future__ import annotations
++
++import logging
++from types import SimpleNamespace
++from typing import Any
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++# oMLX's setting for Inkling 2 Mini, from the paper's author.
++MAX_STRENGTH = 0.5
++# Inkling's control alphabet starts here; <|content_thinking|> opens a thinking block.
++FIRST_CONTROL_TOKEN = 199_998
++THINKING_TOKEN = 200_008
++# Forwards of more rows are prompt chunks and run their reference visits inline.
++LAZY_MAX_ROWS = 16
++# Arbitrary bound on rows whose first-pass state is kept (about 40 KB a row on Inkling 2 Mini).
++LAZY_MAX_PENDING = 4096
++
++
++def scan_thinking(
++    tokens: list[int], before: bool, *, first_control: int, thinking_token: int
++) -> tuple[bool, ...]:
++    """Per input position, whether the token it predicts lies in a thinking block:
++    the last control token up to and including it opens one. ``before`` is the
++    flag in force ahead of ``tokens``."""
++    flags = []
++    for token in tokens:
++        if token >= first_control:
++            before = token == thinking_token
++        flags.append(before)
++    return tuple(flags)
++
++
++class ThinkingEntry:
++    """A request's thinking state, as the last entry of its cache list.
++
++    Shaped like a visit's entry (a key-less full-attention cache, then a state
++    list) so the native-cache code that walks the list (mark, restore, the
++    prefix cache) carries it. The slots:
++
++      0  the flags of the newest forward's rows, one tuple per batch row
++      1  the first-pass ``(hidden, block_states)`` of forwards that skipped
++         their reference visits, oldest first
++      2  whether the newest forward ran its reference visits
++    """
++
++    def __init__(self):
++        self._kv = SimpleNamespace(keys=None, values=None, offset=0)
++        self._state = SimpleNamespace(cache=[None, (), True])
++
++    def __getitem__(self, idx):
++        return (self._kv, self._state)[idx]
++
++    @property
++    def slots(self) -> list:
++        return self._state.cache
++
++    @property
++    def state(self) -> list:
++        return self._state.cache
++
++
++def trim_thinking(cache: list[Any], *, rows: int, rejected: int) -> None:
++    """Cut the last ``rejected`` rows of the newest ``rows``-row forward from the
++    request's thinking state."""
++    slots = cache[-1].slots
++    keep = rows - rejected
++    slots[0] = tuple(flags[:keep] for flags in slots[0])
++    if not slots[2]:
++        # The forward kept its rows for later reference visits: they are the last chunk.
++        *older, (hidden, blocks) = slots[1]
++        slots[1] = tuple(older) + ((hidden[:, :keep], blocks[:, :, :keep]),)
++
++
++def _top_two_margin(logits: mx.array) -> mx.array:
++    top2 = mx.topk(mx.softmax(logits, axis=-1), 2, axis=-1)
++    return mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
++
++
++def _keep_control_probabilities(
++    final: mx.array, guided: mx.array, first_control: int
++) -> mx.array:
++    """Guided logits for ordinary tokens, shifted so their total probability is the
++    final pass's; control tokens keep the final pass's logits."""
++    ordinary = mx.arange(final.shape[-1]) < first_control
++    final_mass = mx.logsumexp(mx.where(ordinary, final, -mx.inf), axis=-1, keepdims=True)
++    guided_mass = mx.logsumexp(mx.where(ordinary, guided, -mx.inf), axis=-1, keepdims=True)
++    return mx.where(ordinary, guided + (final_mass - guided_mass), final)
++
++
++def guide(
++    final: mx.array,
++    reference: mx.array,
++    thinking: mx.array | None,
++    *,
++    strength: float = MAX_STRENGTH,
++    first_control: int = FIRST_CONTROL_TOKEN,
++) -> mx.array:
++    """LoopCD-Logits with the adaptive rule. ``final`` and ``reference`` are float32
++    logits ``[..., vocab]``. ``thinking`` (``[...]`` bool, or None to guide every
++    position and token) switches the guide off inside thinking blocks and keeps
++    control-token probabilities."""
++    weight = strength * (1.0 - _top_two_margin(final))
++    if thinking is None:
++        return final + weight * (final - reference)
++    weight = mx.where(thinking[..., None], 0.0, weight)
++    guided = final + weight * (final - reference)
++    return _keep_control_probabilities(final, guided, first_control)
++
++
++def patch_inkling2_loopcd(
++    model: Any,
++    *,
++    guide_thinking: bool = False,
++    lazy: bool = True,
++    strength: float = MAX_STRENGTH,
++    first_control: int = FIRST_CONTROL_TOKEN,
++    thinking_token: int = THINKING_TOKEN,
++) -> bool:
++    """Install LoopCD on an mlx-lm Inkling 2 model. Returns False for a model with
++    fewer than two passes or no coda. ``lazy`` lets forwards inside a thinking
++    block put off their reference visits (thinking excluded only).
++
++    The loop runner mirrors mlx-lm's ``TextModel._run_loop``; before the swap is
++    kept, the patched model must reproduce the stock hidden states bit for bit,
++    so an mlx-lm whose loop has changed raises instead of serving.
++    """
++    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
++    from mlx_lm.models.inkling2.layers import SlidingDecoderLayer, unweighted_rms_norm
++
++    language_model = model.model.language_model
++    args = language_model.args
++    if getattr(type(model), "_sglang_loopcd", False):
++        return True
++    if args.loop_config is None or args.loop_config["num_passes"] < 2:
++        return False
++    core = args.loop_core
++    num_reference = len(language_model.layers) - core.stop
++    if num_reference < 1:
++        return False
++    lm_base, model_base = type(language_model), type(model)
++    # The forward in progress: what the call asks of the loop, and what the loop hands back.
++    newest: dict[str, Any] = {
++        "skip": False, "pending": (), "reference": None, "first_pass": None, "reference_logits": None,
++    }
++
++    def _run_loop(self, hidden_states, cache, conv_mask):
++        caches = iter(list(cache) + [None] * max(0, self.loopcd_num_visits - len(cache)))
++
++        def run(layers, hidden_states, block_states, bank=None, mask=conv_mask):
++            for i, layer in enumerate(layers):
++                messages = None if bank is None else self.message_input(bank, i)
++                hidden_states, block_states = layer(
++                    hidden_states,
++                    block_states,
++                    cache=next(caches),
++                    conv_mask=mask,
++                    messages=messages,
++                )
++            return hidden_states, block_states
++
++        prelude = run(self.layers[: core.start], hidden_states, None)
++        hidden_states, block_states = prelude
++        first_pass = None
++        for loop_pass in range(self.args.loop_config["num_passes"]):
++            bank = None
++            if loop_pass > 0:
++                bank = (
++                    block_states[prelude[1].shape[0] + 1 :],
++                    unweighted_rms_norm(hidden_states.astype(mx.float32)),
++                )
++                hidden_states, block_states = prelude
++            hidden_states, block_states = run(
++                self.layers[core.start : core.stop], hidden_states, block_states, bank
++            )
++            if loop_pass == 0:
++                first_pass = (hidden_states, block_states)
++        out = run(self.layers[core.stop :], hidden_states, block_states)
++        if newest["skip"]:
++            newest["first_pass"] = first_pass
++            return out
++        # The reference visits: the coda on the first pass's state, on the cache
++        # entries after the ordinary ones, then the model's own readout. Rows
++        # earlier forwards put off go first, in the same block.
++        ref_states, ref_blocks = first_pass
++        rows, mask = ref_states.shape[1], conv_mask
++        if newest["pending"]:
++            ref_states = mx.concatenate([h for h, _ in newest["pending"]] + [ref_states], axis=1)
++            ref_blocks = mx.concatenate([b for _, b in newest["pending"]] + [ref_blocks], axis=2)
++            mask = None
++        ref_states, ref_blocks = run(self.layers[core.stop :], ref_states, ref_blocks, mask=mask)
++        normed = unweighted_rms_norm(ref_states[:, -rows:].astype(mx.float32))
++        reference = self.final_input(ref_blocks[:, :, -rows:], normed)[..., 0, :]
++        newest["reference"] = self.norm(reference).astype(ref_states.dtype)
++        return out
++
++    def _logits(self, hidden_states):
++        text = self.args.text
++        logits = self.lm_head(hidden_states).astype(mx.float32)
++        softcap = text.final_logit_softcapping
++        return (mx.tanh(logits / softcap) * softcap)[..., : text.unpadded_vocab_size]
++
++    def call(self, inputs, cache=None, input_embeddings=None, pixel_values=None, last_only=False):
++        """The stock call with guided logits. ``last_only`` reads out the last
++        position alone (``[B, 1, vocab]``): a prompt chunk needs no other row."""
++        if self.sharding_group is not None:
++            raise RuntimeError("LoopCD does not support a sharded LM head")
++        if pixel_values is not None:
++            assert input_embeddings is None, "Pass pixel_values or input_embeddings."
++            input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)
++        entry = cache[-1] if cache is not None and isinstance(cache[-1], ThinkingEntry) else None
++        flags, skip, pending = None, False, ()
++        if not guide_thinking:
++            # Token values decide whether the reference visits run, so they are read
++            # here: a chained step's input is evaluated before its graph is built.
++            token_rows = inputs.tolist()
++            held = entry.slots[0] if entry is not None else None
++            before = [f[-1] for f in held] if held else [False] * len(token_rows)
++            flags = tuple(
++                scan_thinking(r, b, first_control=first_control, thinking_token=thinking_token)
++                for r, b in zip(token_rows, before)
++            )
++            if entry is not None:
++                pending = entry.slots[1]
++                rows = len(token_rows[0])
++                needed = not flags[0][-1] if last_only else not all(flags[0])
++                skip = (
++                    lazy
++                    and len(token_rows) == 1
++                    and rows <= LAZY_MAX_ROWS
++                    and not needed
++                    and sum(h.shape[1] for h, _ in pending) + rows <= LAZY_MAX_PENDING
++                )
++        newest["skip"], newest["pending"] = skip, pending
++        try:
++            hidden_states = self.model.language_model(
++                inputs, cache=cache, input_embeddings=input_embeddings
++            )
++            reference, first_pass = newest["reference"], newest["first_pass"]
++        finally:
++            newest.update(skip=False, pending=(), reference=None, first_pass=None)
++        if entry is not None:
++            entry.slots[0] = flags
++            entry.slots[1] = pending + (first_pass,) if skip else ()
++            entry.slots[2] = not skip
++        if last_only:
++            hidden_states = hidden_states[:, -1:]
++        final = _logits(self, hidden_states)
++        if skip:
++            # Every row lies in a thinking block: the final pass's logits as they are.
++            newest["reference_logits"] = None
++            return final
++        reference_logits = _logits(self, reference[:, -1:] if last_only else reference)
++        newest["reference_logits"] = reference_logits
++        thinking = None
++        if flags is not None:
++            thinking = mx.array([f[-1:] if last_only else f for f in flags])
++        return guide(final, reference_logits, thinking, strength=strength, first_control=first_control)
++
++    def make_cache(self):
++        window = self.args.text.sliding_window_size
++        layers = self.model.language_model.layers
++        caches = model_base.make_cache(self) + [
++            CacheList(
++                (
++                    RotatingKVCache(max_size=window)
++                    if isinstance(layer, SlidingDecoderLayer)
++                    else KVCache()
++                ),
++                ArraysCache(4),
++            )
++            for layer in layers[core.stop :]
++        ]
++        if not guide_thinking:
++            caches.append(ThinkingEntry())
++        return caches
++
++    probe = mx.array([[1, 2, 3]], dtype=mx.int32)
++    stock = language_model(probe)
++    mx.eval(stock)
++    language_model.__class__ = type(
++        lm_base.__name__,
++        (lm_base,),
++        {
++            "_run_loop": _run_loop,
++            "loopcd_num_visits": len(language_model.layer_visits) + num_reference,
++        },
++    )
++    patched = language_model(probe)
++    mx.eval(patched)
++    newest["reference"] = None
++    if not bool(mx.array_equal(stock, patched).item()):
++        language_model.__class__ = lm_base
++        raise RuntimeError(
++            "LoopCD: the patched loop does not reproduce mlx-lm's hidden states; "
++            "TextModel._run_loop has changed, update inkling2_loopcd.py"
++        )
++    model.__class__ = type(
++        model_base.__name__,
++        (model_base,),
++        {
++            "__call__": call,
++            "make_cache": make_cache,
++            "_sglang_loopcd": True,
++            "loopcd_reference_logits": staticmethod(lambda: newest["reference_logits"]),
++        },
++    )
++    return True
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+index 6f66b0ccfb..56828a841f 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_verify_attention.py
+@@ -13,6 +13,7 @@ after an MLX pin change.
+ 
+ from __future__ import annotations
+ 
++import math
+ import os
+ from functools import cache
+ 
+@@ -20,6 +21,14 @@ import mlx.core as mx
+ 
+ # Lightning MTP copy blocks verify up to 16 rows.
+ MAX_ROWS = 16
++# One-row steps on full-attention visits past DEEP_MIN_KEYS keys split them into
++# slices of at most DEEP_SLICE keys. MLX keeps 64 blocks for a 3-way GQA row on
++# this GPU class at every depth (2,048-key slices at 128K), and the first pass loses
++# byte rate once a slice passes about 192 keys (sdpa_blocks.py): one visit at 128K
++# 3.98 -> 2.81 ms. Verify blocks keep MLX's count, where more blocks measured flat
++# to slower. SGLANG_MLX_INKLING_DEEP_BLOCKS=0 keeps one-row steps on mlx-lm's path.
++DEEP_SLICE = 128
++DEEP_MIN_KEYS = 8192
+ # Rows one simdgroup carries; more cost occupancy on M1-class GPUs.
+ SHARED_MAX_ROWS = 4
+ _TK = 4
+@@ -36,8 +45,10 @@ _PASS1 = r"""
+     const uint lane = thread_index_in_simdgroup;
+     const int qh = GQA * kv_head + g;
+ 
+-    const int n_keys = rows_n[row];
+-    const int lo = rows_lo[row];
++    // Key range per (batch, row): verify rows of one sequence (batch 0), or
++    // one decode row per sequence of a batched cache.
++    const int n_keys = rows_n[batch * L + row];
++    const int lo = rows_lo[batch * L + row];
+ 
+     const device T* qp = q + batch * q_strides[0] + qh * q_strides[1] +
+         row * q_strides[2] + int(lane) * QK * q_strides[3];
+@@ -378,18 +389,91 @@ def _blocks(n_keys: int, gqa: int) -> int:
+     return blocks
+ 
+ 
++@cache
++def _deep_blocks_on() -> bool:
++    return os.environ.get("SGLANG_MLX_INKLING_DEEP_BLOCKS", "1") != "0"
++
++
++def deep_blocks(n_keys: int, stock: int) -> int:
++    """Block count for a full-attention visit over ``n_keys`` keys: MLX's own
++    ``stock`` count, or more so that no slice exceeds DEEP_SLICE keys. An operator's
++    MLX_SDPA_BLOCKS pin wins."""
++    if not _deep_blocks_on() or os.environ.get("MLX_SDPA_BLOCKS") or n_keys < DEEP_MIN_KEYS:
++        return stock
++    return max(stock, 32 * math.ceil(n_keys / (DEEP_SLICE * 32)))
++
++
++def batched_decode_attention(q, k, v, rel, sink, *, scale: float, offsets: mx.array):
++    """One decode row per sequence of a batched full-attention cache.
++
++    ``offsets`` is the cache's per-row token count (``BatchKVCache.offset``):
++    row ``b``'s keys are the last ``offsets[b]`` of the ``S`` slots, the rest
++    left padding, in temporal order. The key ranges go to the kernel as device
++    arrays, so a visit takes no host sync; the block count comes from ``S``.
++    Returns ``[B, Hq, 1, D]``, or None for shapes the kernel does not take.
++    """
++    b, hq, length, d = q.shape
++    hkv, s = k.shape[1], k.shape[2]
++    if (
++        mx.default_device() != mx.gpu
++        or length != 1
++        or hq % hkv
++        or d % 32
++        or v.shape[-1] != d
++        or q.dtype not in (mx.float16, mx.bfloat16)
++        or k.dtype != q.dtype
++        or v.dtype != q.dtype
++        or rel.dtype != q.dtype
++        or offsets.shape != (b,)
++    ):
++        return None
++    gqa = hq // hkv
++    blocks = _blocks(s, gqa)
++    if not os.environ.get("MLX_SDPA_BLOCKS"):
++        blocks = deep_blocks(s, blocks)
++    dt = q.dtype
++    n_rows = offsets.astype(mx.int32)
++    lo_rows = s - n_rows
++    partials, sums, maxs = _pass1()(
++        inputs=[q, k, v, rel, sink.astype(dt), n_rows, lo_rows, mx.array([scale], dtype=mx.float32)],
++        template=[
++            ("T", dt), ("D", d), ("V", d), ("L", 1), ("HQ", hq), ("GQA", gqa),
++            ("R", int(rel.shape[-1])), ("BLOCKS", blocks), ("TK", _TK),
++        ],
++        grid=(32 * hkv, gqa * b, blocks),
++        threadgroup=(32, gqa, 1),
++        output_shapes=[(b * hq * blocks * d,), (b * hq * blocks,), (b * hq * blocks,)],
++        output_dtypes=[dt, mx.float32, mx.float32],
++    )
++    out = _pass2()(
++        inputs=[partials, sums, maxs, mx.array([blocks], dtype=mx.int32)],
++        template=[("T", dt), ("D", d), ("L", 1), ("HQ", hq)],
++        grid=(1024 * b * hq, 1, 1),
++        threadgroup=(1024, 1, 1),
++        output_shapes=[(b, 1, hq, d)],
++        output_dtypes=[dt],
++    )[0]
++    return out.transpose(0, 2, 1, 3)
++
++
+ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+     """The row-exact verify rows of ``banded_sink_attention`` in one launch.
+ 
+     Returns ``[1, Hq, L, D]``, or None when some row would not take MLX's
+-    two-pass kernel, so the caller keeps its per-row loop.
++    two-pass kernel, so the caller keeps its per-row loop. One row (a plain
++    decode step) is taken only on a deep full-attention visit, where the
++    depth-aware block count beats MLX's.
+     """
+     b, hq, length, d = q.shape
+     hkv, s = k.shape[1], k.shape[2]
++    one_row_deep = (
++        length == 1 and not window and _deep_blocks_on() and s >= DEEP_MIN_KEYS
++        and not os.environ.get("MLX_SDPA_BLOCKS")
++    )
+     if (
+         mx.default_device() != mx.gpu
+         or b != 1
+-        or not 1 < length <= MAX_ROWS
++        or not (1 < length <= MAX_ROWS or one_row_deep)
+         or hq % hkv
+         or d % 32
+         or v.shape[-1] != d
+@@ -413,6 +497,8 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+         return None
+     blocks = blocks.pop()
+     windowed = any(lo_rows)
++    if one_row_deep:
++        blocks = deep_blocks(n_rows[0], blocks)
+     dt = q.dtype
+     out_shapes = [
+         (b * hq * length * blocks * d,),
+@@ -479,8 +565,9 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
+ 
+ 
+ def patch_inkling2_attention(model) -> int:
+-    """Route verify blocks (2 to MAX_ROWS rows) of every Inkling 2 attention visit
+-    through ``rows_attention``; other shapes, and blocks it declines, keep mlx-lm's call.
++    """Route verify blocks (2 to MAX_ROWS rows) of every Inkling 2 attention visit,
++    and one-row steps on deep full-attention visits, through ``rows_attention``;
++    other shapes, and blocks it declines, keep mlx-lm's call.
+     Returns the number of attention modules patched."""
+     patched = 0
+     for _, module in model.named_modules():
+@@ -492,7 +579,19 @@ def patch_inkling2_attention(model) -> int:
+ 
+         def _attention(self, query, key, value, position_bias, sinks, cache, _base=base):
+             length = query.shape[2]
+-            if 1 < length <= MAX_ROWS and query.shape[0] == 1:
++            if (
++                length == 1
++                and query.shape[0] > 1
++                and not self.sliding_window
++                and isinstance(getattr(cache, "offset", None), mx.array)
++            ):
++                out = batched_decode_attention(
++                    query, key, value, position_bias, sinks,
++                    scale=self.scaling, offsets=cache.offset,
++                )
++                if out is not None:
++                    return out.transpose(0, 2, 1, 3)
++            if 1 <= length <= MAX_ROWS and query.shape[0] == 1:
+                 out = rows_attention(
+                     query, key, value, position_bias, sinks,
+                     scale=self.scaling, window=self.sliding_window or 0,
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 537407977e..d1da15cba5 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -344,8 +344,8 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         if self._mrope is not None:
+             return self._mrope_decode(queries, keys, values, gate, ctx)
+-        if inner.rope is None:
+-            # NoPE layer (flint's full-attention layers): no rotation at all.
++        if getattr(inner, "rope", None) is None:
++            # NoPE layer (flint's full-attention layers, NemotronH): no rotation.
+             pass
+         elif ctx.aot.rope is not None and window is None:
+             # AOT path: real .metallib RoPE + fused scatter into this layer's
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index 5474f29478..303e0e7b21 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -9,6 +9,7 @@ storing model-agnostic native cache snapshots.
+ 
+ from __future__ import annotations
+ 
++import logging
+ from dataclasses import dataclass
+ from typing import Any, Iterable, Iterator, Optional
+ 
+@@ -28,6 +29,8 @@ from sglang.srt.mem_cache.unified_cache.components.mamba import (
+ )
+ from sglang.srt.runtime_context import get_exec
+ 
++logger = logging.getLogger(__name__)
++
+ _CACHE_ATTRS = ("offset", "lengths", "left_padding")
+ _MISSING = object()
+ 
+@@ -161,9 +164,47 @@ def _restore_cache(cache: Any, snapshot: _CacheSnapshot) -> None:
+         setattr(cache, name, _clone_tree(value))
+ 
+ 
++def snapshot_bytes(snapshot: dict[int, _CacheSnapshot]) -> int:
++    """Bytes a stored snapshot holds (array sizes, no evaluation)."""
++    return sum(
++        array.nbytes
++        for entry in snapshot.values()
++        for array in _arrays_in_tree((entry.state, entry.meta_state, entry.attrs))
++    )
++
++
++def check_snapshot_bytes(
++    snapshot: dict[int, _CacheSnapshot], expected: int
++) -> int:
++    """Log a snapshot's size against the per-slot bytes the pool sizer
++    reserved; warn when it holds more than a tenth over (the sizer's estimate
++    is then short by that much per filled slot). A snapshot taken before the
++    windows fill holds less, so only an excess is reported."""
++    held = snapshot_bytes(snapshot)
++    gib = 1024**3
++    if held > expected * 1.1:
++        logger.warning(
++            "Auxiliary-state snapshot holds %.3f GB, over the %.3f GB per slot "
++            "the pool sizer reserved",
++            held / gib,
++            expected / gib,
++        )
++    else:
++        logger.info(
++            "Auxiliary-state snapshot holds %.3f GB (%.3f GB per slot reserved)",
++            held / gib,
++            expected / gib,
++        )
++    return held
++
++
+ class MlxAuxiliaryStatePool:
+     """Index-addressable snapshots of native MLX auxiliary cache state."""
+ 
++    # Bytes per slot the runner's pool sizer reserved (set by the runner);
++    # the first stored snapshot is checked against it once.
++    expected_slot_bytes: int | None = None
++
+     def __init__(self, size: int, device: str):
+         self.size = size
+         self.device = device
+@@ -174,6 +215,7 @@ class MlxAuxiliaryStatePool:
+         self.replayssm_spec_write_pos = None
+         self.replayssm_cache_base = None
+         self.replayssm_is_flush = None
++        self._checked_slot_bytes = False
+         self._snapshots: dict[int, dict[int, _CacheSnapshot]] = {}
+         self._alloc_iter: Optional[Iterator[torch.Tensor]] = None
+         self.clear()
+@@ -275,9 +317,13 @@ class MlxAuxiliaryStatePool:
+         cache: list[Any],
+         layer_indices: Iterable[int],
+     ) -> None:
+-        self._snapshots[self._index(index)] = {
++        snapshot = {
+             layer_idx: _snapshot_cache(cache[layer_idx]) for layer_idx in layer_indices
+         }
++        self._snapshots[self._index(index)] = snapshot
++        if not self._checked_slot_bytes and self.expected_slot_bytes is not None:
++            self._checked_slot_bytes = True
++            check_snapshot_bytes(snapshot, self.expected_slot_bytes)
+ 
+     def restore_cache(
+         self,
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 2bab7e9b37..f1f9d62fb9 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -80,6 +80,14 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+ )
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
++from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import GRID as PREFIX_GRID
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_TAIL
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import (
++    NativePrefixCache,
++    PrefixEntry,
++)
++from sglang.srt.hardware_backend.mlx.native_prefix_cache import grid_due as prefix_grid_due
+ from sglang.srt.hardware_backend.mlx.sampling import (
+     GREEDY_PARAMS,
+     MlxLazyLogprobs,
+@@ -102,6 +110,29 @@ from sglang.srt.runtime_context import (
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _recurrent_state_elements(module: Any) -> int | None:
++    """Elements of one request's state for a known recurrent mixer, or None.
++
++    Gated DeltaNet (Qwen3-Next / 3.5 / 3.6): conv ``(kernel - 1, conv_dim)``
++    and a ``(v_heads, v_dim, k_dim)`` matrix. Mamba2 (NemotronH): conv
++    ``(kernel - 1, conv_dim)`` and a ``(heads, head_dim, state)`` matrix.
++    """
++    kernel = getattr(module, "conv_kernel_size", None)
++    conv_dim = getattr(module, "conv_dim", None)
++    if not isinstance(kernel, int) or not isinstance(conv_dim, int):
++        return None
++    conv = (kernel - 1) * conv_dim
++    names = ("num_v_heads", "head_v_dim", "head_k_dim")
++    if all(isinstance(getattr(module, n, None), int) for n in names):
++        heads, v_dim, k_dim = (getattr(module, n) for n in names)
++        return conv + heads * v_dim * k_dim
++    names = ("num_heads", "head_dim", "ssm_state_size")
++    if all(isinstance(getattr(module, n, None), int) for n in names):
++        heads, head_dim, state = (getattr(module, n) for n in names)
++        return conv + heads * head_dim * state
++    return None
++
++
+ @dataclass
+ class MlxPendingPrefill:
+     """Lazy prefill state, finalised after ``mx.eval``/``async_eval``.
+@@ -230,18 +261,37 @@ class MlxModelRunner:
+     _snapshot_swa = False
+     _snapshot_layer_indices: tuple[int, ...] = ()
+     _has_snapshot_state = False
++    _planned_running: int | None = None
++    _planned_aux_slots: int | None = None
++    _memory_plan: dict[str, int] | None = None
+     # Model runs on its own mlx-lm cache list (see _attention_not_discoverable).
+     _native_cache_only = False
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    _dspark_context_cls = None
++    # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
++    _dspark_policy = None
++    # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
++    _native_batch = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
++    _native_prefixes = None
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
++    _position_free_batched_decode = False
++    # Inert ladder (set in __init__); immutable while disabled, so one shared default is safe.
++    _sdpa_block_ladder = SdpaBlockLadder(False)
++    # LoopCD on a looped Inkling (see _maybe_patch_inkling2_loopcd): the keyword that
++    # asks the model for the last position's logits only, and whether a request's
++    # cache list ends with its thinking flags.
++    _model_last_kw: Mapping[str, bool] = MappingProxyType({})
++    _loopcd_thinking = False
+     # Per-request penalty rows (see set_request_penalties); a real dict from __init__.
+     _req_penalties: Mapping[str, tuple] = MappingProxyType({})
++    # Chained-lookahead auxiliary bases (patch 038); a real dict from __init__.
++    _lookahead_aux_base: Mapping[str, tuple] = MappingProxyType({})
+     _pool_dirty = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -262,8 +312,15 @@ class MlxModelRunner:
+         enable_sampling: bool = False,
+         sampling_rng_seed: int = 0,
+         deterministic_seeding: bool = False,
++        max_running_requests: int | None = None,
++        auxiliary_state_slots: int | None = None,
+     ):
+         self.model_path = model_path
++        # What the scheduler will run (--max-running-requests) and the
++        # auxiliary-state slots it will hand out (--max-mamba-cache-size):
++        # the pool sizer reserves their caches before it fills the budget.
++        self._planned_running = max_running_requests
++        self._planned_aux_slots = auxiliary_state_slots
+         self.trust_remote_code = trust_remote_code
+         self.revision = revision
+         self.model = None
+@@ -333,6 +390,8 @@ class MlxModelRunner:
+ 
+         self._native_cache_only = self._attention_not_discoverable()
+         if self._native_cache_only:
++            # Before the layout: LoopCD adds the reference visits' cache entries.
++            self._maybe_patch_inkling2_loopcd()
+             self._cache_layout = self._native_cache_layout()
+             self._maybe_patch_inkling2_verify()
+         else:
+@@ -451,6 +510,30 @@ class MlxModelRunner:
+                 "MLX batched mRoPE decode enabled: steps of two or more "
+                 "requests run as one forward"
+             )
++        # Position-free attention (NemotronH: neither ``rope`` nor
++        # ``rotary_emb``) batches through the wrapper's no-rotation branch;
++        # opt-in, and only for a step of two or more requests.
++        first_attention = (
++            None
++            if self._native_cache_only or not self._cache_layout.attention_layer_indices
++            else self._attention_module_for_layer(
++                self._cache_layout.first_attention_layer_index
++            )
++        )
++        self._position_free_batched_decode = bool(
++            os.environ.get("SGLANG_MLX_BATCH_NOPE_DECODE") == "1"
++            and first_attention is not None
++            and not self._attention_wrapper_batchable
++            and not self._mrope_batched_decode
++            and self._cache_layout.has_auxiliary_state
++            and not hasattr(first_attention, "rope")
++            and not hasattr(first_attention, "rotary_emb")
++        )
++        if self._position_free_batched_decode:
++            logger.info(
++                "MLX batched decode for position-free attention enabled: steps "
++                "of two or more requests run as one forward"
++            )
+         # req_id -> _req_rope_delta as a Python int, read once per request.
+         self._req_position_delta: dict[str, int] = {}
+         self._lookup_rows = self._lookup_rows_from_env()
+@@ -460,9 +543,9 @@ class MlxModelRunner:
+         self._dspark_capture = None
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
+-        # Native cache mode's one-entry prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE):
+-        # the newest prompt's cache list, taken NATIVE_PREFIX_TAIL tokens before its end.
+-        self._native_prefix: dict | None = None
++        # Native cache mode's prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE): saved
++        # cache lists by token prefix, see native_prefix_cache.py.
++        self._native_prefixes = self._new_native_prefix_cache()
+         self._native_req: dict[str, dict] = {}
+         self._native_prefix_on = self._native_cache_only and (
+             os.environ.get("SGLANG_MLX_NATIVE_PREFIX_CACHE", "1") != "0"
+@@ -479,6 +562,7 @@ class MlxModelRunner:
+         self._max_seq_len = 4096
+ 
+         self._req_caches: dict[str, list[Any]] = {}
++        self._maybe_batch_native_decode()
+         self._req_token_ids: dict[str, list[int]] = {}
+         self._req_sampling: dict[str, MlxSamplingParams] = {}
+         # rid -> (additive [vocab] or None, scaling [vocab] or None), rebuilt by the
+@@ -523,6 +607,47 @@ class MlxModelRunner:
+             return True
+         return False
+ 
++    def _maybe_patch_inkling2_loopcd(self) -> None:
++        """LoopCD-Logits (arXiv:2610.02185) for a looped Inkling 2, off by default.
++
++        SGLANG_MLX_INKLING_LOOPCD=1 contrasts the last loop pass with the first when
++        choosing each token (hardware_backend/mlx/inkling2_loopcd.py);
++        SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING=1 guides thinking blocks and control
++        tokens too; SGLANG_MLX_INKLING_LOOPCD_STRENGTH sets the maximum strength;
++        SGLANG_MLX_INKLING_LOOPCD_LAZY=0 runs the reference visits on every token
++        of a thinking block instead of once when it closes.
++        """
++        if os.environ.get("SGLANG_MLX_INKLING_LOOPCD", "0") != "1":
++            return
++        root = getattr(self.model, "model", None)
++        language_model = getattr(root, "language_model", None)
++        if language_model is None or getattr(language_model.args, "loop_config", None) is None:
++            logger.warning("SGLANG_MLX_INKLING_LOOPCD needs a looped Inkling 2 model; ignored")
++            return
++        from sglang.srt.hardware_backend.mlx.inkling2_loopcd import (
++            MAX_STRENGTH,
++            patch_inkling2_loopcd,
++        )
++
++        guide_thinking = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING", "0") == "1"
++        strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", MAX_STRENGTH))
++        lazy = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_LAZY", "1") != "0"
++        if not patch_inkling2_loopcd(
++            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength
++        ):
++            logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
++            return
++        self._model_last_kw = {"last_only": True}
++        self._loopcd_thinking = not guide_thinking
++        logger.info(
++            "MLX Inkling 2 LoopCD enabled: %d reference visits, maximum strength %.2f, thinking %s",
++            language_model.loopcd_num_visits - len(language_model.layer_visits),
++            strength,
++            "guided"
++            if guide_thinking
++            else "excluded" + (" (reference visits put off to the block's end)" if lazy else ""),
++        )
++
+     def _maybe_patch_inkling2_verify(self) -> None:
+         """Verify-shape kernels for blocks of a few rows: NVFP4 experts (patch 047,
+         SGLANG_MLX_INKLING_VERIFY_EXPERTS=0 keeps gather_qmm) and split-KV attention
+@@ -1243,14 +1368,101 @@ class MlxModelRunner:
+                 )
+         return first_config
+ 
++    def _windowed_bytes_per_request(self) -> int:
++        """Bytes one request's sliding-window layers keep: each layer's window
++        of K and V at its own head count and head dim (Gemma 4's sliding
++        layers differ from its pooled ones). A radix snapshot holds this much;
++        the live ``WindowedAttentionKVCache`` holds twice it between prefill
++        chunks (``_append`` keeps ``window + max(chunk, window)``)."""
++        total = 0
++        for layer_idx in self._cache_layout.swa_attention_layer_indices:
++            window = self._cache_layout.window_size(layer_idx)
++            n_kv_heads, head_dim, dtype = self._attention_kv_config_for_layer(
++                layer_idx
++            )
++            total += 2 * window * n_kv_heads * head_dim * dtype.size
++        return total
++
++    def _recurrent_bytes_per_request(self) -> int | None:
++        """Bytes of one request's recurrent layer state (DeltaNet, Mamba2), read
++        off each auxiliary layer's mixer: a conv state of ``kernel - 1`` rows
++        of ``conv_dim`` and the recurrent matrix, at the module's float dtype.
++        None when a layer's mixer is not one of the known shapes."""
++        total = 0
++        for layer_idx in self._cache_layout.auxiliary_layer_indices:
++            layer = self._cache_layout.layers[layer_idx]
++            if getattr(layer, "block_type", None) in ("E", "-"):
++                # NemotronH MoE / MLP blocks carry no state.
++                continue
++            size = None
++            for _, module in layer.named_modules():
++                size = _recurrent_state_elements(module)
++                if size is not None:
++                    dtype = self._module_float_dtype(module) or mx.float32
++                    size *= dtype.size
++                    break
++            if size is None:
++                return None
++            total += size
++        return total
++
++    def _auxiliary_memory_plan(self) -> dict[str, int] | None:
++        """Memory the running requests and the radix snapshots take outside the
++        attention pool, for the scheduler's concurrency and slot settings.
++
++        * live: each running request's own caches -- ``2 x`` the windowed bytes
++          (see ``_windowed_bytes_per_request``) plus its recurrent state;
++        * snapshots: every auxiliary-state slot the radix cache may fill (patch
++          021 snapshots sliding windows like recurrent state), at one window
++          plus one recurrent state each. Slots fill lazily as finished
++          requests leave states in the tree, so this is the steady state, not
++          the first minute.
++
++        None when nothing lives outside the pool or the shapes are unknown.
++        """
++        windowed = self._windowed_bytes_per_request()
++        recurrent = self._recurrent_bytes_per_request()
++        if recurrent is None:
++            logger.warning(
++                "Auxiliary-state sizing: a recurrent layer's state shape is "
++                "unknown; the pool sizer reserves nothing for it."
++            )
++            recurrent = 0
++        if windowed == 0 and recurrent == 0:
++            return None
++        running = self._planned_running or 1
++        if self._has_snapshot_state:
++            per_slot = (windowed if self._snapshot_swa else 0) + recurrent
++            slots = self._planned_aux_slots
++            if slots is None:
++                # model_runner_stub: 4 slots per running request with the
++                # radix cache on, one without.
++                slots = running * (1 if self.disable_radix_cache else 4)
++        else:
++            per_slot, slots = 0, 0
++        return {
++            "running": running,
++            "slots": slots,
++            "windowed": windowed,
++            "recurrent": recurrent,
++            "live": running * (2 * windowed + recurrent),
++            "snapshots": slots * per_slot,
++            "per_slot": per_slot,
++        }
++
+     def _compute_pool_size(self, explicit_size: int | None) -> int:
+-        """Determine pool slot count (auto-size from available memory if needed)."""
+-        if explicit_size is not None:
+-            return explicit_size
++        """Determine pool slot count (auto-size from available memory if needed).
++
++        The budget (``mem_fraction_static`` of the recommended working set,
++        less the weights) is shared with what lives outside the pool: the
++        running requests' windowed and recurrent caches and the radix cache's
++        snapshots of them (``_auxiliary_memory_plan``). Auto-sizing reserves
++        those first; an explicit size is checked against the same budget.
++        """
+         if self._native_cache_only:
+             # No pool exists; this only bounds the scheduler's token budget.
+             # Arbitrary: one 256K request, the native mode's single slot.
+-            return 262144
++            return explicit_size if explicit_size is not None else 262144
+         n_kv_heads, head_dim, dtype = self._get_attn_config()
+         # Only full-attention layers occupy pool slots. All-SWA models have no
+         # pool at all and fall back to the all-layer formula purely to keep the
+@@ -1259,6 +1471,9 @@ class MlxModelRunner:
+             self._cache_layout.num_full_attention_layers
+             or self._cache_layout.num_attention_layers
+         )
++        bytes_per_slot = 2 * num_layers * n_kv_heads * head_dim * dtype.size
++        plan = self._memory_plan = self._auxiliary_memory_plan()
++        reserved = plan["live"] + plan["snapshots"] if plan else 0
+         sys_available = psutil.virtual_memory().available
+         mlx_limit = mx.device_info().get(
+             "max_recommended_working_set_size",
+@@ -1270,14 +1485,60 @@ class MlxModelRunner:
+             max(mlx_usable - mlx_used, 0),
+             int(sys_available * self._mem_fraction_static),
+         )
+-        bytes_per_slot = 2 * num_layers * n_kv_heads * head_dim * dtype.size
+-        pool_size = max(kv_budget // bytes_per_slot, 256)
++        gb = 1024**3
++        if plan:
++            logger.info(
++                "Memory outside the attention pool: %d running requests x "
++                "%.2f GB live (windowed %.2f GB x 2, recurrent %.2f GB) = "
++                "%.2f GB; %d auxiliary-state slots x %.2f GB = %.2f GB of "
++                "radix snapshots at steady state",
++                plan["running"],
++                plan["live"] / plan["running"] / gb,
++                plan["windowed"] / gb,
++                plan["recurrent"] / gb,
++                plan["live"] / gb,
++                plan["slots"],
++                plan["per_slot"] / gb,
++                plan["snapshots"] / gb,
++            )
++        if explicit_size is not None:
++            projected = mlx_used + explicit_size * bytes_per_slot + reserved
++            if plan and projected > mlx_usable:
++                logger.warning(
++                    "Explicit pool of %d tokens (%.2f GB) plus %.2f GB outside "
++                    "it and %.2f GB of weights comes to %.2f GB, over the "
++                    "%.2f GB budget (mem_fraction_static %.2f of %.1f GB). "
++                    "Prefill transients come on top; lower "
++                    "--max-running-requests, --max-mamba-cache-size or "
++                    "--max-total-tokens if the OOM guard fires.",
++                    explicit_size,
++                    explicit_size * bytes_per_slot / gb,
++                    reserved / gb,
++                    mlx_used / gb,
++                    projected / gb,
++                    mlx_usable / gb,
++                    self._mem_fraction_static,
++                    mlx_limit / gb,
++                )
++            return explicit_size
++        pool_size = max((kv_budget - reserved) // bytes_per_slot, 256)
++        if plan and pool_size < plan["running"] * self._max_seq_len:
++            logger.warning(
++                "The caches outside the pool (%.2f GB) leave room for %d pool "
++                "tokens, under %d per running request; lower "
++                "--max-running-requests or --max-mamba-cache-size, or set "
++                "--max-total-tokens.",
++                reserved / gb,
++                pool_size,
++                self._max_seq_len,
++            )
+         logger.info(
+             f"Auto-sized attention KV pool: "
+-            f"sys_available={sys_available / (1024**3):.2f} GB, "
+-            f"mlx_limit={mlx_limit / (1024**3):.1f} GB, "
+-            f"mlx_used={mlx_used / (1024**3):.2f} GB, "
+-            f"kv_budget={kv_budget / (1024**3):.2f} GB, "
++            f"sys_available={sys_available / gb:.2f} GB, "
++            f"mlx_limit={mlx_limit / gb:.1f} GB, "
++            f"mlx_used={mlx_used / gb:.2f} GB, "
++            f"kv_budget={kv_budget / gb:.2f} GB, "
++            f"reserved={reserved / gb:.2f} GB, "
+             f"bytes_per_slot={bytes_per_slot}, pool_size={pool_size}"
+         )
+         return pool_size
+@@ -1307,6 +1568,9 @@ class MlxModelRunner:
+     def init_cache_pools(self, req_to_token_pool: ReqToTokenPool | None) -> None:
+         """Create the full-attention KV pool (+1 for padding slot 0)."""
+         self._req_to_token_pool = req_to_token_pool
++        aux_pool = self._get_auxiliary_state_pool()
++        if aux_pool is not None and self._memory_plan:
++            aux_pool.expected_slot_bytes = self._memory_plan["per_slot"] or None
+         if self.disable_radix_cache:
+             return
+         num_pool_layers = self._cache_layout.num_full_attention_layers
+@@ -1968,7 +2232,8 @@ class MlxModelRunner:
+     def _batches_decode(self, batch_size: int) -> bool:
+         """Whether a decode step of this many requests runs as one forward."""
+         return self._attention_wrapper_batchable or (
+-            self._mrope_batched_decode and batch_size > 1
++            (self._mrope_batched_decode or self._position_free_batched_decode)
++            and batch_size > 1
+         )
+ 
+     def _forward_lazy_token(self, input_ids, cache, needs_logits, req_id, *args, **kw):
+@@ -2019,7 +2284,7 @@ class MlxModelRunner:
+             # Headless trunk unavailable: run the full model, but keep the
+             # discarded token on argmax — sampling here would consume RNG
+             # state and make final output depend on prefill chunking.
+-            model_output = self.model(input_ids, cache=cache)
++            model_output = self.model(input_ids, cache=cache, **self._model_last_kw)
+             logits = self._extract_logits(model_output)
+             return mx.argmax(logits[:, -1, :], axis=-1), None
+         logits = self._last_position_logits(input_ids, cache)
+@@ -2043,7 +2308,7 @@ class MlxModelRunner:
+         if self._trunk is not None and input_ids.shape[1] > 1:
+             self._trunk(input_ids[:, :-1], cache=cache)
+             input_ids = input_ids[:, -1:]
+-        model_output = self.model(input_ids, cache=cache)
++        model_output = self.model(input_ids, cache=cache, **self._model_last_kw)
+         return self._extract_logits(model_output)
+ 
+     def _select_tokens_with_logprobs(
+@@ -2302,6 +2567,11 @@ class MlxModelRunner:
+         layer_caches: list[Any],
+     ) -> mx.array:
+         """Decode one auxiliary layer, batching when native cache supports it."""
++        if all(isinstance(cache, _NullLayerCache) for cache in layer_caches):
++            # A cache-less block (NemotronH MoE / MLP) is row-independent.
++            return layer(hidden_states, mask=None, cache=None)
++        if self._can_batch_auxiliary_block(layer, layer_caches):
++            return self._decode_auxiliary_block_batched(layer, hidden_states, layer_caches)
+         if self._can_batch_auxiliary_layer(layer, layer_caches):
+             return self._decode_auxiliary_layer_batched(
+                 layer,
+@@ -2341,6 +2611,28 @@ class MlxModelRunner:
+             return False
+         return True
+ 
++    @staticmethod
++    def _can_batch_auxiliary_block(layer: Any, layer_caches: list[Any]) -> bool:
++        """A NemotronH Mamba2 block whose caches merge and split (ArraysCache)."""
++        if getattr(layer, "block_type", None) != "M" or not layer_caches:
++            return False
++        cache_type = type(layer_caches[0])
++        return callable(getattr(cache_type, "merge", None)) and all(
++            isinstance(cache, cache_type) and callable(getattr(cache, "extract", None))
++            for cache in layer_caches
++        )
++
++    @staticmethod
++    def _decode_auxiliary_block_batched(
++        layer: Any, hidden_states: mx.array, layer_caches: list[Any]
++    ) -> mx.array:
++        """The whole block on merged state, then each row's state back to its cache."""
++        batched_cache = MlxModelRunner._merge_auxiliary_caches(layer_caches)
++        out = layer(hidden_states, mask=None, cache=batched_cache)
++        for i, cache in enumerate(layer_caches):
++            MlxModelRunner._replace_cache_contents(cache, batched_cache.extract(i))
++        return out
++
+     @staticmethod
+     def _decode_auxiliary_layer_batched(
+         layer: Any,
+@@ -2438,7 +2730,11 @@ class MlxModelRunner:
+         for i, (input_ids, cache) in enumerate(zip(input_ids_by_request, caches)):
+             if req_ids is not None:
+                 self._restore_position_delta(req_ids[i])
++            feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
++            start = self._first_attention_cache(cache).offset if feed_draft else 0
+             model_output = self.model(input_ids, cache=cache)
++            if feed_draft:
++                self._dspark_commit_shared({req_ids[i]: start}, [req_ids[i]])
+             logits = self._extract_logits(model_output)
+             lazy_logits_list.append(logits[:, -1, :])
+         return (
+@@ -2526,16 +2822,73 @@ class MlxModelRunner:
+         )
+         return rows
+ 
++    def _maybe_batch_native_decode(self) -> None:
++        """SGLANG_MLX_INKLING_BATCH=1: native-cache requests that decode in the
++        same step share one forward (inkling2_batch.py)."""
++        if os.environ.get("SGLANG_MLX_INKLING_BATCH") != "1":
++            return
++        if not self._native_cache_only:
++            logger.warning("SGLANG_MLX_INKLING_BATCH needs native cache mode; ignored")
++            return
++        if self._model_last_kw:
++            # LoopCD's last cache entry has no batched form.
++            logger.warning("SGLANG_MLX_INKLING_BATCH is off under LoopCD")
++            return
++        from sglang.srt.hardware_backend.mlx.inkling2_batch import (
++            NativeBatch,
++            NativeCacheMap,
++        )
++
++        self._native_batch = NativeBatch()
++        self._req_caches = NativeCacheMap(self._native_batch, self._req_caches)
++        logger.info(
++            "MLX native batched decode enabled: requests decoding in the same "
++            "step share one forward on merged caches"
++        )
++
++    def _native_batch_decode(
++        self, req_ids: list[str], inputs: mx.array
++    ) -> tuple[mx.array, list[list[Any]]]:
++        """One forward for every request of the step on the merged caches.
++
++        Rows not in this step go back to their own lists; requests new to the
++        batch join it. Returns the step's last-position logits in ``req_ids``
++        order and per-request offset shims for sampling positions.
++        """
++        batch = self._native_batch
++        for rid in list(batch.req_ids):
++            if rid not in req_ids:
++                self._req_caches.release(rid)
++        for rid in req_ids:
++            if rid not in batch:
++                own = dict.__getitem__(self._req_caches, rid)
++                self._req_caches.admit(rid, self._first_attention_cache(own).offset)
++        starts = dict(batch.offsets)
++        logits = batch.forward(self.model, req_ids, inputs)
++        if self._dspark is not None:
++            self._dspark_commit_shared(starts, batch.req_ids)
++        return logits, [[AttentionOffsetCache(offset=batch.offsets[rid])] for rid in req_ids]
++
+     def _maybe_load_dspark(self) -> None:
+         draft_dir = os.environ.get("SGLANG_MLX_DSPARK_DRAFT")
+         if not draft_dir:
+             return
++        from sglang.srt.hardware_backend.mlx.qwen_dspark_draft import is_speculators_dspark
++
++        if is_speculators_dspark(draft_dir):
++            self._load_speculators_dspark(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+-        from sglang.srt.hardware_backend.mlx.dspark_draft import TapCapture, load_dspark
++        from sglang.srt.hardware_backend.mlx.dspark_draft import (
++            DSparkContext,
++            TapCapture,
++            load_dspark,
++        )
+ 
+         self._dspark = load_dspark(draft_dir, self.model)
++        self._dspark_context_cls = DSparkContext
+         self._dspark_capture = TapCapture(self.model, self._dspark.config.target_layer_ids)
+         self._lookup_rows = self._dspark.config.block_size
+         # Drafts per forward. Each extra verify row reads more distinct experts
+@@ -2550,6 +2903,43 @@ class MlxModelRunner:
+             self._dspark.config.block_size,
+             self._dspark.config.target_layer_ids,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import inkling2_policy
++
++            self._dspark_policy = inkling2_policy(self._dspark_drafts)
++            logger.info(
++                "MLX DSpark adaptive draft count: 0 to %d per step, chosen for "
++                "expected tokens per ms from each request's acceptance by position",
++                self._dspark_drafts,
++            )
++
++    def _load_speculators_dspark(self, draft_dir: str) -> None:
++        """A speculators-format DSpark draft (qwen_dspark_draft.py) on the target's
++        own decoder layers: taps from the layers it names, the target's embedding
++        and LM head, verify rows of the anchor plus up to ``block_size`` drafts."""
++        from sglang.srt.hardware_backend.mlx.qwen_dspark_draft import (
++            LayerTapCapture,
++            QwenDSparkContext,
++            load_qwen_dspark,
++        )
++
++        embed, _, lm_head = self._extract_model_components()
++        self._dspark = load_qwen_dspark(draft_dir, embed=embed, lm_head=lm_head)
++        self._dspark_context_cls = QwenDSparkContext
++        capture_ids = self._dspark.config.capture_layer_ids
++        self._dspark_capture = LayerTapCapture(list(self._cache_layout.layers), capture_ids)
++        block = self._dspark.config.block_size
++        self._lookup_rows = block + 1
++        self._dspark_drafts = min(
++            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", block)), block
++        )
++        logger.info(
++            "MLX DSpark draft enabled (speculators format): %s, %d drafts per "
++            "step, taps after layers %s",
++            draft_dir,
++            self._dspark_drafts,
++            capture_ids,
++        )
+ 
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+@@ -2557,19 +2947,35 @@ class MlxModelRunner:
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
+             return []
++        if self._dspark_policy is not None:
++            count = self._dspark_policy.choose(
++                req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
++            )
++            return ctx.propose(stream[-1], count) if count else []
+         return ctx.propose(stream[-1], min(self._dspark_drafts, room))
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+         """Add a forward's taps (the newest forward's by default) to the request's draft context."""
+-        from sglang.srt.hardware_backend.mlx.dspark_draft import DSparkContext
+-
+         if taps is None:
+             taps = self._dspark_capture.taps()
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or start == 0:
+-            ctx = self._dspark_ctx[req_id] = DSparkContext(self._dspark)
++            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
++        elif start > ctx.fed:
++            # Positions were decoded without their taps: the request drafts no more.
++            self._dspark_ctx.pop(req_id)
++            return
+         ctx.commit(taps, start)
+ 
++    def _dspark_commit_shared(self, starts: dict[str, int], order: list[str]) -> None:
++        """Commit each row of a several-request forward's taps (rows in ``order``,
++        row ``i`` decoding at position ``starts[order[i]]``) to its request's
++        draft context, so drafting resumes when the request decodes alone."""
++        taps = self._dspark_capture.taps()
++        for i, rid in enumerate(order):
++            if rid in self._dspark_ctx:
++                self._dspark_commit(rid, starts[rid], taps[i : i + 1])
++
+     def _native_mark(self, cache: list[Any]) -> list[tuple]:
+         """What a drafting forward on native caches may need to put back.
+ 
+@@ -2587,16 +2993,30 @@ class MlxModelRunner:
+             saved.append((kv_state, list(conv.cache)))
+         return saved
+ 
++    @staticmethod
++    def _new_native_prefix_cache() -> NativePrefixCache:
++        # 8 GB and 16 entries are arbitrary defaults: about seven 32K conversations
++        # on Inkling 2 (1.07 GB of full-attention KV each, plus windows).
++        return NativePrefixCache(
++            max_bytes=int(float(os.environ.get("SGLANG_MLX_NATIVE_PREFIX_GB", "8")) * 1024**3),
++            max_entries=int(os.environ.get("SGLANG_MLX_NATIVE_PREFIX_ENTRIES", "16")),
++        )
++
+     def _native_prefix_hit(self, full: list[int]) -> int:
+-        """Tokens of the cached prefix a prompt starts with, when it goes past them."""
+-        snap = self._native_prefix
+-        if snap is None:
+-            return 0
+-        n = len(snap["tokens"])
+-        return n if len(full) > n and full[:n] == snap["tokens"] else 0
++        """Tokens of the deepest cached prefix a prompt starts with and goes past."""
++        entry = self._native_prefixes.lookup(full) if self._native_prefixes else None
++        return len(entry.tokens) if entry is not None else 0
+ 
+-    def _native_save_prefix(self, req_id: str, tokens: list[int], cache: list[Any]) -> None:
+-        """Keep the request's cache list as the prefix cache entry.
++    def _native_save_prefix(
++        self,
++        req_id: str,
++        tokens: list[int],
++        cache: list[Any],
++        *,
++        kind: str = PREFIX_TAIL,
++        supersedes: PrefixEntry | None = None,
++    ) -> None:
++        """Keep the request's cache list as a prefix cache entry.
+ 
+         A full-attention cache only ever writes past its offset, so its arrays are
+         held as they are. A rotating window and the conv states are rewritten in
+@@ -2614,15 +3034,23 @@ class MlxModelRunner:
+                 kv_state = (kv.keys, kv.values, kv.offset, None, False)
+             saved.append((kv_state, list(conv.cache)))
+         ctx = self._dspark_ctx.get(req_id) if self._dspark is not None else None
+-        self._native_prefix = {
+-            "tokens": list(tokens),
+-            "cache": saved,
+-            "dspark": ctx.snapshot() if ctx is not None else None,
+-        }
++        if self._native_prefixes is None:
++            self._native_prefixes = self._new_native_prefix_cache()
++        self._native_prefixes.insert(
++            PrefixEntry(
++                tokens=list(tokens),
++                saved=saved,
++                draft=ctx.snapshot() if ctx is not None else None,
++                kind=kind,
++            ),
++            supersedes=supersedes,
++        )
+ 
+-    def _native_restore_prefix(self) -> list[Any]:
++    def _native_restore_prefix(self, prefix: PrefixEntry | None = None) -> list[Any]:
++        """A fresh cache list holding an entry's state (the newest entry by default)."""
++        prefix = prefix or self._native_prefixes.newest()
+         cache = self._new_native_cache()
+-        for entry, (kv_state, conv_state) in zip(cache, self._native_prefix["cache"]):
++        for entry, (kv_state, conv_state) in zip(cache, prefix.saved):
+             kv, conv = entry[0], entry[1]
+             keys, values, offset, idx, rotating = kv_state
+             if rotating:
+@@ -2652,13 +3080,23 @@ class MlxModelRunner:
+         prompt starts with its tokens. ``full_token_ids`` is the tokens filled so
+         far (this chunk); ``prompt_ids`` the whole prompt."""
+         full = list(prompt_ids)
+-        hit = self._native_prefix_hit(full)
+-        cache = self._native_restore_prefix() if hit else self._acquire_cache(required_len)
+-        self._native_req[req_id] = {"hit": hit, "pos": 0, "full": full}
++        prefix = self._native_prefixes.lookup(full)
++        hit = len(prefix.tokens) if prefix is not None else 0
++        cache = self._native_restore_prefix(prefix) if hit else self._acquire_cache(required_len)
++        # "grid": the deepest position this request has a checkpoint at.
++        self._native_req[req_id] = {
++            "hit": hit, "pos": 0, "full": full, "prefix": prefix, "grid": hit,
++        }
+         if hit:
+-            logger.info("MLX native prefix cache: %d of %d prompt tokens cached", hit, len(full))
+-            if self._dspark is not None and self._native_prefix["dspark"] is not None:
+-                self._dspark_ctx[req_id] = self._native_prefix["dspark"].snapshot()
++            logger.info(
++                "MLX native prefix cache: %d of %d prompt tokens cached (%s entry; %s)",
++                hit,
++                len(full),
++                prefix.kind,
++                self._native_prefixes.summary(),
++            )
++            if self._dspark is not None and prefix.draft is not None:
++                self._dspark_ctx[req_id] = prefix.draft.snapshot()
+         lazy_token, lazy_logprobs = self._native_chunk(
+             req_id, cache, new_token_ids, needs_logits, logit_edit_row, logprob_spec
+         )
+@@ -2677,9 +3115,9 @@ class MlxModelRunner:
+     ):
+         """Run the part of a prompt chunk the prefix cache does not cover.
+ 
+-        The last chunk is split NATIVE_PREFIX_TAIL tokens before the prompt's end and
+-        the cache saved there, so a follow-up whose template tail differs from this
+-        prompt's still matches it.
++        The chunk holding the point NATIVE_PREFIX_TAIL tokens before the prompt's end
++        is split there and the cache saved, so a follow-up whose template tail differs
++        from this prompt's still matches it.
+         """
+         st = self._native_req[req_id]
+         pos, n = st["pos"], len(new_token_ids)
+@@ -2690,17 +3128,31 @@ class MlxModelRunner:
+         if not run:
+             # Covered by the prefix cache; a non-final chunk, whose token is discarded.
+             return mx.array([0], dtype=mx.uint32), None
+-        if st["pos"] == len(st["full"]):
+-            cut = len(st["full"]) - NATIVE_PREFIX_TAIL
+-            if cut > start:
+-                head = cut - start
++        cut = len(st["full"]) - NATIVE_PREFIX_TAIL
++        if cut > 0 and start <= cut < start + len(run):
++            # The tail point lies in this chunk (the last one, or the one before
++            # a last chunk shorter than the tail): run up to it and save there.
++            head = cut - start
++            if head:
+                 self._forward_lazy_token(mx.array([run[:head]], dtype=mx.int32), cache, False, req_id)
+                 run, start = run[head:], cut
+-            if cut == start and cut > 0:
+-                self._native_save_prefix(req_id, st["full"][:cut], cache)
+-        return self._forward_lazy_token(
++            # A conversation's next turn replaces the tail entry it started from.
++            prefix = st["prefix"]
++            self._native_save_prefix(
++                req_id,
++                st["full"][:cut],
++                cache,
++                supersedes=prefix if prefix is not None and prefix.kind == PREFIX_TAIL else None,
++            )
++        out = self._forward_lazy_token(
+             mx.array([run], dtype=mx.int32), cache, needs_logits, req_id, logit_edit_row, logprob_spec
+         )
++        if st["pos"] < len(st["full"]) and prefix_grid_due(position=st["pos"], last=st["grid"]):
++            # A chunk end on the doubling grid: where a prompt sharing only this
++            # much of the present one can start from.
++            self._native_save_prefix(req_id, st["full"][: st["pos"]], cache, kind=PREFIX_GRID)
++            st["grid"] = st["pos"]
++        return out
+ 
+     def _native_trim(
+         self, *, cache: list[Any], windows: dict, rows: int, rejected: int
+@@ -2710,10 +3162,19 @@ class MlxModelRunner:
+         A full-attention cache lowers its offset. A rotating window after a
+         multi-row update holds its newest window - 1 old rows plus the new rows,
+         so cutting the tail leaves the state of a shorter update. A conv state is
+-        the kernel - 1 rows of its window that end at the last kept row.
++        the kernel - 1 rows of its window that end at the last kept row. A visit
++        the forward did not run (LoopCD's reference visits inside a thinking
++        block) has no window record and is left alone; one that ran over more
++        rows (those visits catching up) loses the same tail.
+         """
+-        keep = rows - rejected
++        if self._loopcd_thinking:
++            # The last entry is the request's thinking state, not a visit.
++            trim_thinking(cache, rows=rows, rejected=rejected)
++            cache = cache[:-1]
++        tail = windows[0][0].shape[1] - rows
+         for visit, entry in enumerate(cache):
++            if visit not in windows:
++                continue
+             kv, conv = entry[0], entry[1]
+             kv.offset -= rejected
+             if hasattr(kv, "_idx"):
+@@ -2722,8 +3183,8 @@ class MlxModelRunner:
+                 kv.values = kv.values[..., :length, :]
+                 kv._idx = length
+             for i, window in enumerate(windows[visit]):
+-                n = window.shape[1] - rows
+-                conv.cache[i] = window[:, keep : keep + n]
++                start = window.shape[1] - tail - rejected
++                conv.cache[i] = window[:, start : start + tail]
+ 
+     def _native_restore(self, cache: list[Any], saved: list[tuple]) -> None:
+         for entry, ((keys, values, offset, idx), conv_state) in zip(cache, saved):
+@@ -2741,6 +3202,8 @@ class MlxModelRunner:
+         self._lookup_off.discard(req_id)
+         if self._dspark is not None:
+             self._dspark_ctx.pop(req_id, None)
++            if self._dspark_policy is not None:
++                self._dspark_policy.forget(req_id)
+ 
+     def _lookup_close(self, req_id: str) -> LookupStream | None:
+         state = self._lookup_state.pop(req_id, None)
+@@ -2844,8 +3307,10 @@ class MlxModelRunner:
+         logits hook, ends lookup decode for its requests.
+         """
+         if len(req_ids) != 1 or not plain_logits:
++            # Sharing a step pauses lookup decode (DSpark keeps its context fed,
++            # see _dspark_commit_shared); logit edits, logprobs and hooks end it.
+             for rid in req_ids:
+-                self._lookup_leave(rid)
++                self._lookup_leave(rid, resumable=plain_logits)
+             return None, None
+         rid = req_ids[0]
+         state = self._lookup_state.get(rid)
+@@ -2946,6 +3411,10 @@ class MlxModelRunner:
+         first = len(state.stream)
+         num_correct_drafts = state.accept(drafts=drafts, picks=picks)
+         num_wrong_drafts = len(drafts) - num_correct_drafts
++        if self._dspark_policy is not None:
++            self._dspark_policy.observe(
++                req_id, drafted=len(drafts), accepted=num_correct_drafts
++            )
+         if step.taps is not None:
+             # The inputs and the kept drafts are final positions of the stream.
+             self._dspark_commit(
+@@ -2973,17 +3442,20 @@ class MlxModelRunner:
+                 )
+         return [state.stream[first]]
+ 
+-    def _lookup_leave(self, req_id: str, finishing: bool = False) -> bool:
++    def _lookup_leave(
++        self, req_id: str, finishing: bool = False, resumable: bool = False
++    ) -> bool:
+         """End lookup decode for a request.
+ 
+         Puts its caches where the ordinary loop keeps them, holding every
+         token but the newest one the scheduler was handed, and drops the
+         verified tokens not handed out yet. Returns False when a hybrid's
+         recurrent state cannot be put there; the caller skips the radix
+-        insert then.
++        insert then. A ``resumable`` leave (the request shares a step with
++        others) lets its next lone step open lookup decode again.
+         """
+         state = self._lookup_close(req_id)
+-        if state is not None or not finishing:
++        if (state is not None or not finishing) and not resumable:
+             # Whatever decodes this request next is the ordinary loop.
+             self._lookup_off.add(req_id)
+         if state is None:
+@@ -3021,6 +3493,23 @@ class MlxModelRunner:
+             )
+         return True
+ 
++    def _decode_step_logits(
++        self, caches: list[list[Any]], batched_input: mx.array, req_ids: list[str]
++    ) -> mx.array:
++        """Last-position logits of one decode step on per-request caches."""
++        if not self._batches_decode(len(req_ids)):
++            # Serial per-request decode for mlx_vlm (rotary_emb) / position-free
++            # (NemotronH) attention — the batched wrapper's inner.rope path does
++            # not apply. Delegates to the model's own forward (correct RoPE).
++            return self._decode_with_native_cache(
++                caches,
++                [batched_input[i : i + 1] for i in range(len(req_ids))],
++                req_ids,
++            )
++        if self._cache_layout.has_auxiliary_state:
++            return self._decode_with_hybrid_batching(caches, batched_input, req_ids)
++        return self._decode_with_batched_attention(caches, batched_input, req_ids)
++
+     def decode_batch_start(
+         self,
+         req_ids: list[str],
+@@ -3045,27 +3534,17 @@ class MlxModelRunner:
+             )
+             if pending is not None:
+                 return pending
+-        caches = [self._req_caches[rid] for rid in req_ids]
+         last_tokens = [self._req_token_ids[rid][-1] for rid in req_ids]
+         batched_input = mx.array(last_tokens, dtype=mx.int32)[:, None]
+-
+-        if not self._batches_decode(len(req_ids)):
+-            # Serial per-request decode for mlx_vlm (rotary_emb) / position-free
+-            # (NemotronH) attention — the batched wrapper's inner.rope path does
+-            # not apply. Delegates to the model's own forward (correct RoPE).
+-            last_logits = self._decode_with_native_cache(
+-                caches,
+-                [batched_input[i : i + 1] for i in range(len(req_ids))],
+-                req_ids,
+-            )
+-        elif self._cache_layout.has_auxiliary_state:
+-            last_logits = self._decode_with_hybrid_batching(
+-                caches, batched_input, list(req_ids)
++        sample_caches = None
++        if self._native_batch is not None and len(req_ids) > 1:
++            last_logits, sample_caches = self._native_batch_decode(
++                list(req_ids), batched_input
+             )
++            caches = [self._native_batch.cache]
+         else:
+-            last_logits = self._decode_with_batched_attention(
+-                caches, batched_input, list(req_ids)
+-            )
++            caches = [self._req_caches[rid] for rid in req_ids]
++            last_logits = self._decode_step_logits(caches, batched_input, list(req_ids))
+ 
+         penalized = False
+         if logits_hook is not None:
+@@ -3078,7 +3557,12 @@ class MlxModelRunner:
+                 edit_rows = None
+             last_logits = self._run_logits_hook(last_logits, logits_hook)
+         lazy_tokens, lazy_logprobs = self._select_tokens_with_logprobs(
+-            last_logits, list(req_ids), caches, edit_rows, logprob_spec, penalized=penalized
++            last_logits,
++            list(req_ids),
++            sample_caches or caches,
++            edit_rows,
++            logprob_spec,
++            penalized=penalized,
+         )
+         return MlxPendingDecode(
+             lazy_tokens=lazy_tokens,
+@@ -3134,23 +3618,20 @@ class MlxModelRunner:
+         # So layer-0 offsets reflect the position the NEW token will
+         # be written at in step N+1 (and equivalently the RoPE offset).
+         batched_input = prev.lazy_tokens[:, None]
+-        if not self._batches_decode(len(prev.req_ids)):
+-            last_logits = self._decode_with_native_cache(
+-                caches,
+-                [batched_input[i : i + 1] for i in range(len(prev.req_ids))],
+-                prev.req_ids,
+-            )
+-        elif self._cache_layout.has_auxiliary_state:
+-            last_logits = self._decode_with_hybrid_batching(
+-                caches, batched_input, prev.req_ids
++        sample_caches = None
++        if self._native_batch is not None and len(prev.req_ids) > 1:
++            last_logits, sample_caches = self._native_batch_decode(
++                prev.req_ids, batched_input
+             )
+         else:
+-            last_logits = self._decode_with_batched_attention(
+-                caches, batched_input, prev.req_ids
+-            )
++            last_logits = self._decode_step_logits(caches, batched_input, prev.req_ids)
+ 
+         lazy_tokens, lazy_logprobs = self._select_tokens_with_logprobs(
+-            last_logits, prev.req_ids, caches, prev.edit_rows, prev.logprob_spec
++            last_logits,
++            prev.req_ids,
++            sample_caches or caches,
++            prev.edit_rows,
++            prev.logprob_spec,
+         )
+         return MlxPendingDecode(
+             lazy_tokens=lazy_tokens,
+@@ -3231,7 +3712,8 @@ class MlxModelRunner:
+             self._release_cache(cache)
+         self._req_pool_idx.pop(req_id, None)
+         self._req_synced_offset.pop(req_id, None)
+-        self._lookahead_aux_base.pop(req_id, None)
++        if req_id in self._lookahead_aux_base:
++            self._lookahead_aux_base.pop(req_id)
+ 
+     def clear(self):
+         """Clear all request states."""
+@@ -3251,6 +3733,7 @@ class MlxModelRunner:
+         self._req_caches.clear()
+         self._req_pool_idx.clear()
+         self._req_synced_offset.clear()
+-        self._lookahead_aux_base.clear()
++        if self._lookahead_aux_base:
++            self._lookahead_aux_base.clear()
+         if self._attention_kv_pool is not None:
+             self._attention_kv_pool.clear()
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+index fe6fab3a0a..9b7f3261fb 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+@@ -114,6 +114,9 @@ class MlxModelRunnerStub(ModelRunner):
+     # that path working instead of raising AttributeError.
+     prefill_aware_swa = False
+ 
++    # Set by __init__; a stub built without it keeps upstream's pool sizing.
++    _mlx_snapshot_state = False
++
+     @property
+     def logical_max_total_num_tokens(self) -> int:
+         """MLX pool slots already count logical tokens; no DCP expansion applies."""
+diff --git a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+new file mode 100644
+index 0000000000..f24d8bd87f
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+@@ -0,0 +1,124 @@
++"""Multi-entry prefix cache for native cache mode.
++
++Native cache mode keeps each request on the model's own cache list (Inkling 2:
++one KV + short-conv entry per layer visit), outside the radix tree and the
++attention pool. This store plays the radix cache's part for it: saved cache
++lists keyed by the token prefix they hold, looked up by longest match.
++
++Entries are of two kinds:
++
++* ``tail``: a prompt's state a few tokens before its end, where the next turn
++  of the same conversation picks up. A request that started from a tail entry
++  replaces it with its own, so a conversation holds one tail however long it
++  runs.
++* ``grid``: a prompt's state at prefill chunk ends on a doubling grid (the
++  first chunk end, then each one at least twice as deep as the last kept), so
++  a prompt that shares only an earlier part of another (the system prompt and
++  tools of a new session, a history rewritten by compaction) still starts from
++  the deepest shared checkpoint. A sliding window and a conv state cannot be
++  shortened, so only saved lengths can hit; the grid costs about as much
++  again as the tail entry.
++
++Entries are dropped least recently used first when their arrays pass
++``max_bytes`` or their count passes ``max_entries``. A full-attention cache's
++arrays are shared between an entry and the requests restored from it (MLX
++arrays are values: a request's later writes rebind its own), so bytes are
++counted once per distinct array.
++"""
++
++from __future__ import annotations
++
++import itertools
++from typing import Any
++
++import mlx.core as mx
++
++TAIL = "tail"
++GRID = "grid"
++
++
++class PrefixEntry:
++    __slots__ = ("tokens", "saved", "draft", "kind", "used")
++
++    def __init__(self, *, tokens: list[int], saved: list[tuple], draft: Any, kind: str):
++        self.tokens = tokens
++        self.saved = saved
++        self.draft = draft
++        self.kind = kind
++        self.used = 0
++
++    def arrays(self):
++        for kv_state, conv_state in self.saved:
++            for item in itertools.chain(kv_state[:2], conv_state):
++                if isinstance(item, mx.array):
++                    yield item
++
++
++class NativePrefixCache:
++    def __init__(self, *, max_bytes: int, max_entries: int):
++        self.max_bytes = max_bytes
++        self.max_entries = max_entries
++        self.entries: list[PrefixEntry] = []
++        self._tick = 0
++
++    def __len__(self) -> int:
++        return len(self.entries)
++
++    def _touch(self, entry: PrefixEntry) -> None:
++        self._tick += 1
++        entry.used = self._tick
++
++    def lookup(self, prompt: list[int]) -> PrefixEntry | None:
++        """The deepest entry whose tokens the prompt starts with and goes past
++        (an equal prompt's last logits are not kept)."""
++        best = None
++        for entry in self.entries:
++            n = len(entry.tokens)
++            if n >= len(prompt) or (best is not None and n <= len(best.tokens)):
++                continue
++            if prompt[n - 1] == entry.tokens[-1] and prompt[:n] == entry.tokens:
++                best = entry
++        if best is not None:
++            self._touch(best)
++        return best
++
++    def bytes(self) -> int:
++        seen: dict[int, int] = {}
++        for entry in self.entries:
++            for array in entry.arrays():
++                seen[id(array)] = array.nbytes
++        return sum(seen.values())
++
++    def insert(self, entry: PrefixEntry, *, supersedes: PrefixEntry | None = None) -> None:
++        """Add an entry; drop the tail entry it continues, any entry holding
++        the same tokens, then the least recently used past the limits. The new
++        entry itself always stays."""
++        self.entries = [
++            e for e in self.entries
++            if e is not supersedes and e.tokens != entry.tokens
++        ]
++        self.entries.append(entry)
++        self._touch(entry)
++        while len(self.entries) > 1 and (
++            len(self.entries) > self.max_entries or self.bytes() > self.max_bytes
++        ):
++            oldest = min((e for e in self.entries if e is not entry), key=lambda e: e.used)
++            self.entries.remove(oldest)
++
++    def newest(self) -> PrefixEntry | None:
++        return max(self.entries, key=lambda e: e.used) if self.entries else None
++
++    def clear(self) -> None:
++        self.entries = []
++
++    def summary(self) -> str:
++        tails = sum(1 for e in self.entries if e.kind == TAIL)
++        return (
++            f"{len(self.entries)} entries ({tails} tail, {len(self.entries) - tails} grid), "
++            f"{self.bytes() / 1024**3:.2f} GB"
++        )
++
++
++def grid_due(*, position: int, last: int) -> bool:
++    """Whether a chunk end at ``position`` is kept, given the last kept one."""
++    return position >= 2 * last if last else position > 0
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+new file mode 100644
+index 0000000000..cb9662716b
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+@@ -0,0 +1,342 @@
++"""DSpark block drafter in the speculators format, for Qwen3.5-family targets.
++
++The format of RedHatAI/Qwen3.8-27B-speculator.dspark (Apache-2.0): a DFlash
++draft plus a vanilla Markov head and a confidence head. Inference follows the
++reference where speculators' training forward and vLLM's ``dspark`` method
++agree:
++
++* context: the target's residual stream after the layers listed in
++  ``aux_hidden_state_layer_ids`` (id ``i`` is the output of 0-indexed layer
++  ``i - 1``, before any norm), concatenated in ascending order, ``fc`` then
++  ``hidden_norm``; every draft layer projects it with its own ``k_proj`` /
++  ``k_norm`` / ``v_proj`` and RoPE at the token's position;
++* block: the newest committed token (the anchor, at position ``P``) and
++  ``mask_token_id`` rows, embedded with the target's table, at positions
++  ``P..``; attention is causal inside the block, and block slot ``k`` sees
++  context positions ``j`` with ``P + k - W < j < P``;
++* five Qwen3 layers (plain-gain RMSNorm, q/k norm before RoPE, 1-D NeoX RoPE
++  over the whole head), the draft's own final norm, the target's LM head;
++* every slot proposes (``sample_from_anchor``): slot ``k`` predicts
++  ``x_{P+k+1}``, from its base logits plus ``markov_w2 @ markov_w1[prev]``,
++  where ``prev`` is the anchor for slot 0 and the previous slot's proposal
++  after it, chosen left to right.
++
++Because the block is causal, a block of ``n < block_size`` slots gives the
++first ``n`` slots of a full one exactly, so a caller can draft fewer tokens.
++The confidence head (each slot's acceptance given the earlier ones) is
++returned on request; it never changes which tokens are drafted.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++import numpy as np
++
++
++class QwenDSparkConfig:
++    """The speculators ``config.json`` fields the draft needs."""
++
++    def __init__(self, config: dict):
++        if config.get("speculators_model_type") != "dspark":
++            raise ValueError("not a speculators DSpark config")
++        layer = config["transformer_layer_config"]
++        if config.get("markov_head_type") != "vanilla":
++            raise ValueError(f"unsupported Markov head {config.get('markov_head_type')!r}")
++        if not config.get("sample_from_anchor", False):
++            raise ValueError("only the anchor-first block layout is supported")
++        if config.get("sliding_window_non_causal"):
++            raise ValueError("a non-causal block is not supported")
++        types = set(layer.get("layer_types") or ["sliding_attention"])
++        if types != {"sliding_attention"}:
++            raise ValueError(f"unsupported draft layer types {sorted(types)}")
++        rope = layer.get("rope_parameters") or {}
++        if float(rope.get("partial_rotary_factor", 1.0)) != 1.0:
++            raise ValueError("partial rotary draft layers are not supported")
++        self.hidden_size = int(layer["hidden_size"])
++        self.num_hidden_layers = int(layer["num_hidden_layers"])
++        self.num_attention_heads = int(layer["num_attention_heads"])
++        self.num_key_value_heads = int(layer["num_key_value_heads"])
++        self.head_dim = int(layer["head_dim"])
++        self.intermediate_size = int(layer["intermediate_size"])
++        self.rms_norm_eps = float(layer.get("rms_norm_eps", 1e-6))
++        self.rope_theta = float(rope.get("rope_theta", layer.get("rope_theta", 1e7)))
++        self.sliding_window = int(layer["sliding_window"])
++        self.vocab_size = int(layer["vocab_size"])
++        self.block_size = int(config["block_size"])
++        self.markov_rank = int(config["markov_rank"])
++        self.mask_token_id = int(config["mask_token_id"])
++        self.aux_layer_ids = [int(i) for i in config["aux_hidden_state_layer_ids"]]
++        self.confidence = bool(config.get("enable_confidence_head", False))
++
++    @property
++    def capture_layer_ids(self) -> list[int]:
++        """0-indexed target layers whose outputs are the taps (speculators id - 1)."""
++        return [i - 1 for i in self.aux_layer_ids]
++
++    @property
++    def context_positions(self) -> int:
++        """Context rows slot 0 can see: ``W - 1``."""
++        return self.sliding_window - 1
++
++
++class _Attention(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        h, hd = cfg.hidden_size, cfg.head_dim
++        self.n_heads, self.n_kv_heads, self.head_dim = cfg.num_attention_heads, cfg.num_key_value_heads, hd
++        self.scale = hd**-0.5
++        self.q_proj = nn.Linear(h, self.n_heads * hd, bias=False)
++        self.k_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.v_proj = nn.Linear(h, self.n_kv_heads * hd, bias=False)
++        self.o_proj = nn.Linear(self.n_heads * hd, h, bias=False)
++        self.q_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++        self.k_norm = nn.RMSNorm(hd, eps=cfg.rms_norm_eps)
++
++
++class _MLP(nn.Module):
++    def __init__(self, hidden: int, inter: int):
++        super().__init__()
++        self.gate_proj = nn.Linear(hidden, inter, bias=False)
++        self.up_proj = nn.Linear(hidden, inter, bias=False)
++        self.down_proj = nn.Linear(inter, hidden, bias=False)
++
++    def __call__(self, x):
++        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
++
++
++class _Layer(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.self_attn = _Attention(cfg)
++        self.mlp = _MLP(cfg.hidden_size, cfg.intermediate_size)
++        self.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.post_attention_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++
++
++class _MarkovHead(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.markov_w1 = nn.Embedding(cfg.vocab_size, cfg.markov_rank)
++        self.markov_w2 = nn.Linear(cfg.markov_rank, cfg.vocab_size, bias=False)
++
++
++class _ConfidenceHead(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.proj = nn.Linear(cfg.hidden_size + cfg.markov_rank, 1, bias=True)
++
++
++class QwenDSparkDraft(nn.Module):
++    def __init__(self, cfg: QwenDSparkConfig):
++        super().__init__()
++        self.config = cfg
++        self.fc = nn.Linear(len(cfg.aux_layer_ids) * cfg.hidden_size, cfg.hidden_size, bias=False)
++        self.hidden_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.layers = [_Layer(cfg) for _ in range(cfg.num_hidden_layers)]
++        self.norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
++        self.markov_head = _MarkovHead(cfg)
++        if cfg.confidence:
++            self.confidence_head = _ConfidenceHead(cfg)
++        self.rope = nn.RoPE(cfg.head_dim, traditional=False, base=cfg.rope_theta)
++        self._embed = None
++        self._lm_head = None
++
++    def bind(self, *, embed: Any, lm_head: Any) -> "QwenDSparkDraft":
++        """Share the target's token embedding and LM head (callables)."""
++        self._embed, self._lm_head = embed, lm_head
++        return self
++
++    def project_context(self, taps: mx.array, start: int) -> list[tuple[mx.array, mx.array]]:
++        """Per layer, context K/V ``[1, kv_heads, n, head_dim]`` for taps
++        ``[1, n, n_aux * hidden]`` at positions ``start..``."""
++        ctx = self.hidden_norm(self.fc(taps))
++        n = taps.shape[1]
++        out = []
++        for layer in self.layers:
++            attn = layer.self_attn
++            keys = attn.k_norm(attn.k_proj(ctx).reshape(1, n, attn.n_kv_heads, attn.head_dim))
++            keys = self.rope(keys.transpose(0, 2, 1, 3), offset=start)
++            values = attn.v_proj(ctx).reshape(1, n, attn.n_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
++            out.append((keys, values))
++        return out
++
++    def _mask(self, *, n_ctx: int, ctx_end: int, anchor_pos: int, slots: int, dtype) -> mx.array:
++        """Additive ``[slots, n_ctx + slots]`` mask: slot k sees context
++        positions in ``(anchor_pos + k - W, anchor_pos)`` and block slots ``<= k``.
++        The kept context rows hold positions ``ctx_end - n_ctx .. ctx_end - 1``."""
++        w = self.config.sliding_window
++        ctx_pos = np.arange(ctx_end - n_ctx, ctx_end)[None, :]
++        k = np.arange(slots)[:, None]
++        ctx_ok = (ctx_pos < anchor_pos) & (ctx_pos > anchor_pos + k - w)
++        blk_ok = np.arange(slots)[None, :] <= k
++        ok = np.concatenate([ctx_ok, np.broadcast_to(blk_ok, (slots, slots))], axis=1)
++        return mx.array(np.where(ok, 0.0, -np.inf)).astype(dtype)
++
++    def block_hidden(
++        self,
++        anchor: int,
++        anchor_pos: int,
++        context: list[tuple[mx.array, mx.array]],
++        ctx_end: int,
++        slots: int,
++    ) -> mx.array:
++        """The draft's normed hidden states ``[1, slots, hidden]`` for a block
++        whose anchor token sits at ``anchor_pos``; ``context`` holds the kept
++        rows ending at position ``ctx_end - 1``."""
++        cfg = self.config
++        ids = mx.array([[anchor] + [cfg.mask_token_id] * (slots - 1)], dtype=mx.int32)
++        h = self._embed(ids)
++        n_ctx = context[0][0].shape[2]
++        mask = self._mask(n_ctx=n_ctx, ctx_end=ctx_end, anchor_pos=anchor_pos, slots=slots, dtype=h.dtype)
++        for layer, (k_ctx, v_ctx) in zip(self.layers, context):
++            attn = layer.self_attn
++            x = layer.input_layernorm(h)
++            q = attn.q_norm(attn.q_proj(x).reshape(1, slots, attn.n_heads, attn.head_dim))
++            k = attn.k_norm(attn.k_proj(x).reshape(1, slots, attn.n_kv_heads, attn.head_dim))
++            v = attn.v_proj(x).reshape(1, slots, attn.n_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
++            q = self.rope(q.transpose(0, 2, 1, 3), offset=anchor_pos)
++            k = self.rope(k.transpose(0, 2, 1, 3), offset=anchor_pos)
++            keys = mx.concatenate([k_ctx.astype(k.dtype), k], axis=2)
++            values = mx.concatenate([v_ctx.astype(v.dtype), v], axis=2)
++            a = mx.fast.scaled_dot_product_attention(q, keys, values, scale=attn.scale, mask=mask)
++            h = h + attn.o_proj(a.transpose(0, 2, 1, 3).reshape(1, slots, -1))
++            h = h + layer.mlp(layer.post_attention_layernorm(h))
++        return self.norm(h)
++
++    def propose_from_hidden(
++        self, hidden: mx.array, anchor: int, *, confidence: bool = False
++    ) -> tuple[list[int], list[float] | None]:
++        """Greedy proposals for every slot: base logits plus the Markov bias
++        of the previous token, left to right."""
++        base = self._lm_head(hidden)[0].astype(mx.float32)
++        markov = self.markov_head
++        prev = mx.array([anchor], dtype=mx.int32)
++        tokens, embs = [], []
++        for k in range(hidden.shape[1]):
++            e = markov.markov_w1(prev)
++            logits = base[k] + markov.markov_w2(e)[0].astype(mx.float32)
++            prev = mx.argmax(logits, axis=-1).reshape(1).astype(mx.int32)
++            tokens.append(prev)
++            embs.append(e)
++        out = [int(t) for t in mx.concatenate(tokens).tolist()]
++        if not confidence or not self.config.confidence:
++            return out, None
++        feats = mx.concatenate([hidden[0], mx.concatenate(embs, axis=0).astype(hidden.dtype)], axis=-1)
++        conf = mx.sigmoid(self.confidence_head.proj(feats.astype(mx.float32))[:, 0])
++        return out, [float(c) for c in conf.tolist()]
++
++
++class QwenDSparkContext:
++    """One request's draft context: per-layer K/V of the newest committed
++    positions (at most ``W - 1``), and the count of positions committed."""
++
++    def __init__(self, model: QwenDSparkDraft):
++        self.model = model
++        self.fed = 0
++        self.layers: list[tuple[mx.array, mx.array]] | None = None
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add taps ``[1, n, n_aux * hidden]`` of positions ``start..``;
++        positions before ``fed`` are skipped. An empty context may start past
++        position 0 (a prefix-cache hit has no taps for the cached prefix): the
++        draft reads only the newest ``W - 1`` rows, so it starts with a shorter
++        window."""
++        if self.layers is None and start > self.fed:
++            self.fed = start
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        taps, start = taps[:, skip:], start + skip
++        keep = self.model.config.context_positions
++        if taps.shape[1] > keep:
++            start += taps.shape[1] - keep
++            taps = taps[:, -keep:]
++        projected = self.model.project_context(taps, start)
++        if self.layers is None:
++            self.layers = projected
++        else:
++            self.layers = [
++                (mx.concatenate([k0, k1], axis=2)[:, :, -keep:], mx.concatenate([v0, v1], axis=2)[:, :, -keep:])
++                for (k0, v0), (k1, v1) in zip(self.layers, projected)
++            ]
++        self.fed = start + taps.shape[1]
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        """Up to ``count`` greedy proposals after ``anchor``, which sits at
++        position ``fed`` (the first position without a tap)."""
++        count = min(count, self.model.config.block_size)
++        if self.layers is None or count <= 0:
++            return ([], None) if confidence else []
++        hidden = self.model.block_hidden(anchor, self.fed, self.layers, self.fed, count)
++        tokens, conf = self.model.propose_from_hidden(hidden, anchor, confidence=confidence)
++        return (tokens, conf) if confidence else tokens
++
++
++def load_qwen_dspark(draft_dir: str | Path, *, embed: Any, lm_head: Any, quantize_bits: int | None = 8):
++    """Load a speculators DSpark draft and bind it to the target's embedding and
++    LM head; the projections are quantized to ``quantize_bits`` (None keeps
++    bf16)."""
++    draft_dir = Path(draft_dir)
++    cfg = QwenDSparkConfig(json.loads((draft_dir / "config.json").read_text()))
++    model = QwenDSparkDraft(cfg)
++    weights = mx.load(str(draft_dir / "model.safetensors"))
++    if not cfg.confidence:
++        weights = {k: v for k, v in weights.items() if not k.startswith("confidence_head.")}
++    model.load_weights(list(weights.items()), strict=True)
++    if quantize_bits:
++        nn.quantize(
++            model,
++            group_size=64,
++            bits=quantize_bits,
++            class_predicate=lambda path, m: isinstance(m, (nn.Linear, nn.Embedding))
++            and not path.startswith("confidence_head")
++            and m.weight.shape[-1] % 64 == 0,
++        )
++    mx.eval(model.parameters())
++    return model.bind(embed=embed, lm_head=lm_head)
++
++
++class LayerTapCapture:
++    """Record the outputs of chosen decoder layers on every forward.
++
++    Each listed layer instance gets a subclass whose ``__call__`` keeps its
++    output (the residual stream after the layer, before any norm); ``taps``
++    concatenates the newest forward's outputs in ascending layer order. The
++    runner's draft hooks read ``records_windows`` (no conv windows here).
++    """
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, layers: list[Any], capture_ids: list[int]):
++        self.order = sorted(capture_ids)
++        self.captured: dict[int, mx.array] = {}
++        capture = self
++        for idx in self.order:
++            layer = layers[idx]
++            base = type(layer)
++
++            def call(self, *args, _base=base, _idx=idx, **kwargs):
++                out = _base.__call__(self, *args, **kwargs)
++                capture.captured[_idx] = out
++                return out
++
++            layer.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        """``[B, rows, n_taps * hidden]`` for the newest forward."""
++        return mx.concatenate([self.captured[i] for i in self.order], axis=-1)
++
++
++def is_speculators_dspark(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("speculators_model_type") == "dspark"
+diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+index 36baaed8f5..91bade80a4 100644
+--- a/python/sglang/srt/hardware_backend/mlx/sampling.py
++++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
+@@ -167,7 +167,7 @@ def request_penalized(req: Any) -> bool:
+         sp.frequency_penalty != 0.0
+         or sp.presence_penalty != 0.0
+         or sp.repetition_penalty != 1.0
+-        or sp.min_new_tokens > len(req.output_ids)
++        or (sp.min_new_tokens > 0 and sp.min_new_tokens > len(req.output_ids))
+     )
+ 
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index ed02b10e1d..85e46f332d 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -104,6 +104,8 @@ class MlxTpModelWorker(TpModelWorker):
+             deterministic_seeding=(
+                 get_exec().deterministic.enable_deterministic_inference
+             ),
++            max_running_requests=get_schedule().max_running_requests,
++            auxiliary_state_slots=get_schedule().max_mamba_cache_size,
+         )
+         if get_schedule().max_total_tokens is not None:
+             init_kwargs["pool_size"] = get_schedule().max_total_tokens
+diff --git a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
+index b0977e182e..034414984a 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
++++ b/test/registered/unit/hardware_backend/mlx/test_attention_patching.py
+@@ -65,6 +65,22 @@ if _HAS_MLX:
+     from sglang.test.tree_slots import tree_slots_of
+ 
+ 
++def _aux_component(component_cls, pool):
++    """The auxiliary-state component, with the lookups that read the server args
++    (absent in these unit tests) fixed: a 64-token grid, no per-path state cap."""
++    from unittest import mock
++
++    aux_mod = "sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state"
++    exec_cfg = SimpleNamespace(mamba=SimpleNamespace(mamba_max_states_per_path=-1))
++    with mock.patch(f"{aux_mod}.mamba_cache_chunk_size", return_value=64), mock.patch(
++        f"{aux_mod}.mamba_checkpoint_grid", return_value=64
++    ), mock.patch(f"{aux_mod}.get_exec", return_value=exec_cfg):
++        return component_cls(
++            SimpleNamespace(req_to_token_pool=pool),
++            SimpleNamespace(enable_mamba_extra_buffer=False, page_size=1),
++        )
++
++
+ def _set_runner_cache_layout(
+     runner,
+     *,
+@@ -88,6 +104,13 @@ def _set_runner_cache_layout(
+     runner._cache_layout = MlxModelCacheLayout.from_attention_discovery(layers, attrs)
+ 
+ 
++def _mark_snapshot_state(runner) -> None:
++    """What MlxModelRunner.__init__ derives from the layout: snapshot the
++    auxiliary (recurrent) layers. Runners built with object.__new__ skip it."""
++    runner._snapshot_layer_indices = tuple(runner._cache_layout.auxiliary_layer_indices)
++    runner._has_snapshot_state = bool(runner._snapshot_layer_indices)
++
++
+ def _set_runner_decode_context_defaults(runner) -> None:
+     runner._aot_kernels = MlxAOTKernelSet()
+     runner._attention_kv_pool = None
+@@ -478,17 +501,23 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+     def test_store_auxiliary_state_for_request_snapshots_on_demand(self):
+         runner = object.__new__(MlxModelRunner)
+         cache = [object()]
++        runner._has_snapshot_state = True
+         runner._req_pool_idx = {"r0": 3}
+         runner._req_caches = {"r0": cache}
++        # The newest token has been sampled, not yet consumed by a finalised step.
++        runner._req_token_ids = {"r0": [5, 6, 7]}
+         calls = []
+         runner._store_auxiliary_state = lambda req_pool_idx, cache_arg: calls.append(
+             (req_pool_idx, cache_arg)
+         )
+ 
+-        runner.store_auxiliary_state_for_request("r0")
+-        runner.store_auxiliary_state_for_request("missing")
++        self.assertTrue(runner.store_auxiliary_state_for_request("r0"))
++        self.assertFalse(runner.store_auxiliary_state_for_request("missing"))
++        # A key that does not end where the state does stores nothing.
++        self.assertFalse(runner.store_auxiliary_state_for_request("r0", key_len=3))
++        self.assertTrue(runner.store_auxiliary_state_for_request("r0", key_len=2))
+ 
+-        self.assertEqual(calls, [(3, cache)])
++        self.assertEqual(calls, [(3, cache), (3, cache)])
+ 
+     def test_dense_batched_attention_helper_supports_single_request(self):
+         runner = object.__new__(MlxModelRunner)
+@@ -690,6 +719,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 8
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -750,6 +780,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 128
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -807,6 +838,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
+             num_layers=2,
+             attention_layer_indices=[1],
+         )
++        _mark_snapshot_state(runner)
+         runner._max_seq_len = 512
+         runner._cache_pool = []
+         runner.disable_radix_cache = False
+@@ -1221,7 +1253,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
+             metrics_reporter=None,
+             draft_worker=None,
+             model_worker=SimpleNamespace(
+-                prepare_for_kv_cache_release=lambda req: events.append(
++                prepare_for_kv_cache_release=lambda req, tree_cache=None: events.append(
+                     ("prepare", req.rid)
+                 )
+             ),
+@@ -1544,6 +1576,9 @@ if _HAS_MLX:
+             self.kv = ReqKvInfo()
+             self.mamba_branching_seqlen = None
+             self.mamba_branching_seqlen = None
++            # Read by prefill_start to pre-size the request's cache.
++            self.sampling_params = SimpleNamespace(max_new_tokens=None)
++            self.origin_input_ids = []
+ 
+     class FakeTpWorker:
+         def __init__(self, next_token_ids):
+diff --git a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
+index 19120f2335..a948a9e898 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
++++ b/test/registered/unit/hardware_backend/mlx/test_decode_kv_release.py
+@@ -112,10 +112,16 @@ class TestDecodeKvRelease(CustomTestCase):
+         runner = self._decoded_runner()
+         worker = MlxTpModelWorker.__new__(MlxTpModelWorker)
+         worker._mlx_runner = runner
++        worker._inflight_launches = {}
++        worker._remove_after_inflight = set()
++        worker._mlx_active_rids = {"r"}
++        worker._req_retraction_count = {}
+         req = SimpleNamespace(
+             rid="r",
+             kv=SimpleNamespace(mamba_last_track_seqlen=None),
+             owned_kv_len=lambda: len(OWN_SLOTS),
++            # The prefill token, then one per decode step.
++            output_ids=[0] * (DECODE_STEPS + 1),
+         )
+         worker.prepare_for_kv_cache_release(req)
+         # The row goes back to the scheduler; the request's MLX state is
+diff --git a/test/registered/unit/hardware_backend/mlx/test_metal_profiler.py b/test/registered/unit/hardware_backend/mlx/test_metal_profiler.py
+index ade0f68581..c8070bc906 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_metal_profiler.py
++++ b/test/registered/unit/hardware_backend/mlx/test_metal_profiler.py
+@@ -154,6 +154,13 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
+     """
+ 
+     def setUp(self):
++        # _start_profile reads the device config, which only a booted server publishes.
++        device = patch(
++            "sglang.srt.managers.scheduler_components.profiler_manager.get_device",
++            return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
++        )
++        device.start()
++        self.addCleanup(device.stop)
+         patcher = patch(
+             "sglang.srt.hardware_backend.mlx.profiler.use_mlx", return_value=False
+         )
+diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
+index d757994af6..d5cf12db8d 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
++++ b/test/registered/unit/hardware_backend/mlx/test_mlx_pool_dtype.py
+@@ -11,7 +11,8 @@ dtype.  These tests pin the inference rules:
+ - unquantized projections: weight dtype (unchanged behavior);
+ - quantized projections: the quantization ``scales`` dtype (== compute
+   dtype);
+-- quantized without usable scales: float32 (the conservative fallback).
++- quantized without usable scales: the module's floating-point parameter
++  dtype (mxfp4 scales are uint8 exponents), float32 when it has none.
+ """
+ 
+ from __future__ import annotations
+@@ -90,18 +91,33 @@ class TestPoolDtypeInference(CustomTestCase):
+         _, _, dtype = _runner_for(model)._get_attn_config()
+         self.assertEqual(dtype, mx.float16)
+ 
+-    def test_quantized_without_usable_scales_falls_back_to_float32(self):
++    def test_quantized_without_usable_scales_follows_module_float_dtype(self):
+         model = _tiny_qwen2_model()
+         model.set_dtype(mx.bfloat16)
+         nn.quantize(model, group_size=64, bits=4)
+         for layer in model.model.layers:
+-            # Simulate a packed layer whose scales are not a float array
+-            # (e.g. an exotic quant format): the conservative fallback must
+-            # hold.
++            # Scales that are not a float array (mxfp4 keeps uint8 exponents)
++            # say nothing about the compute dtype; the projection output
++            # follows the module's floating-point parameters (here the bf16
++            # projection biases).
+             layer.self_attn.k_proj.scales = layer.self_attn.k_proj.scales.astype(
+                 mx.uint32
+             )
+         _, _, dtype = _runner_for(model)._get_attn_config()
++        self.assertEqual(dtype, mx.bfloat16)
++
++    def test_quantized_without_any_float_parameter_falls_back_to_float32(self):
++        model = _tiny_qwen2_model()
++        model.set_dtype(mx.bfloat16)
++        nn.quantize(model, group_size=64, bits=4)
++        for layer in model.model.layers:
++            attn = layer.self_attn
++            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
++                proj = getattr(attn, name)
++                for field in ("scales", "biases", "bias"):
++                    if field in proj:
++                        proj[field] = proj[field].astype(mx.uint32)
++        _, _, dtype = _runner_for(model)._get_attn_config()
+         self.assertEqual(dtype, mx.float32)
+ 
+ 
+diff --git a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
+index 648ffd06c2..1197570511 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
++++ b/test/registered/unit/hardware_backend/mlx/test_mlx_remote_code_gate.py
+@@ -154,7 +154,7 @@ class TestModelRunnerGateWiring(CustomTestCase):
+             self.dir, {"model_type": "muse_glimmer", "model_file": "evil.py"}
+         )
+         with patch(
+-            "sglang.srt.hardware_backend.mlx.model_runner.mlx_lm_load"
++            "sglang.srt.hardware_backend.mlx.model_runner.load_text_model"
+         ) as loader:
+             with self.assertRaisesRegex(RemoteCodeGateError, "--trust-remote-code"):
+                 MlxModelRunner(model_path=str(self.dir), trust_remote_code=False)
+@@ -168,7 +168,7 @@ class TestModelRunnerGateWiring(CustomTestCase):
+             self.dir, {"model_type": "muse_glimmer", "model_file": "evil.py"}
+         )
+         with patch(
+-            "sglang.srt.hardware_backend.mlx.model_runner.mlx_lm_load",
++            "sglang.srt.hardware_backend.mlx.model_runner.load_text_model",
+             side_effect=self._StopInit,
+         ) as loader:
+             with self.assertRaises(self._StopInit):
+diff --git a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
+index 40dff440dc..6b84970ee1 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
++++ b/test/registered/unit/hardware_backend/mlx/test_scheduler_mixin.py
+@@ -214,6 +214,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
+         scheduler.get_next_batch_to_run.return_value = plan
+ 
+         pending_decode = MagicMock()
++        pending_decode.no_chain = False
+         scheduler.tp_worker.async_forward_batch_generation_mlx.return_value = MlxLaunch(
+             lazy_tokens=MagicMock(),
+             prefills=[],
+diff --git a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
+index d4e294e767..397e9361c8 100644
+--- a/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
++++ b/test/registered/unit/hardware_backend/mlx/test_tp_worker_routing.py
+@@ -72,6 +72,12 @@ class _FakeRunner:
+     def has_request(self, rid):
+         return rid in self._known
+ 
++    def set_request_penalties(self, rows):
++        pass
++
++    def pending_pool_arrays(self):
++        return []
++
+     def remove_request(self, rid):
+         self.calls.append(("remove_request", rid))
+         self._known.discard(rid)
+@@ -94,6 +100,7 @@ class _FakeRunner:
+         needs_logits=True,
+         logit_edit_row=None,
+         logprob_spec=None,
++        **kwargs,
+     ):
+         import mlx.core as mx
+ 
+@@ -119,6 +126,7 @@ class _FakeRunner:
+         needs_logits=True,
+         logit_edit_row=None,
+         logprob_spec=None,
++        **kwargs,
+     ):
+         import mlx.core as mx
+ 
+@@ -219,6 +227,8 @@ class TestMlxExtendRouting(CustomTestCase):
+         worker._mlx_runner = _FakeRunner(known_rids)
+         worker._mlx_active_rids = set()
+         worker._req_retraction_count = {}
++        worker._inflight_launches = {}
++        worker._remove_after_inflight = set()
+         # The sync entry point delegates to the async launch, which guards
+         # pool creation behind this flag; forward_batch_generation has
+         # already run it for real by the time either path is reached.

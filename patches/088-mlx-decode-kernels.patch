@@ -1,0 +1,2819 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 6225b60640..679ed38a7a 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1394,6 +1394,36 @@ class Envs:
+     # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
+     # float32 with one rounding, not bit-identical to mlx-lm's chain.
+     SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
++    # With it, a decode row's hyper-connection reads in two launches each
++    # (qwen4_hc_kernels.py, from Rapid-MLX): norm, both projections and the mix.
++    SGLANG_MLX_QWEN4_HC_KERNELS = EnvBool(False)
++    # Qwen4's GatedDeltaNet on a decode row in one kernel between its projections
++    # (qwen4_gdn_kernels.py, from Rapid-MLX); bit-identical to mlx-lm's forward.
++    SGLANG_MLX_QWEN4_GDN_KERNEL = EnvBool(False)
++    # Qwen4's MoE block on a decode row in two kernels after the router
++    # (qwen4_moe_kernels.py, from Rapid-MLX); bit-identical to patch 030's block.
++    SGLANG_MLX_QWEN4_MOE_KERNELS = EnvBool(False)
++    # With it, the router's float32 logits come from the bf16 weight in one kernel with MLX's
++    # one-row matrix-vector layout (qwen4_moe_kernels.py, patch 097); bit-identical.
++    SGLANG_MLX_QWEN4_ROUTER_KERNEL = EnvBool(False)
++    # Qwen3.6-35B-A3B's MoE block on a decode row through the same two kernels after
++    # patch 030 and 032's routing (qwen4_moe_kernels.py); bit-identical to that block.
++    SGLANG_MLX_QWEN36_MOE_KERNELS = EnvBool(False)
++    # Qwen4's sparse-attention selection on a decode row in three kernels
++    # (qwen4_qsa_kernels.py); bit-identical to mlx-lm's forward.
++    SGLANG_MLX_QWEN4_QSA_KERNELS = EnvBool(False)
++    # A drafter's undrafted one-row steps run on the ordinary decode path, chained,
++    # feeding the draft context; the chain breaks before the policy's next probe.
++    SGLANG_MLX_LOOKUP_CHAIN = EnvBool(False)
++    # Qwen4's draft-policy step costs as JSON ({"1024": {"1": ms, ...}, ...}) in place of
++    # dspark_policy.QWEN4_STEP_MS: a measurement knob for refitting the table.
++    SGLANG_MLX_QWEN4_STEP_MS = EnvStr(None)
++    # An MTP head's drafts stay on the GPU: it runs them while the host builds the
++    # verify forward, and they are read back with that forward's picks.
++    SGLANG_MLX_LAZY_DRAFTS = EnvBool(False)
++    # A verify forward's rows take Qwen4's GatedDeltaNet and hyper-connection decode kernels
++    # (with SGLANG_MLX_QWEN4_GDN_KERNEL / SGLANG_MLX_QWEN4_HC_KERNELS).
++    SGLANG_MLX_QWEN4_VERIFY_KERNELS = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 5c0ac89d82..7c030141a5 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -21,6 +21,7 @@ the same at every ``k``, and sampled decoding keeps its distribution.
+ from __future__ import annotations
+ 
+ import bisect
++import json
+ import math
+ from dataclasses import dataclass, field
+ 
+@@ -90,6 +91,23 @@ QWEN4_DRAFT_MS_PER_TOKEN = 2.5
+ QWEN4_RUN_RATES = (0.85, 0.53, 0.18)
+ 
+ 
++# Qwen3.6-35B-A3B (MoE, DeltaNet hybrid) with its MTP head, qwen36 preset with lazy drafts
++# (patch 093): ms per step by verify rows, proposals included. Row 1 is the plain step;
++# rows 2 and 3 are decode time over forwards on decode_ab's prompts at one and two fixed
++# drafts (benchmarks/perf/2026-12-19/qwen36-mtp-lazy/). Past 8K a drafting forward grows
++# faster than the plain step: at 30K one draft costs 1.74 plain steps, two 2.44. A 16K row
++# from replayed omp turns, with a heavier prior and a probe every 8 steps, drafted more on
++# those turns, gained nothing there and lost the 30K gain (qwen36-mtp-tuned/).
++QWEN36_MOE_STEP_MS = {
++    479: {1: 9.87, 2: 16.14, 3: 21.23},
++    3799: {1: 10.27, 2: 16.93, 3: 22.10},
++    7583: {1: 10.63, 2: 17.42, 3: 22.69},
++    30391: {1: 12.76, 2: 22.16, 3: 31.14},
++}
++# Greedy acceptance by position on the six-prompt mix (fit.txt), prose and code averaged.
++QWEN36_MOE_RUN_RATES = (0.85, 0.65)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -215,6 +233,17 @@ class DraftPolicy:
+         state.steps_since_draft = 0
+         return best
+ 
++    def may_chain(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None) -> bool:
++        """Whether the request's next ``choose`` would draft nothing and not probe,
++        so that step can run chained on the ordinary path. Changes no count."""
++        scores = self.scores(req_id, depth, inputs, room)
++        best = max(range(len(scores)), key=scores.__getitem__)
++        return best == 0 and len(scores) > 1 and self._state(req_id).steps_since_draft + 1 < self.probe_every
++
++    def advance(self, req_id: str) -> None:
++        """Count an undrafted step that ran without ``choose`` (a chained step)."""
++        self._state(req_id).steps_since_draft += 1
++
+     def observe(self, req_id: str, drafted: int, accepted: int) -> None:
+         """Record a verify: ``drafted`` drafts offered, the first ``accepted``
+         kept. Positions past the first rejection were not tried."""
+@@ -257,9 +286,23 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+     )
+ 
+ 
++def qwen36_moe_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(QWEN36_MOE_STEP_MS, 0.0),
++        prior=conditional_rates(QWEN36_MOE_RUN_RATES),
++    )
++
++
+ def qwen4_policy(max_drafts: int) -> DraftPolicy:
++    from sglang.srt.environ import envs
++
++    table = QWEN4_STEP_MS
++    override = envs.SGLANG_MLX_QWEN4_STEP_MS.get()
++    if override:
++        table = {int(d): {int(r): float(ms) for r, ms in row.items()} for d, row in json.loads(override).items()}
+     return DraftPolicy(
+         max_drafts=max_drafts,
+-        cost=CostTable(QWEN4_STEP_MS, QWEN4_DRAFT_MS_PER_TOKEN),
++        cost=CostTable(table, QWEN4_DRAFT_MS_PER_TOKEN),
+         prior=conditional_rates(QWEN4_RUN_RATES),
+     )
+diff --git a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+index e2cc1b5489..34fbcf1904 100644
+--- a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
++++ b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+@@ -154,6 +154,11 @@ def verify_rows():
+         _verify_rows = before
+ 
+ 
++def in_verify_rows() -> bool:
++    """Whether a draft-verify forward is being built (``verify_rows`` is open)."""
++    return _verify_rows
++
++
+ _draft_query = False
+ 
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+index 5caa0be087..1381f1e2fa 100644
+--- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
++++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+@@ -191,9 +191,15 @@ class LookupStream:
+ 
+     def clip(self, drafts: list[int]) -> list[int]:
+         """Cut a guess so its forward cannot run past a foreseeable finish."""
++        return self.cut_at_stop(drafts[: self.room()])
++
++    def room(self) -> int:
++        """Drafts a forward may carry before the stream's length limit."""
+         # The forward emits one token more than it keeps of the drafts.
+-        room = self.limit - len(self.stream) - 1
+-        drafts = drafts[: max(room, 0)]
++        return max(self.limit - len(self.stream) - 1, 0)
++
++    def cut_at_stop(self, drafts: list[int]) -> list[int]:
++        """The drafts before the first stop token."""
+         for i, tok in enumerate(drafts):
+             if tok in self.stop_ids:
+                 return drafts[:i]
+@@ -248,6 +254,9 @@ class LookupStep(msgspec.Struct):
+     # the row of the stream's newest token on. None for an ordinary one-row step.
+     lazy_rows: Any = None
+     drafts: tuple[int, ...] = ()
++    # Drafts still on the GPU (SGLANG_MLX_LAZY_DRAFTS), ``[1, n]``: read with the
++    # picks and cut at a stop token then, as ``clip`` cuts host drafts.
++    lazy_drafts: Any = None
+     # The token was verified by an earlier forward; nothing ran.
+     queued: bool = False
+     # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 2587e383bd..c119dcf2d9 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -260,6 +260,23 @@ class _CompactCacheModel:
+ NATIVE_PREFIX_TAIL = 16
+ 
+ 
++
++def _fit_vocab(rows, vocab: int, what: str):
++    """Per-token rows sized from the config's vocabulary, cut to the LM head's width.
++
++    A config may count ids the head never emits (Inkling 2: 201,024 padded ids over
++    a 200,058-wide head); those columns are dropped. Rows narrower than the head
++    are an error: they would broadcast wrongly deep in the lazy graph.
++    """
++    if rows is None or rows.shape[-1] == vocab:
++        return rows
++    if rows.shape[-1] < vocab:
++        raise RuntimeError(
++            f"{what} do not match the model's vocabulary: "
++            f"sampling_info.vocab_size={rows.shape[-1]} vs lm_head width {vocab}"
++        )
++    return rows[..., :vocab]
++
+ class MlxModelRunner:
+     """MLX model runner with radix-cache prefix sharing."""
+ 
+@@ -294,6 +311,10 @@ class MlxModelRunner:
+     _dspark_context_cls = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
++    # SGLANG_MLX_LOOKUP_CHAIN (patch 092); its containers exist only when it is on.
++    _lookup_chain_on = False
++    # SGLANG_MLX_LAZY_DRAFTS (patch 093), with a drafter that proposes lazily.
++    _lazy_drafts = False
+     # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
+     _native_batch = None
+     # Native cache mode's prefix cache (see _native_prefill_start).
+@@ -618,6 +639,21 @@ class MlxModelRunner:
+         self._lookup_state: dict[str, LookupStream] = {}
+         # Requests that decode with the ordinary loop until they end.
+         self._lookup_off: set[str] = set()
++        # Drafting requests whose undrafted steps take the ordinary path and feed
++        # the draft context there (SGLANG_MLX_LOOKUP_CHAIN), and whether the step
++        # just started may chain the next one.
++        self._lookup_chain_on = envs.SGLANG_MLX_LOOKUP_CHAIN.get()
++        self._lookup_feed: set[str] = set()
++        self._lookup_chain: dict[str, bool] = {}
++        # req_id -> (cache position, taps) of its newest ordinary forward, committed
++        # when that step is finalized: the scheduler may build one step past the
++        # request's last token and drop it.
++        self._lookup_taps: dict[str, tuple[int, Any]] = {}
++        if self._lookup_chain_on and self._dspark_policy is not None:
++            logger.info("MLX lookup chain enabled: undrafted steps run chained on the ordinary decode path")
++        self._lazy_drafts = envs.SGLANG_MLX_LAZY_DRAFTS.get() and self._drafter_proposes_lazily()
++        if self._lazy_drafts:
++            logger.info("MLX lazy drafts enabled: the head's proposals run on the GPU with the verify forward")
+         # Initial per-request attention-cache capacity. Requests whose known
+         # total length exceeds it are pre-sized at acquisition (reserve());
+         # anything else grows by doubling on overflow.
+@@ -1404,12 +1440,68 @@ class MlxModelRunner:
+         if envs.SGLANG_MLX_FUSE_QWEN4_STEP.get():
+             from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
+ 
+-            residuals, layers = patch_qwen4_step(self.model)
++            hc_kernels = envs.SGLANG_MLX_QWEN4_HC_KERNELS.get()
++            residuals, layers = patch_qwen4_step(self.model, hc_kernels=hc_kernels)
+             logger.info(
+                 f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
+                 f"and {layers} decoder layers"
++                + ("; hyper-connection reads in two launches on decode rows" if hc_kernels else "")
++            )
++
++        # Optional: Qwen4's GatedDeltaNet on a decode row in one kernel
++        # (SGLANG_MLX_QWEN4_GDN_KERNEL=1, qwen4_gdn_kernels.py).
++        if envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_gdn_kernels import patch_qwen4_gdn
++
++            n_patched = patch_qwen4_gdn(self.model)
++            logger.info(f"MLX Qwen4 GatedDeltaNet decode kernel enabled: patched {n_patched} layers")
++
++        # Optional: Qwen4's MoE block on a decode row in two kernels after the router
++        # (SGLANG_MLX_QWEN4_MOE_KERNELS=1, qwen4_moe_kernels.py). After patch 030: the
++        # swap keeps the class it finds for several rows.
++        if envs.SGLANG_MLX_QWEN4_MOE_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx import qwen4_moe_kernels
++            from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen4_moe
++
++            qwen4_moe_kernels.ROUTER_KERNEL = envs.SGLANG_MLX_QWEN4_ROUTER_KERNEL.get()
++            n_patched = patch_qwen4_moe(self.model)
++            logger.info(
++                f"MLX Qwen4 MoE decode kernels enabled: patched {n_patched} blocks"
++                + ("; router logits from the bf16 weight" if qwen4_moe_kernels.ROUTER_KERNEL else "")
++            )
++
++        # Optional: Qwen3.6's MoE block on a decode row in the same two kernels after
++        # patches 030 and 032's routing (SGLANG_MLX_QWEN36_MOE_KERNELS=1).
++        if envs.SGLANG_MLX_QWEN36_MOE_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen36_moe
++
++            n_patched = patch_qwen36_moe(self.model)
++            logger.info(f"MLX Qwen3.6 MoE decode kernels enabled: patched {n_patched} blocks")
++
++        # Optional: a verify forward's rows through the GatedDeltaNet and hyper-connection
++        # kernels above (SGLANG_MLX_QWEN4_VERIFY_KERNELS=1, patch 094).
++        if envs.SGLANG_MLX_QWEN4_VERIFY_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels, qwen4_hc_kernels
++
++            qwen4_gdn_kernels.VERIFY_ROWS = envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get()
++            qwen4_hc_kernels.VERIFY_ROWS = (
++                envs.SGLANG_MLX_FUSE_QWEN4_STEP.get() and envs.SGLANG_MLX_QWEN4_HC_KERNELS.get()
++            )
++            logger.info(
++                "MLX Qwen4 verify rows through the decode kernels: GatedDeltaNet %s, "
++                "hyper-connections %s",
++                qwen4_gdn_kernels.VERIFY_ROWS,
++                qwen4_hc_kernels.VERIFY_ROWS,
+             )
+ 
++        # Optional: Qwen4's sparse-attention selection on a decode row in three kernels
++        # (SGLANG_MLX_QWEN4_QSA_KERNELS=1, qwen4_qsa_kernels.py).
++        if envs.SGLANG_MLX_QWEN4_QSA_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_qsa_kernels import patch_qwen4_qsa
++
++            n_patched = patch_qwen4_qsa(self.model)
++            logger.info(f"MLX Qwen4 sparse-attention decode kernels enabled: patched {n_patched} layers")
++
+     def _attention_module_for_layer(self, layer_idx: int) -> Any:
+         attn = getattr(
+             self._cache_layout.layers[layer_idx],
+@@ -2576,12 +2668,8 @@ class MlxModelRunner:
+         vocab = last_logits.shape[-1]
+         adds = [row[0] if row else None for row in rows]
+         scales = [row[1] if row else None for row in rows]
+-        for part in adds + scales:
+-            if part is not None and part.shape[-1] != vocab:
+-                raise RuntimeError(
+-                    "Penalty rows do not match the model's vocabulary: "
+-                    f"sampling_info.vocab_size={part.shape[-1]} vs lm_head width {vocab}"
+-                )
++        adds = [_fit_vocab(a, vocab, "Penalty rows") for a in adds]
++        scales = [_fit_vocab(c, vocab, "Penalty rows") for c in scales]
+         add = None
+         if any(a is not None for a in adds):
+             zero = mx.zeros((vocab,), dtype=mx.float32)
+@@ -2602,12 +2690,7 @@ class MlxModelRunner:
+             # these logits come from the model's lm_head.  A model whose head
+             # is padded past the tokenizer vocabulary would otherwise fail as
+             # an opaque broadcast error deep in the lazy graph.
+-            if edit_rows.shape[-1] != last_logits.shape[-1]:
+-                raise RuntimeError(
+-                    "Logit edit rows do not match the model's vocabulary: "
+-                    f"sampling_info.vocab_size={edit_rows.shape[-1]} vs "
+-                    f"lm_head width {last_logits.shape[-1]}"
+-                )
++            edit_rows = _fit_vocab(edit_rows, last_logits.shape[-1], "Logit edit rows")
+             edited = edited.astype(mx.float32) + edit_rows
+         if self._sanitize_nan:
+             edited = sanitize_logits(edited.astype(mx.float32))
+@@ -2936,10 +3019,19 @@ class MlxModelRunner:
+             if req_ids is not None:
+                 self._restore_position_delta(req_ids[i])
+             feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
+-            start = self._first_attention_cache(cache).offset if feed_draft else 0
++            hold_taps = (
++                self._lookup_chain_on
++                and self._dspark is not None
++                and req_ids is not None
++                and len(caches) == 1
++                and req_ids[i] in self._lookup_feed
++            )
++            start = self._first_attention_cache(cache).offset if feed_draft or hold_taps else 0
+             model_output = self.model(input_ids, cache=cache)
+             if feed_draft:
+                 self._dspark_commit_shared({req_ids[i]: start}, [req_ids[i]])
++            elif hold_taps:
++                self._lookup_taps[req_ids[i]] = (start, self._dspark_capture.taps())
+             logits = self._extract_logits(model_output)
+             lazy_logits_list.append(logits[:, -1, :])
+         return (
+@@ -3294,6 +3386,15 @@ class MlxModelRunner:
+         logger.info(
+             "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
+         )
++        moe = getattr(language_model.args, "num_experts", 0) or 0
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1" and moe > 0:
++            from sglang.srt.hardware_backend.mlx.dspark_policy import qwen36_moe_policy
++
++            self._dspark_policy = qwen36_moe_policy(self._dspark_drafts)
++            logger.info(
++                "MLX Qwen MTP adaptive draft count: 0 to %d per step (Qwen3.6 MoE step costs)",
++                self._dspark_drafts,
++            )
+ 
+     def _load_qwen4_mtp(self, draft_dir: str) -> None:
+         """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
+@@ -3349,18 +3450,36 @@ class MlxModelRunner:
+             "sliding_attention": cache[swa].get_kv(window),
+         }
+ 
+-    def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+-        """DSpark proposals after the stream's newest token, or none when its
+-        context is not committed through the token before it."""
++    def _dspark_count(self, req_id: str, stream: list[int], room: int) -> int:
++        """Drafts to propose after the stream's newest token: none when the
++        request's context is not committed through the token before it."""
+         ctx = self._dspark_ctx.get(req_id)
+         if ctx is None or room <= 0 or ctx.fed != len(stream) - 1:
+-            return []
++            return 0
+         if self._dspark_policy is not None:
+-            count = self._dspark_policy.choose(
++            return self._dspark_policy.choose(
+                 req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
+             )
+-            return self._dspark_ask(ctx, stream, count) if count else []
+-        return self._dspark_ask(ctx, stream, min(self._dspark_drafts, room))
++        return min(self._dspark_drafts, room)
++
++    def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
++        """DSpark proposals after the stream's newest token."""
++        count = self._dspark_count(req_id, stream, room)
++        return self._dspark_ask(self._dspark_ctx[req_id], stream, count) if count else []
++
++    def _drafter_proposes_lazily(self) -> bool:
++        from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import QwenMtpContext
++
++        cls = self._dspark_context_cls
++        return self._dspark is not None and cls is not None and issubclass(cls, QwenMtpContext)
++
++    def _dspark_propose_lazy(
++        self, req_id: str, stream: list[int], room: int, limit: int
++    ) -> mx.array | None:
++        """The proposals as a lazy ``[1, n]`` array the GPU starts on at once,
++        at most ``limit`` of them; None when the request drafts nothing."""
++        count = min(self._dspark_count(req_id, stream, room), limit)
++        return self._dspark_ctx[req_id].propose_lazy(stream, count) if count else None
+ 
+     @staticmethod
+     def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
+@@ -3609,6 +3728,10 @@ class MlxModelRunner:
+                 self._dspark_policy.forget(req_id)
+ 
+     def _lookup_close(self, req_id: str) -> LookupStream | None:
++        if self._lookup_chain_on:
++            self._lookup_feed.discard(req_id)
++            self._lookup_chain.pop(req_id, None)
++            self._lookup_taps.pop(req_id, None)
+         state = self._lookup_state.pop(req_id, None)
+         if state is not None:
+             logger.info("MLX lookup decode, request %s: %s", req_id, state.summary())
+@@ -3676,20 +3799,29 @@ class MlxModelRunner:
+         self._lookup_set_offset(cache=cache, offset=offset)
+ 
+     def _lookup_forward(
+-        self, *, req_id: str, cache: list[Any], rows: list[int], head: bool = True
++        self,
++        *,
++        req_id: str,
++        cache: list[Any],
++        rows: list[int],
++        head: bool = True,
++        lazy_drafts: mx.array | None = None,
+     ) -> mx.array | None:
+         """Forward several tokens of one request on its own caches.
+ 
+         The same call a prompt chunk makes, so positions continue from the
+         cache offset. Returns logits for every row, or nothing useful when
+-        ``head`` is False (cache side effects only).
++        ``head`` is False (cache side effects only). ``lazy_drafts`` are
++        further rows still on the GPU.
+         """
++        input_ids = mx.array([rows], dtype=mx.int32)
++        if lazy_drafts is not None:
++            input_ids = mx.concatenate([input_ids, lazy_drafts], axis=1)
+         if self._sdpa_block_ladder.enabled:
+             self._sdpa_block_ladder.apply(
+-                self._first_attention_cache(cache).offset + len(rows)
++                self._first_attention_cache(cache).offset + input_ids.shape[1]
+             )
+         self._restore_position_delta(req_id)
+-        input_ids = mx.array([rows], dtype=mx.int32)
+         if not head and self._trunk_forward(input_ids, cache) is not None:
+             return None
+         with verify_rows():
+@@ -3720,12 +3852,11 @@ class MlxModelRunner:
+         penalty = self._req_penalties.get(req_id)
+         if penalty is not None:
+             # _lookup_penalty_ok let this request in, so the rows carry a spec.
+-            for part in (penalty[0], penalty[1]):
+-                if part is not None and part.shape[-1] != rows.shape[-1]:
+-                    raise RuntimeError(
+-                        "Penalty rows do not match the model's vocabulary: "
+-                        f"{part.shape[-1]} vs lm_head width {rows.shape[-1]}"
+-                    )
++            penalty = (
++                _fit_vocab(penalty[0], rows.shape[-1], "Penalty rows"),
++                _fit_vocab(penalty[1], rows.shape[-1], "Penalty rows"),
++                *penalty[2:],
++            )
+             add, scale = draft_penalty_rows(
+                 add=penalty[0],
+                 scale=penalty[1],
+@@ -3800,29 +3931,39 @@ class MlxModelRunner:
+         if not inputs:
+             self._lookup_leave(rid)
+             return None, None
++        lazy = None
+         if self._dspark is not None:
+             started = time.perf_counter()
+-            drafts = state.clip(
+-                self._dspark_propose(rid, stream, room=self._lookup_rows - len(inputs))
+-            )
++            room = self._lookup_rows - len(inputs)
++            if self._lazy_drafts and self._req_penalties.get(rid) is None:
++                # Penalty rows read the drafts on the host: those requests wait.
++                drafts = []
++                lazy = self._dspark_propose_lazy(rid, stream, room=room, limit=state.room())
++            else:
++                drafts = state.clip(self._dspark_propose(rid, stream, room=room))
+             state.draft_s += time.perf_counter() - started
+         else:
+             drafts = (
+                 state.propose(self._lookup_rows) if len(inputs) <= CARRY_LIMIT else []
+             )
+-        if not drafts and len(inputs) == 1 and self._dspark is None:
++        num_drafts = len(drafts) if lazy is None else lazy.shape[1]
++        if not num_drafts and len(inputs) == 1 and self._dspark is None:
++            return None, state
++        if self._lookup_ordinary_step(rid, stream, num_drafts, inputs):
+             return None, state
++        if self._lookup_chain_on:
++            self._lookup_feed.discard(rid)
+         native_trim = (
+             self._native_cache_only
+             and self._dspark is not None
+             and self._dspark_capture.records_windows
+         )
+-        if drafts and self._qwen4_rollback is not None:
++        if num_drafts and self._qwen4_rollback is not None:
+             state.mark = (consumed, self._qwen4_rollback.mark(cache))
+-        elif drafts and self._native_cache_only and not native_trim:
++        elif num_drafts and self._native_cache_only and not native_trim:
+             # Every native entry may hold rows a wrong draft wrote.
+             state.mark = (consumed, self._native_mark(cache))
+-        elif drafts and self._has_snapshot_state and not self._lookup_trims_windows:
++        elif num_drafts and self._has_snapshot_state and not self._lookup_trims_windows:
+             # Recurrent layers cannot be shortened: keep the state this
+             # forward starts from, to restart from it if a draft is wrong.
+             state.mark = (
+@@ -3832,15 +3973,17 @@ class MlxModelRunner:
+                     for layer_idx in self._snapshot_layer_indices
+                 },
+             )
+-        capture = self._gdn_capture if drafts and state.mark is not None else None
++        capture = self._gdn_capture if num_drafts and state.mark is not None else None
+         if capture is not None:
+             capture.arm()
+         try:
+-            logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++            logits = self._lookup_forward(
++                req_id=rid, cache=cache, rows=inputs + drafts, lazy_drafts=lazy
++            )
+         finally:
+             gdn = capture.take() if capture is not None else None
+         taps = self._dspark_capture.taps() if self._dspark is not None else None
+-        windows = self._dspark_capture.windows if native_trim and drafts else None
++        windows = self._dspark_capture.windows if native_trim and num_drafts else None
+         base = len(inputs) - 1
+         state.replay_row_ct += base
+         lazy_rows = self._lookup_select(
+@@ -3856,34 +3999,94 @@ class MlxModelRunner:
+                     state=state,
+                     lazy_rows=lazy_rows,
+                     drafts=tuple(drafts),
++                    lazy_drafts=lazy,
+                     taps=taps,
+                     start=consumed,
+                     num_inputs=len(inputs),
+                     windows=windows,
+-                    rows=len(inputs) + len(drafts),
++                    rows=len(inputs) + num_drafts,
+                     gdn=gdn,
+                 ),
+             ),
+             state,
+         )
+ 
++    def _lookup_ordinary_step(
++        self, rid: str, stream: list[int], num_drafts: int, inputs: list[int]
++    ) -> bool:
++        """Whether this undrafted one-row step of a drafting request takes the
++        ordinary path (SGLANG_MLX_LOOKUP_CHAIN): its forward feeds the draft
++        context, and it may chain the next step while the policy would draft
++        nothing there either. A lookup step is never chained, so without this
++        every undrafted step waits for the host."""
++        if (
++            not self._lookup_chain_on
++            or num_drafts
++            or len(inputs) != 1
++            or self._dspark is None
++            or self._dspark_policy is None
++        ):
++            return False
++        ctx = self._dspark_ctx.get(rid)
++        if ctx is None or ctx.fed != len(stream) - 1:
++            return False
++        self._lookup_feed.add(rid)
++        self._lookup_chain[rid] = self._dspark_policy.may_chain(
++            rid, depth=len(stream) + 1, inputs=1, room=self._lookup_rows - 1
++        )
++        return True
++
++    def _lookup_chain_step(self, prev: MlxPendingDecode) -> LookupStream | None:
++        """The stream of a drafting request whose ordinary step this chained step
++        follows (see ``_lookup_ordinary_step``), or None for any other chain."""
++        step = prev.lookup
++        if (
++            not self._lookup_chain_on
++            or step is None
++            or step.lazy_rows is not None
++            or step.queued
++            or len(prev.req_ids) != 1
++            or prev.req_ids[0] not in self._lookup_feed
++            or self._lookup_state.get(prev.req_ids[0]) is not step.state
++        ):
++            return None
++        rid = prev.req_ids[0]
++        self._dspark_policy.advance(rid)
++        depth = self._first_attention_cache(prev.caches[0]).offset + 1
++        self._lookup_chain[rid] = self._dspark_policy.may_chain(
++            rid, depth=depth, inputs=1, room=self._lookup_rows - 1
++        )
++        return step.state
++
++    def _ordinary_lookup_step(self, rid: str, state: LookupStream) -> LookupStep:
++        """The lookup record of an ordinary one-row forward of a lookup request,
++        with the draft taps it took when it feeds the draft context."""
++        held = self._lookup_taps.pop(rid, None) if self._lookup_chain_on else None
++        if held is None:
++            return LookupStep(state=state)
++        return LookupStep(state=state, start=held[0], taps=held[1])
++
+     def _lookup_finalize(self, *, req_id: str, step: LookupStep) -> list[int]:
+         """Check a drafting forward and roll back what it got wrong."""
+         state = step.state
+         started = time.perf_counter()
+         picks = [int(t) for t in step.lazy_rows.tolist()]
+-        if step.drafts:
++        # Every draft row the forward wrote; lazy drafts are first read here.
++        written = (
++            list(step.drafts) if step.lazy_drafts is None else step.lazy_drafts[0].tolist()
++        )
++        if written:
+             state.verify_s += time.perf_counter() - started
+         if self._lookup_state.get(req_id) is not state:
+             # The request left lookup decode with this forward in flight.
+             return picks[:1]
+-        drafts = list(step.drafts)
++        drafts = written if step.lazy_drafts is None else state.cut_at_stop(written)
+         first = len(state.stream)
+         num_correct_drafts = state.accept(drafts=drafts, picks=picks)
+-        num_wrong_drafts = len(drafts) - num_correct_drafts
++        num_wrong_drafts = len(written) - num_correct_drafts
+         if self._dspark_policy is not None:
+             self._dspark_policy.observe(
+-                req_id, drafted=len(drafts), accepted=num_correct_drafts
++                req_id, drafted=len(written), accepted=num_correct_drafts
+             )
+         if step.taps is not None:
+             # The inputs and the kept drafts are final positions of the stream.
+@@ -4053,8 +4256,11 @@ class MlxModelRunner:
+             lazy_logprobs=lazy_logprobs,
+             logprob_spec=logprob_spec,
+             edit_rows=edit_rows,
+-            no_chain=lookup_state is not None,
+-            lookup=LookupStep(state=lookup_state) if lookup_state is not None else None,
++            no_chain=lookup_state is not None
++            and not (self._lookup_chain_on and self._lookup_chain.pop(req_ids[0], False)),
++            lookup=self._ordinary_lookup_step(req_ids[0], lookup_state)
++            if lookup_state is not None
++            else None,
+         )
+ 
+     def decode_batch_start_chained(
+@@ -4080,6 +4286,7 @@ class MlxModelRunner:
+           before step N+1's bookkeeping.
+         """
+         caches = prev.caches
++        lookup = self._lookup_chain_step(prev)
+ 
+         chain_seq = 0
+         if self._has_snapshot_state and not self.disable_radix_cache:
+@@ -4123,6 +4330,8 @@ class MlxModelRunner:
+             logprob_spec=prev.logprob_spec,
+             edit_rows=prev.edit_rows,
+             chain_seq=chain_seq,
++            no_chain=lookup is not None and not self._lookup_chain.pop(prev.req_ids[0], False),
++            lookup=self._ordinary_lookup_step(prev.req_ids[0], lookup) if lookup is not None else None,
+         )
+ 
+     def decode_batch_finalize(
+@@ -4154,6 +4363,8 @@ class MlxModelRunner:
+                 # An ordinary one-row step of a lookup request.
+                 step.state.stream.append(next_tokens[0])
+                 step.state.plain_forward_ct += 1
++                if step.taps is not None:
++                    self._dspark_commit(pending.req_ids[0], step.start, step.taps)
+ 
+         for i, rid in enumerate(pending.req_ids):
+             self._req_token_ids[rid].append(next_tokens[i])
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+index de64393221..967364d7b7 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+@@ -28,6 +28,8 @@ from typing import Any
+ import mlx.core as mx
+ import mlx.nn as nn
+ 
++from sglang.srt.hardware_backend.mlx import qwen4_gdn_kernels
++
+ 
+ class MixerCapture:
+     """Record the input of the target's final mixer (``[B, rows, hc * d]``) on every
+@@ -81,9 +83,15 @@ class Qwen4StateCapture:
+ 
+         def call(self, x, mask=None, cache=None, _base=base):
+             # mlx-lm's GatedDeltaNet.__call__, recording the conv input and the delta
+-            # rule's inputs while a drafting forward is armed.
++            # rule's inputs while a drafting forward is armed; with the GatedDeltaNet
++            # kernels (patch 094) their rows and starting caches instead.
+             if not (capture.armed and cache is not None):
+                 return _base.__call__(self, x, mask, cache)
++            if mask is None and qwen4_gdn_kernels.VERIFY_ROWS and qwen4_gdn_kernels.is_swapped(self):
++                out = qwen4_gdn_kernels.gdn_rows(self, x, cache)
++                if out is not None:
++                    capture._rec(idx)["gdn_kernel"] = out[1]
++                    return out[0]
+             B, S, _ = x.shape
+             mixed_qkv = self.in_proj_qkv(x)
+             z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
+@@ -162,10 +170,18 @@ class Qwen4StateCapture:
+         ``rows`` rows. False when a layer of the forward was not recorded."""
+         if kept >= rows:
+             return True
+-        if any("gdn" not in records.get(i, {}) for i in self.recurrent):
++        if any(not {"gdn", "gdn_kernel"} & records.get(i, {}).keys() for i in self.recurrent):
+             return False
++        cuts = {}
++        for idx, rec in records.items():
++            if "gdn_kernel" in rec:
++                cuts[idx] = qwen4_gdn_kernels.gdn_cut(rec["gdn_kernel"], kept)
++                if cuts[idx] is None:
++                    return False
+         for idx, rec in records.items():
+             c = cache[idx]
++            if idx in cuts:
++                c[0], c[1] = cuts[idx]
+             if "gdn" in rec:
+                 gdn, conv_input, q, k, v, a, b, state0 = rec["gdn"]
+                 w = gdn.conv_kernel_size - 1
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py
+new file mode 100644
+index 0000000000..e426963df6
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_gdn_kernels.py
+@@ -0,0 +1,515 @@
++"""Qwen4's GatedDeltaNet on a decode row in one kernel between its projections.
++
++mlx-lm's ``GatedDeltaNet`` on one token is some twenty-five launches: the conv
++state concatenated with the new row, the depthwise conv and its SiLU, the q / k
++/ v split and reshapes, ``normalize_qk`` (two RMSNorms and two scales), the
++gates (``sigmoid(b)``, ``compute_g``), the delta-rule kernel, the gated RMSNorm
++and its casts. Here one kernel per value head does all of it and writes the
++next conv window and recurrent state; the input projections (one matmul under
++patch 086's linear groups) and the output projection stay MLX's own.
++
++Adapted from Rapid-MLX 1.1.9 (``rapid_mlx/kernels/qwen4_fused_gdn_decode.py``,
++Apache-2.0, https://rapidmlx.com; its kernel builds on Prince Canuma's MIT
++mlx-vlm code) for mlx-lm's arithmetic: q and k are normalised as
++``normalize_qk`` does (an RMSNorm with eps ``1e-6 / Dk``, then the ``1 / Dk``
++and ``Dk ** -0.5`` scales in the activation dtype), the conv SiLU and the
++gates use MLX's own sigmoid law, the recurrence keeps mlx-lm's per-lane
++four-element order, and the gated RMSNorm rounds where MLX's ``rms_norm`` does.
++``test_qwen4_gdn_kernels_unit.py`` checks it against the stock forward.
++
++One row, batch one, no mask, both caches present, key and value heads of 128.
++
++With ``VERIFY_ROWS``, a verify forward's rows (two to ``MAX_ROWS``) take a second
++kernel that runs the same arithmetic a row at a time, the state in registers between rows (patch 094):
++each row's output, and the conv window and state after it, are what one-row steps
++give. ``gdn_rows`` also returns what ``gdn_cut`` needs to put the caches at the
++state after the first rows only, for the draft rollback (qwen4_draft_rollback.py).
++"""
++
++from __future__ import annotations
++
++import logging
++
++import mlx.core as mx
++
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import in_verify_rows
++
++logger = logging.getLogger(__name__)
++
++# Simdgroups a value head: four take the conv parts and the gates, all share
++# the 128 value rows of the state.
++_TY = 16
++
++_HEADER = r"""
++template <typename U>
++inline U mlx_sigmoid(U x) {
++  U e = static_cast<U>(metal::precise::exp(metal::abs(x)));
++  U y = static_cast<U>(1) / (static_cast<U>(1) + e);
++  return (x < 0) ? y : (static_cast<U>(1) - y);
++}
++
++template <typename U>
++inline U mlx_log1p(U x) {
++  float xf = float(x);
++  float xp1 = 1.0f + xf;
++  float out = xp1 == 1.0f ? xf : xf * (metal::log(xp1) / (xp1 - 1.0f));
++  return static_cast<U>(out);
++}
++
++template <typename U>
++inline U mlx_softplus(U x) {
++  if (metal::isnan(x))
++    return metal::numeric_limits<U>::quiet_NaN();
++  constexpr U inf = metal::numeric_limits<U>::infinity();
++  U zero = static_cast<U>(0);
++  U hi = metal::max(x, zero);
++  U lo = metal::min(x, zero);
++  return (lo == -inf || hi == inf) ? hi : (hi + mlx_log1p(static_cast<U>(metal::exp(lo - hi))));
++}
++"""
++
++# grid (32, TY, HV), threadgroup (32, TY, 1): one value head a threadgroup. Simdgroups
++# 0, 1, 2 run the conv for this head's q, k and v channels (four a lane), simdgroup 3
++# the gates; every simdgroup then owns DV / TY value rows of the state.
++_SOURCE = r"""
++  const uint hv = threadgroup_position_in_grid.z;
++  const uint hk = hv / RATIO;
++  const uint lane = thread_position_in_threadgroup.x;
++  const uint ty = thread_position_in_threadgroup.y;
++  const uint sg = simdgroup_index_in_threadgroup;
++
++  constexpr uint STRIDE4 = DK / 4;
++  constexpr int NDV = DV / TY;
++  constexpr uint KD = (uint)(HK * DK);
++  constexpr uint VD = (uint)(HV * DV);
++  constexpr uint CD = 2u * KD + VD;
++
++  threadgroup float sq[DK];
++  threadgroup float sk[DK];
++  threadgroup float sv[DV];
++  threadgroup float sy[DV];
++  threadgroup float shr[4];
++
++  device const float4* si4 = reinterpret_cast<device const float4*>(recurrent_state + (size_t)hv * DV * DK) + lane;
++  device float4* so4 = reinterpret_cast<device float4*>(recurrent_state_out + (size_t)hv * DV * DK) + lane;
++  float4 st4[NDV];
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    st4[j] = si4[(size_t)dv * STRIDE4];
++  }
++
++  uint part = sg;
++  T act[4];
++  for (int i = 0; sg < 3u && i < 4; ++i) {
++    uint d = 4u * lane + i;
++    uint c = part == 0u ? hk * DK + d : (part == 1u ? KD + hk * DK + d : 2u * KD + hv * DV + d);
++    device const T* wc = conv_weight + (size_t)c * K;
++    float acc = 0.0f;
++    for (uint tap = 0; tap + 1 < (uint)K; ++tap)
++      acc += float(conv_state[(size_t)tap * CD + c]) * float(wc[tap]);
++    acc += float(qkv[c]) * float(wc[K - 1]);
++    T xb = static_cast<T>(acc);
++    T sl = xb * mlx_sigmoid(xb);
++    act[i] = sl;
++    if (part == 2u) sv[d] = float(sl);
++    // Each q / k channel belongs to RATIO value heads: the first of them writes its window.
++    if (part == 2u || (hv % RATIO) == 0u) {
++      for (uint tap = 0; tap + 2 < (uint)K; ++tap)
++        conv_state_out[(size_t)tap * CD + c] = conv_state[(size_t)(tap + 1) * CD + c];
++      conv_state_out[(size_t)(K - 2) * CD + c] = qkv[c];
++    }
++  }
++
++  if (part < 2u) {
++    // mlx-lm normalize_qk: rms_norm(x, None, eps * Dk^-1) times 1 / Dk (q) or Dk^-0.5 (k).
++    bool is_q = part == 0u;
++    float sumsq = 0.0f;
++    for (int i = 0; i < 4; ++i) sumsq += float(act[i]) * float(act[i]);
++    sumsq = simd_sum(sumsq);
++    float inv = metal::precise::rsqrt(sumsq / float(DK) + qk_eps);
++    T scale = is_q ? static_cast<T>(1.0f / float(DK)) : static_cast<T>(metal::precise::rsqrt(float(DK)));
++    for (int i = 0; i < 4; ++i) {
++      T normed = static_cast<T>(float(act[i]) * inv);
++      float value = float(static_cast<T>(normed * scale));
++      if (is_q) sq[4u * lane + i] = value;
++      else sk[4u * lane + i] = value;
++    }
++  }
++
++  if (sg == 3u && lane == 0u) {
++    // mlx-lm compute_g and sigmoid(b).
++    T av = alpha[hv] + dt_bias[hv];
++    T sp = mlx_softplus(av);
++    shr[2] = metal::precise::exp(-metal::precise::exp(float(A_log[hv])) * float(sp));
++    shr[3] = float(mlx_sigmoid(beta[hv]));
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float4 qv = reinterpret_cast<threadgroup float4*>(sq)[lane];
++  float4 kv_vec = reinterpret_cast<threadgroup float4*>(sk)[lane];
++
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    float4 s4 = st4[j] * shr[2];
++    float kv = 0.0f;
++    kv += s4.x * kv_vec.x;
++    kv += s4.y * kv_vec.y;
++    kv += s4.z * kv_vec.z;
++    kv += s4.w * kv_vec.w;
++    kv = simd_sum(kv);
++    float delta = (sv[dv] - kv) * shr[3];
++    s4.x = s4.x + kv_vec.x * delta;
++    s4.y = s4.y + kv_vec.y * delta;
++    s4.z = s4.z + kv_vec.z * delta;
++    s4.w = s4.w + kv_vec.w * delta;
++    float out = 0.0f;
++    out += s4.x * qv.x;
++    out += s4.y * qv.y;
++    out += s4.z * qv.z;
++    out += s4.w * qv.w;
++    out = simd_sum(out);
++    if (lane == 0u) sy[dv] = float(static_cast<T>(out));
++    so4[(size_t)dv * STRIDE4] = s4;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (sg == 0u) {
++    // mlx-lm RMSNormGated with a sigmoid gate: rms_norm(y, w), then times sigmoid(z) in float32.
++    float po = 0.0f;
++    uint base = 4u * lane;
++    float xs[4];
++    for (int i = 0; i < 4; ++i) {
++      xs[i] = sy[base + i];
++      po += xs[i] * xs[i];
++    }
++    po = simd_sum(po);
++    float inv = metal::precise::rsqrt(po / (float)DV + norm_eps);
++    for (int i = 0; i < 4; ++i) {
++      uint d = base + i;
++      T normalized = static_cast<T>(xs[i] * inv);
++      normalized = norm_weight[d] * normalized;
++      float x = float(normalized) * mlx_sigmoid<float>(float(z[hv * DV + d]));
++      output[hv * DV + d] = static_cast<T>(x);
++    }
++  }
++"""
++
++# The several-row kernel: _SOURCE's arithmetic a row at a time. The conv window is kept in
++# registers (oldest first) and shifted after each row; the state stays in registers until
++# the last row.
++_ROWS_SOURCE = r"""
++  const uint hv = threadgroup_position_in_grid.z;
++  const uint hk = hv / RATIO;
++  const uint lane = thread_position_in_threadgroup.x;
++  const uint ty = thread_position_in_threadgroup.y;
++  const uint sg = simdgroup_index_in_threadgroup;
++
++  constexpr uint STRIDE4 = DK / 4;
++  constexpr int NDV = DV / TY;
++  constexpr uint KD = (uint)(HK * DK);
++  constexpr uint VD = (uint)(HV * DV);
++  constexpr uint CD = 2u * KD + VD;
++
++  threadgroup float sq[DK];
++  threadgroup float sk[DK];
++  threadgroup float sv[DV];
++  threadgroup float sy[DV];
++  threadgroup float shr[4];
++
++  device const float4* si4 = reinterpret_cast<device const float4*>(recurrent_state + (size_t)hv * DV * DK) + lane;
++  device float4* so4 = reinterpret_cast<device float4*>(recurrent_state_out + (size_t)hv * DV * DK) + lane;
++  float4 st4[NDV];
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    st4[j] = si4[(size_t)dv * STRIDE4];
++  }
++
++  uint part = sg;
++  uint cs[4];
++  T win[4][K - 1];
++  for (int i = 0; sg < 3u && i < 4; ++i) {
++    uint d = 4u * lane + i;
++    cs[i] = part == 0u ? hk * DK + d : (part == 1u ? KD + hk * DK + d : 2u * KD + hv * DV + d);
++    for (uint tap = 0; tap + 1 < (uint)K; ++tap) win[i][tap] = conv_state[(size_t)tap * CD + cs[i]];
++  }
++
++  for (uint t = 0; t < (uint)R; ++t) {
++    T act[4];
++    for (int i = 0; sg < 3u && i < 4; ++i) {
++      uint d = 4u * lane + i;
++      uint c = cs[i];
++      device const T* wc = conv_weight + (size_t)c * K;
++      float acc = 0.0f;
++      for (uint tap = 0; tap + 1 < (uint)K; ++tap)
++        acc += float(win[i][tap]) * float(wc[tap]);
++      T cur = qkv[(size_t)t * CD + c];
++      acc += float(cur) * float(wc[K - 1]);
++      T xb = static_cast<T>(acc);
++      T sl = xb * mlx_sigmoid(xb);
++      act[i] = sl;
++      if (part == 2u) sv[d] = float(sl);
++      for (uint tap = 0; tap + 2 < (uint)K; ++tap) win[i][tap] = win[i][tap + 1];
++      win[i][K - 2] = cur;
++    }
++
++    if (part < 2u) {
++      bool is_q = part == 0u;
++      float sumsq = 0.0f;
++      for (int i = 0; i < 4; ++i) sumsq += float(act[i]) * float(act[i]);
++      sumsq = simd_sum(sumsq);
++      float inv = metal::precise::rsqrt(sumsq / float(DK) + qk_eps);
++      T scale = is_q ? static_cast<T>(1.0f / float(DK)) : static_cast<T>(metal::precise::rsqrt(float(DK)));
++      for (int i = 0; i < 4; ++i) {
++        T normed = static_cast<T>(float(act[i]) * inv);
++        float value = float(static_cast<T>(normed * scale));
++        if (is_q) sq[4u * lane + i] = value;
++        else sk[4u * lane + i] = value;
++      }
++    }
++
++    if (sg == 3u && lane == 0u) {
++      T av = alpha[t * HV + hv] + dt_bias[hv];
++      T sp = mlx_softplus(av);
++      shr[2] = metal::precise::exp(-metal::precise::exp(float(A_log[hv])) * float(sp));
++      shr[3] = float(mlx_sigmoid(beta[t * HV + hv]));
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float4 qv = reinterpret_cast<threadgroup float4*>(sq)[lane];
++    float4 kv_vec = reinterpret_cast<threadgroup float4*>(sk)[lane];
++
++    for (int j = 0; j < NDV; ++j) {
++      uint dv = ty + (uint)TY * (uint)j;
++      float4 s4 = st4[j] * shr[2];
++      float kv = 0.0f;
++      kv += s4.x * kv_vec.x;
++      kv += s4.y * kv_vec.y;
++      kv += s4.z * kv_vec.z;
++      kv += s4.w * kv_vec.w;
++      kv = simd_sum(kv);
++      float delta = (sv[dv] - kv) * shr[3];
++      s4.x = s4.x + kv_vec.x * delta;
++      s4.y = s4.y + kv_vec.y * delta;
++      s4.z = s4.z + kv_vec.z * delta;
++      s4.w = s4.w + kv_vec.w * delta;
++      float out = 0.0f;
++      out += s4.x * qv.x;
++      out += s4.y * qv.y;
++      out += s4.z * qv.z;
++      out += s4.w * qv.w;
++      out = simd_sum(out);
++      if (lane == 0u) sy[dv] = float(static_cast<T>(out));
++      st4[j] = s4;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sg == 0u) {
++      float po = 0.0f;
++      uint base = 4u * lane;
++      float xs[4];
++      for (int i = 0; i < 4; ++i) {
++        xs[i] = sy[base + i];
++        po += xs[i] * xs[i];
++      }
++      po = simd_sum(po);
++      float inv = metal::precise::rsqrt(po / (float)DV + norm_eps);
++      for (int i = 0; i < 4; ++i) {
++        uint d = base + i;
++        T normalized = static_cast<T>(xs[i] * inv);
++        normalized = norm_weight[d] * normalized;
++        float x = float(normalized) * mlx_sigmoid<float>(float(z[t * VD + hv * DV + d]));
++        output[t * VD + hv * DV + d] = static_cast<T>(x);
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++
++  for (int j = 0; j < NDV; ++j) {
++    uint dv = ty + (uint)TY * (uint)j;
++    so4[(size_t)dv * STRIDE4] = st4[j];
++  }
++  // Each q / k channel belongs to RATIO value heads: the first of them writes its window.
++  for (int i = 0; sg < 3u && i < 4; ++i) {
++    if (part == 2u || (hv % RATIO) == 0u)
++      for (uint tap = 0; tap + 1 < (uint)K; ++tap)
++        conv_state_out[(size_t)tap * CD + cs[i]] = win[i][tap];
++  }
++"""
++
++# Rows a forward may carry through the several-row kernel: the newest token and the drafts
++# of a verify forward.
++MAX_ROWS = 8
++# SGLANG_MLX_QWEN4_VERIFY_KERNELS (patch 094), set by the runner: a verify forward's rows
++# take the kernels.
++VERIFY_ROWS = False
++
++_kernel_cache: dict = {}
++
++
++_INPUTS = ["qkv", "z", "beta", "alpha", "conv_state", "conv_weight", "A_log", "dt_bias",
++           "recurrent_state", "norm_weight", "norm_eps", "qk_eps"]
++
++
++def _kernel(rows: int = 1):
++    name = "k" if rows == 1 else "rows"
++    if name not in _kernel_cache:
++        _kernel_cache[name] = mx.fast.metal_kernel(
++            name="sglang_qwen4_gdn_decode" if rows == 1 else "sglang_qwen4_gdn_rows",
++            input_names=_INPUTS,
++            output_names=["output", "conv_state_out", "recurrent_state_out"],
++            header=_HEADER,
++            source=_SOURCE if rows == 1 else _ROWS_SOURCE,
++        )
++    return _kernel_cache[name]
++
++
++class _Launch:
++    """One module's launch, built once: the decode loop calls the same shapes every step."""
++
++    __slots__ = ("template", "grid", "shapes", "dtypes", "consts", "validated")
++
++
++def _build_launch(m, dtype, rows: int = 1):
++    hk, hv, dk, dv, k = m.n_k, m.n_v, m.dk, m.dv, m.conv_kernel_size
++    if (
++        dtype not in (mx.bfloat16, mx.float16)
++        or dk != 128
++        or dv != 128
++        or hv % hk
++        or k < 2
++        or m.norm.activation != "sigmoid"
++        or m.conv1d.weight.shape != (m.conv_dim, k, 1)
++        or m.conv1d.weight.dtype != dtype
++        or m.norm.weight.dtype != dtype
++        or m.A_log.dtype != dtype
++        or m.dt_bias.dtype != dtype
++        or "bias" in m.conv1d
++    ):
++        return None
++    cd, vd = 2 * hk * dk + hv * dv, hv * dv
++    launch = _Launch()
++    launch.template = [("T", dtype), ("HK", hk), ("HV", hv), ("DK", dk), ("DV", dv), ("K", k), ("TY", _TY),
++                       ("RATIO", hv // hk)] + ([("R", rows)] if rows > 1 else [])
++    launch.grid = (32, _TY, hv)
++    launch.shapes = [(1, rows, vd), (1, k - 1, cd), (1, hv, dv, dk)]
++    launch.dtypes = [dtype, dtype, mx.float32]
++    # normalize_qk's eps: 1e-6 scaled by inv_scale ** 2, as mlx-lm hands it to rms_norm.
++    launch.consts = (
++        m.conv1d.weight, m.A_log, m.dt_bias, m.norm.weight,
++        mx.array(m.norm.eps, mx.float32), mx.array(1e-6 * (m.dk ** -0.5) ** 2, mx.float32),
++    )
++    launch.validated = False
++    return launch
++
++
++def _launch_for(m, dtype, rows: int):
++    launches = m.__dict__.get("_sglang_gdn_launches")
++    if launches is None:
++        launches = {}
++        object.__setattr__(m, "_sglang_gdn_launches", launches)
++    key = dtype if rows == 1 else (dtype, rows)
++    launch = launches.get(key, False)
++    if launch is False:
++        launch = launches[key] = _build_launch(m, dtype, rows)
++    return launches, key, launch
++
++
++def _run(m, inputs: tuple, conv_state: mx.array, state: mx.array):
++    """The kernel over ``inputs`` (qkv, z, b, a of one to MAX_ROWS rows) from the given
++    conv window and state: ``(y, conv window, state)``, or None (the launch is dropped)."""
++    rows = inputs[0].shape[1]
++    launches, key, launch = _launch_for(m, inputs[0].dtype, rows)
++    if launch is None or state.dtype != mx.float32 or conv_state.dtype != inputs[0].dtype:
++        return None
++    conv_weight, a_log, dt_bias, norm_weight, norm_eps, qk_eps = launch.consts
++    try:
++        out = _kernel(rows)(
++            inputs=[*inputs, conv_state, conv_weight, a_log, dt_bias, state, norm_weight, norm_eps, qk_eps],
++            template=launch.template, grid=launch.grid, threadgroup=(32, _TY, 1),
++            output_shapes=launch.shapes, output_dtypes=launch.dtypes,
++        )
++        if not launch.validated:
++            mx.eval(out)
++            launch.validated = True
++    except Exception:
++        launches[key] = None
++        logger.warning("Qwen4 GatedDeltaNet decode kernel failed; using the stock forward", exc_info=True)
++        return None
++    return out
++
++
++def gdn_rows(m, x: mx.array, cache):
++    """mlx-lm ``GatedDeltaNet(x, None, cache)`` for one to ``MAX_ROWS`` rows, each as a
++    one-row step computes it: ``(output, record)`` for ``gdn_cut``, or None to take the
++    stock forward."""
++    if x.shape[0] != 1 or not 0 < x.shape[1] <= MAX_ROWS or cache[0] is None or cache[1] is None:
++        return None
++    if cache.lengths is not None:
++        return None
++    inputs = (m.in_proj_qkv(x), m.in_proj_z(x), m.in_proj_b(x), m.in_proj_a(x))
++    out = _run(m, inputs, cache[0], cache[1])
++    if out is None:
++        return None
++    y, conv_state, state = out
++    record = (m, inputs, cache[0], cache[1])
++    cache[0] = conv_state
++    cache[1] = state
++    cache.advance(x.shape[1])
++    return m.out_proj(y), record
++
++
++def gdn_cut(record, kept: int) -> tuple[mx.array, mx.array] | None:
++    """The conv window and state after the first ``kept`` rows of a ``gdn_rows`` call,
++    or None when the kernel fails on that many rows."""
++    m, inputs, conv_state, state = record
++    if kept == 0:
++        return conv_state, state
++    out = _run(m, tuple(a[:, :kept] for a in inputs), conv_state, state)
++    return None if out is None else (out[1], out[2])
++
++
++def gdn_decode(m, x: mx.array, cache) -> mx.array | None:
++    """mlx-lm ``GatedDeltaNet(x, None, cache)`` for one row, or None to take the stock forward."""
++    if x.shape[1] != 1:
++        return None
++    out = gdn_rows(m, x, cache)
++    return None if out is None else out[0]
++
++
++def _gdn_call(self, x, mask=None, cache=None):
++    # A decode row and a verify forward's rows through the kernels; a prefill takes the
++    # class this one was swapped from. The rollback capture, swapped on top, runs
++    # gdn_rows itself while it records a drafting forward.
++    if mask is None and cache is not None and not self.training and (
++        x.shape[1] == 1 or (VERIFY_ROWS and in_verify_rows())
++    ):
++        out = gdn_rows(self, x, cache)
++        if out is not None:
++            return out[0]
++    return self._sglang_gdn_base_call(x, mask, cache)
++
++
++def is_swapped(module) -> bool:
++    """Whether ``module`` runs the kernels (its class or a base was swapped here)."""
++    return any(c in _swapped.values() for c in type(module).__mro__)
++
++
++_swapped: dict = {}
++
++
++def patch_qwen4_gdn(model) -> int:
++    """Swap Qwen4's GatedDeltaNet modules (mlx-lm ``qwen4_exp``) for the decode kernel.
++    Returns the number swapped; idempotent; other models are left alone."""
++    n = 0
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _swapped.values():
++            n += 1
++            continue
++        # Through the bases: the rollback capture may have swapped the class already.
++        if not any(c.__name__ == "GatedDeltaNet" and c.__module__.startswith("mlx_lm.models.qwen4") for c in cls.__mro__):
++            continue
++        if cls not in _swapped:
++            _swapped[cls] = type(f"Kernel{cls.__name__}", (cls,),
++                                 {"__call__": _gdn_call, "_sglang_gdn_base_call": cls.__call__})
++        module.__class__ = _swapped[cls]
++        n += 1
++    return n
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py
+new file mode 100644
+index 0000000000..c2f9305f24
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_hc_kernels.py
+@@ -0,0 +1,343 @@
++"""Qwen4's hyper-connection read in two launches on decode rows.
++
++mlx-lm's ``GatedResidual`` on four residual streams is a group RMSNorm, a
++quantized down projection (the low-rank mix and, in its last ``hc`` rows, the
++inject gates), SiLU, a quantized up projection, a sigmoid and a mean over the
++streams. Patch 086 puts the arithmetic between the two projections in kernels;
++the norm and both projections stay MLX's own, about seven launches a module.
++Here the whole read is two:
++
++    norm_down  per (row, stream, output group): the stream's RMSNorm into
++               threadgroup memory, then this group's rows of the down
++               projection over that stream, as float32 partial sums; the
++               normed streams go out for the second kernel. With ``write``
++               it first applies the previous branch, ``hyper + x * gate``
++               per stream (mlx-lm's ``_inject``), and returns that sum too.
++    up_mix     the four partials summed, ``silu(down / hc)`` and the inject
++               gates ``2 * sigmoid(down / hc)``, then every row of the up
++               projection, its sigmoid times the normed stream and the mean
++               over the streams.
++
++The quantized dot products run inside the kernels (affine, 4 or 8 bits, group
++size 32 or 64). Each input row gets its own threadgroups and reads the two
++projections again, where MLX's quantized matmul serves a few rows from one
++read: on the MTP head's four-row verify forward the kernels were 0.7 ms slower
++than patch 086's path. So ``MAX_ROWS`` is one, a plain decode step, and prefill keeps
++patch 086's path. With ``VERIFY_ROWS`` (patch 094) a verify forward of up to
++``VERIFY_MAX_ROWS`` rows takes the kernels too. Once the GatedDeltaNet kernel takes
++its rows, that forward is paced by the GPU, and the launches the kernels save outweigh
++the projections they read again: 0.3 to 0.9 ms a drafting cycle. The kernels are correct for up to 16
++rows (the unit test runs them so).
++
++Adapted from Rapid-MLX 1.1.9 (``rapid_mlx/kernels/qwen4_fused_hc.py``,
++Apache-2.0, https://rapidmlx.com) for mlx-lm's layout: the norm weight holds
++the folded ``1 + w``, and the inject gates are the down projection's last
++``hc`` rows, not a separate linear. The norm rounds where mlx-lm's does (the
++normalised value, then the product with the weight); the projections
++accumulate in float32 and the kernel rounds where the stock chain rounds a
++tensor (the up projection, its sigmoid, each product), so the result is close
++to the stock chain but not bit-identical to it.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import in_verify_rows
++
++logger = logging.getLogger(__name__)
++
++MAX_ROWS = 1
++# SGLANG_MLX_QWEN4_VERIFY_KERNELS (patch 094), set by the runner: a verify forward of up to
++# VERIFY_MAX_ROWS rows takes the kernels.
++VERIFY_ROWS = False
++VERIFY_MAX_ROWS = 4
++
++_HEADER = r"""
++template <typename T, int N, int BITS> float hc_load_tg(threadgroup T* x, thread float* v) {
++    float s = 0;
++    for (int i = 0; i < N; ++i) { v[i] = float(x[i]); s += v[i]; }
++    if (BITS == 4) for (int i = 0; i < N; i += 4) { v[i + 1] /= 16; v[i + 2] /= 256; v[i + 3] /= 4096; }
++    return s;
++}
++template <int N, int BITS> float hc_qdot(thread float* x, device const uchar* w, float sc, float bi, float sum) {
++    float a = 0;
++    if (BITS == 4) {
++        auto q = reinterpret_cast<device const ushort*>(w);
++        for (int i = 0; i < N / 4; ++i) {
++            ushort v = q[i];
++            a += x[4 * i] * (v & 0xf) + x[4 * i + 1] * (v & 0xf0) + x[4 * i + 2] * (v & 0xf00)
++                + x[4 * i + 3] * (v & 0xf000);
++        }
++    } else {
++        for (int i = 0; i < N; ++i) a += x[i] * float(w[i]);
++    }
++    return sc * a + bi * sum;
++}
++// RPS output rows of a quantized matrix over LEN inputs starting at `off`, one simdgroup.
++template <typename T, int BITS, int GS, int RPS, int LEN>
++void hc_qmv(threadgroup T* xs, device const uint* wb, device const T* sb, device const T* bb,
++            size_t rb, size_t grps, size_t off, uint lane, thread float* out) {
++    constexpr int VPT = 64 / BITS;
++    for (int e = int(lane) * VPT; e < LEN; e += 32 * VPT) {
++        float v[VPT];
++        float s = hc_load_tg<T, VPT, BITS>(xs + e, v);
++        for (int r = 0; r < RPS; ++r) {
++            size_t g = size_t(r) * grps + (off + e) / GS;
++            out[r] += hc_qdot<VPT, BITS>(
++                v, reinterpret_cast<device const uchar*>(wb) + size_t(r) * rb + (off + e) * BITS / 8,
++                float(sb[g]), float(bb[g]), s);
++        }
++    }
++}
++"""
++
++# grid (256, 4 * TOTAL_G, rows): threadgroup (stream s, output group g) of one row.
++_NORM_DOWN = r"""
++    uint t = thread_position_in_threadgroup.x, lane = t & 31, sg = t >> 5;
++    size_t row = threadgroup_position_in_grid.z, gy = threadgroup_position_in_grid.y;
++    size_t s = gy & 3, g = gy >> 2, base = row * K + s * H;
++    constexpr int PER = (H + 255) / 256;
++    threadgroup T xs[H];
++    threadgroup float sums[8];
++    float v[PER], ss = 0;
++    for (int i = 0; i < PER; ++i) {
++        size_t k = t + i * 256;
++        v[i] = 0;
++        if (k < H) {
++            v[i] = float(x[base + k]);
++            WLOAD
++            ss += v[i] * v[i];
++        }
++    }
++    ss = simd_sum(ss);
++    if (lane == 0) sums[sg] = ss;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float tot = 0;
++    for (int i = 0; i < 8; ++i) tot += sums[i];
++    float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);
++    for (int i = 0; i < PER; ++i) {
++        size_t k = t + i * 256;
++        if (k < H) xs[k] = T(float(T(v[i] * inv)) * float(nw[s * H + k]));
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (g < NDG) {
++        size_t n = (g * 8 + sg) * RPS;
++        float acc[RPS] = {0};
++        hc_qmv<T, BD, GD, RPS, H>(xs, dw + n * K * BD / 32, ds + n * K / GD, db + n * K / GD,
++                                  K * BD / 8, K / GD, s * H, lane, acc);
++        for (int r = 0; r < RPS; ++r) {
++            float a = simd_sum(acc[r]);
++            if (lane == 0) parts[(row * 4 + s) * (R + 4) + n + r] = a;
++        }
++    } else if (INJ && sg < 4) {
++        // The inject gates: the down projection's rows R .. R + 3.
++        size_t n = R + sg;
++        float acc[1] = {0};
++        hc_qmv<T, BD, GD, 1, H>(xs, dw + n * K * BD / 32, ds + n * K / GD, db + n * K / GD,
++                                K * BD / 8, K / GD, s * H, lane, acc);
++        float a = simd_sum(acc[0]);
++        if (lane == 0) parts[(row * 4 + s) * (R + 4) + R + sg] = a;
++    }
++    for (int i = int(g); i < PER; i += TOTAL_G) {
++        size_t k = t + i * 256;
++        if (k < H) {
++            xn[base + k] = xs[k];
++            WSTORE
++        }
++    }
++"""
++
++_WLOAD = "v[i] = float(T(v[i] + float(T(float(branch[row * H + k]) * float(gate[row * 4 + s])))));"
++_WSTORE = "y_out[base + k] = T(v[i]);"
++
++# grid (256, H / 16, rows): 16 outputs a threadgroup, 16 lanes an output (4 streams x 4 chunks).
++_UP_MIX = r"""
++    uint t = thread_position_in_threadgroup.x, lane = t & 31, sg = t >> 5;
++    size_t row = threadgroup_position_in_grid.z, gy = threadgroup_position_in_grid.y;
++    threadgroup T acts[R];
++    for (int i = t; i < R + (INJ ? 4 : 0); i += 256) {
++        float v = 0;
++        for (int s = 0; s < 4; ++s) v += parts[(row * 4 + s) * (R + 4) + i];
++        v = float(T(v)) * 0.25f;
++        if (i < R) {
++            acts[i] = T(v / (1.0f + metal::exp(-v)));
++        } else if (INJ && gy == 0) {
++            inj[row * 4 + i - R] = T(2.0f / (1.0f + metal::exp(-v)));
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint chunk = lane & 3, s = (lane >> 2) & 3;
++    size_t h = gy * 16 + sg * 2 + (lane >> 4), n = s * H + h;
++    constexpr int PF = 32 / BU;
++    float acc = 0;
++    for (int e = chunk * (R / 4); e < (chunk + 1) * (R / 4); e += PF) {
++        float v[PF];
++        float sum = hc_load_tg<T, PF, BU>(acts + e, v);
++        size_t q = n * (R / GU) + e / GU;
++        acc += hc_qdot<PF, BU>(v, reinterpret_cast<device const uchar*>(uw) + (n * R + e) * BU / 8,
++                               float(us[q]), float(ub[q]), sum);
++    }
++    acc += simd_shuffle_xor(acc, 1);
++    acc += simd_shuffle_xor(acc, 2);
++    float val = 0;
++    if (chunk == 0) {
++        float gt = 1.0f / (1.0f + metal::exp(-float(T(acc))));
++        val = float(T(float(T(gt)) * float(xn[row * K + n])));
++    }
++    val += simd_shuffle_down(val, 4);
++    val += simd_shuffle_down(val, 8);
++    if (chunk == 0 && s == 0) mixed[row * H + h] = T(val * 0.25f);
++"""
++
++_kernels: dict = {}
++
++
++def _kernel(name: str, inputs, outputs, source: str):
++    if name not in _kernels:
++        _kernels[name] = mx.fast.metal_kernel(
++            name=name, input_names=inputs, output_names=outputs, source=source, header=_HEADER
++        )
++    return _kernels[name]
++
++
++def _norm_down_kernel(write: bool):
++    ins = ["x", "nw", "eps"] + (["branch", "gate"] if write else []) + ["dw", "ds", "db"]
++    outs = ["xn"] + (["y_out"] if write else []) + ["parts"]
++    src = _NORM_DOWN.replace("WLOAD", _WLOAD if write else "").replace(
++        "WSTORE", _WSTORE if write else ""
++    )
++    return _kernel("sglang_qwen4_hc_norm_down" + ("_write" if write else ""), ins, outs, src)
++
++
++def _up_mix_kernel():
++    return _kernel("sglang_qwen4_hc_up_mix", ["xn", "parts", "uw", "us", "ub"], ["mixed", "inj"], _UP_MIX)
++
++
++def _quantized_ok(p, n_in: int, n_out: int, dtype) -> bool:
++    if type(p) is not nn.QuantizedLinear or "bias" in p:
++        return False
++    if p.mode != "affine" or p.bits not in (4, 8) or p.group_size not in (32, 64):
++        return False
++    if n_in % p.group_size or p.weight.shape != (n_out, n_in * p.bits // 32):
++        return False
++    groups = (n_out, n_in // p.group_size)
++    return p.scales.shape == groups and p.biases.shape == groups and p.scales.dtype == dtype == p.biases.dtype
++
++
++_eps_arrays: dict = {}
++
++
++class _Launch:
++    """One shape's two launches, built once: the decode loop calls the same shape every step."""
++
++    __slots__ = ("norm_down", "up_mix", "template", "grid_norm", "grid_up", "norm_ins", "up_ins",
++                 "norm_shapes", "norm_dtypes", "up_shapes", "up_dtypes", "inj", "write", "validated")
++
++
++def _eligible(m, dtype) -> bool:
++    h, r, norm = m.d, m.lowrank, m.hc_norm
++    return (
++        dtype in (mx.bfloat16, mx.float16)
++        and m.hc == 4
++        and h % 64 == 0
++        and 2 * h + 128 <= 32768
++        and r % 64 == 0
++        and norm.group_size == h
++        and norm.weight.shape == (4 * h,)
++        and norm.weight.dtype == dtype
++        and _quantized_ok(m.input_mix_weight_down, 4 * h, r + 4 * int(m.use_combine), dtype)
++        and _quantized_ok(m.input_mix_weight_up, r, 4 * h, dtype)
++    )
++
++
++def _build_launch(m, shape: tuple, dtype, write: bool):
++    if not _eligible(m, dtype):
++        return None
++    h, r = m.d, m.lowrank
++    inj = int(m.use_combine)
++    lead = shape[:-1]
++    rows = math.prod(lead)
++    if shape[-1] != 4 * h or rows > max(MAX_ROWS, VERIFY_MAX_ROWS):
++        return None
++    down, up, norm = m.input_mix_weight_down, m.input_mix_weight_up, m.hc_norm
++    if norm.eps not in _eps_arrays:
++        _eps_arrays[norm.eps] = mx.array([norm.eps], mx.float32)
++    cap = 1 if rows <= 2 else (2 if rows <= 6 else 4)
++    rps = next(v for v in (4, 2, 1) if v <= cap and (r // 8) % v == 0)
++    ndg = r // (8 * rps)
++    total_g = ndg + inj
++    launch = _Launch()
++    launch.norm_down = _norm_down_kernel(write)
++    launch.up_mix = _up_mix_kernel()
++    launch.template = [
++        ("T", dtype), ("H", h), ("K", 4 * h), ("R", r), ("INJ", inj), ("RPS", rps),
++        ("NDG", ndg), ("TOTAL_G", total_g),
++        ("BD", down.bits), ("GD", down.group_size), ("BU", up.bits), ("GU", up.group_size),
++    ]
++    launch.grid_norm = (256, 4 * total_g, rows)
++    launch.grid_up = (256, h // 16, rows)
++    launch.norm_ins = (norm.weight, _eps_arrays[norm.eps])
++    launch.up_ins = (up.weight, up.scales, up.biases)
++    weights = (down.weight, down.scales, down.biases)
++    launch.norm_shapes = [shape] * (2 if write else 1) + [(rows, 4, r + 4)]
++    launch.norm_dtypes = [dtype] * (2 if write else 1) + [mx.float32]
++    launch.up_shapes = [lead + (h,), lead + (4,)]
++    launch.up_dtypes = [dtype, dtype]
++    launch.inj = inj
++    launch.write = write
++    launch.validated = False
++    # The down projection's arrays go last among the norm kernel's inputs.
++    launch.norm_ins = launch.norm_ins + weights
++    return launch
++
++
++def hc_read(m, hyper: mx.array, write=None):
++    """mlx-lm ``GatedResidual(hyper)`` in two launches, or None to take another path.
++
++    With ``write = (x, gate)`` the input is ``hyper + x * gate`` per stream, and the
++    result carries that sum: ``(mixed, hyper_after, inject)`` (``(mixed, hyper_after)``
++    without inject gates). Otherwise ``(mixed, inject)``, or ``mixed`` alone. ``x`` is
++    one hidden vector a row and ``gate`` one gate a stream, as mlx-lm's ``_inject`` takes.
++    """
++    rows = math.prod(hyper.shape[:-1])
++    if rows > MAX_ROWS and not (VERIFY_ROWS and rows <= VERIFY_MAX_ROWS and in_verify_rows()):
++        return None
++    launches = m.__dict__.get("_sglang_hc_launches")
++    if launches is None:
++        launches = {}
++        object.__setattr__(m, "_sglang_hc_launches", launches)
++    key = (hyper.shape, hyper.dtype, write is not None)
++    launch = launches.get(key, False)
++    if launch is False:
++        launch = launches[key] = None if m.training else _build_launch(m, hyper.shape, hyper.dtype, write is not None)
++    if launch is None:
++        return None
++    nw, eps, dw, ds, db = launch.norm_ins
++    ins = [hyper, nw, eps, dw, ds, db] if write is None else [hyper, nw, eps, write[0], write[1], dw, ds, db]
++    try:
++        out = launch.norm_down(
++            inputs=ins, template=launch.template, grid=launch.grid_norm, threadgroup=(256, 1, 1),
++            output_shapes=launch.norm_shapes, output_dtypes=launch.norm_dtypes,
++        )
++        mixed, gates = launch.up_mix(
++            inputs=[out[0], out[-1], *launch.up_ins], template=launch.template,
++            grid=launch.grid_up, threadgroup=(256, 1, 1),
++            output_shapes=launch.up_shapes, output_dtypes=launch.up_dtypes,
++        )
++        if write is not None:
++            result = (mixed, out[1], gates) if launch.inj else (mixed, out[1])
++        else:
++            result = (mixed, gates) if launch.inj else mixed
++        if not launch.validated:
++            mx.eval(result)
++            launch.validated = True
++        return result
++    except Exception:
++        launches[key] = None
++        logger.warning("Qwen4 hyper-connection kernels failed for %s; using the composed path", key, exc_info=True)
++        return None
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py
+new file mode 100644
+index 0000000000..32cf29efc8
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_moe_kernels.py
+@@ -0,0 +1,456 @@
++"""Qwen4's MoE block on a decode row in two kernels after the router.
++
++With patches 030 and 086 a decode row through mlx-lm's ``SparseMoeBlock`` is
++still some twenty launches: three gathered quantized matmuls and the SwiGLU
++for the routed experts with their expands and squeezes, one folded matmul, a
++split, the SiLU, a multiply and the down matmul for the shared expert, and the
++combine. Here, after the float32 router and patch 030's routing kernel:
++
++    experts_up    the gate and up rows of the eight routed experts and the
++                  shared expert, their SwiGLU, and the shared expert's gate logit
++    experts_down  the down rows of all nine, the score-weighted sum and the
++                  sigmoid-gated shared term
++
++Adapted from Rapid-MLX 1.1.9's affine-4 expert kernels
++(``rapid_mlx/patches/qwen35_affine4*``, MIT, Copyright (c) 2026 David Dalcu),
++keeping this stack's float32 routing instead of Rapid's bfloat16 one. Each dot
++product follows MLX 0.32's ``qmv_fast`` (16 values a lane, ``load_vector``'s
++sum, ``qdot``, one ``simd_sum``), the SwiGLU rounds where MLX's compiled one
++does, and the combine is patch 030's, so the output matches the 030 + 086 path
++bit for bit (``test_qwen4_moe_kernels_unit.py``).
++
++The router computes mlx-lm's float32 logits from the bf16 weight as stored (patch 097),
++in a kernel with the layout of MLX's one-row matrix-vector kernel for a 256 x 2048
++weight. It is checked against the matmul on first use; a weight it does not reproduce
++keeps a float32 copy made once. ``gate(x.astype(float32))`` casts the 1 MB weight on
++every row, 40 casts a step, which cost a GPU-paced step more than the launches the
++kernels save; the copy reads 2 MB a block where the kernel reads 1 MB.
++
++One row, batch one, 4-bit affine experts in groups of 64, hidden and expert
++widths that are multiples of 512.
++
++Qwen3.6-35B-A3B's block (mlx-vlm ``Qwen3_5MoeSparseMoeBlock``) has the same experts
++behind an 8-bit router and shared-expert gate, which patches 030 and 032 already run
++as one folded launch and the routing kernel. ``patch_qwen36_moe`` keeps that routing
++and runs ``experts_up`` without the shared-gate row (``HAS_EG`` 0), then
++``experts_down``: bit-identical to the 030 + 032 block.
++"""
++
++from __future__ import annotations
++
++import logging
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from sglang.srt.hardware_backend.mlx.fused_linears import decode_linears
++from sglang.srt.hardware_backend.mlx.moe.fused_router import fused_route
++
++logger = logging.getLogger(__name__)
++
++# Output rows a simdgroup: experts_up runs two simdgroups a threadgroup, experts_down one a
++# projection (eight routed and the shared expert).
++_UP_ROWS = 2
++_DOWN_ROWS = 2
++
++_HEADER = r"""
++// MLX 0.32's load_vector for 4 bits: the sum in groups of four, the values pre-scaled
++// so a masked nibble multiplies in place.
++template <typename T>
++inline float mlx_load16(const device T* x, thread float* xt) {
++  float sum = 0;
++  for (int i = 0; i < 16; i += 4) {
++    sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
++    xt[i] = x[i];
++    xt[i + 1] = x[i + 1] / 16.0f;
++    xt[i + 2] = x[i + 2] / 256.0f;
++    xt[i + 3] = x[i + 3] / 4096.0f;
++  }
++  return sum;
++}
++
++// MLX 0.32's qdot for 4 bits over one lane's 16 values.
++inline float mlx_qdot16(const device uint16_t* ws, thread const float* xt, float scale, float bias, float sum) {
++  float accum = 0;
++  for (int i = 0; i < 4; i++) {
++    accum +=
++        (xt[4 * i] * (ws[i] & 0x000f) +
++         xt[4 * i + 1] * (ws[i] & 0x00f0) +
++         xt[4 * i + 2] * (ws[i] & 0x0f00) +
++         xt[4 * i + 3] * (ws[i] & 0xf000));
++  }
++  return scale * accum + sum * bias;
++}
++
++// MLX's Sigmoid op, as its compiled SwiGLU instantiates it on the model dtype.
++template <typename U>
++inline U mlx_sigmoid(U x) {
++  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
++  return (x < 0) ? y : 1 - y;
++}
++"""
++
++_UP_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint sg = simdgroup_index_in_threadgroup;
++  constexpr int KW = K / 4;          // uint16 words a weight row
++  constexpr int KG = K / GS;         // scale groups a row
++  constexpr int BPE = N / (NSG * ROWS);
++  int b = int(threadgroup_position_in_grid.y);
++
++  const device uint16_t* w0;
++  const device uint16_t* w1;
++  const device T* s0;
++  const device T* b0;
++  const device T* s1;
++  const device T* b1;
++  size_t row;
++  int slot;
++  int nrows = ROWS;
++  if (HAS_EG && b == 0) {
++    // The shared expert's gate logit: one row, on the first simdgroup.
++    if (sg != 0) return;
++    slot = -1;
++    row = 0;
++    nrows = 1;
++    w0 = w1 = (const device uint16_t*)eg_w;
++    s0 = s1 = eg_s;
++    b0 = b1 = eg_b;
++  } else {
++    b -= HAS_EG;
++    slot = b / BPE;
++    row = size_t((b % BPE) * (NSG * ROWS) + int(sg) * ROWS);
++    if (slot < TOPK) {
++      row += size_t(inds[slot]) * N;
++      w0 = (const device uint16_t*)g_w; s0 = g_s; b0 = g_b;
++      w1 = (const device uint16_t*)u_w; s1 = u_s; b1 = u_b;
++    } else {
++      w0 = (const device uint16_t*)sg_w; s0 = sg_s; b0 = sg_b;
++      w1 = (const device uint16_t*)su_w; s1 = su_s; b1 = su_b;
++    }
++  }
++
++  float ag[ROWS] = {0.0f};
++  float au[ROWS] = {0.0f};
++  for (int k = 0; k < K; k += 512) {
++    const int kk = k + int(lane) * 16;
++    float xt[16];
++    const float sum = mlx_load16(x + kk, xt);
++    const int gi = kk / GS;
++    for (int r = 0; r < ROWS; ++r) {
++      if (r >= nrows) break;
++      const size_t rr = row + r;
++      ag[r] += mlx_qdot16(w0 + rr * KW + kk / 4, xt, float(s0[rr * KG + gi]), float(b0[rr * KG + gi]), sum);
++      if (slot >= 0) {
++        au[r] += mlx_qdot16(w1 + rr * KW + kk / 4, xt, float(s1[rr * KG + gi]), float(b1[rr * KG + gi]), sum);
++      }
++    }
++  }
++  for (int r = 0; r < ROWS; ++r) {
++    if (r >= nrows) break;
++    const T g = static_cast<T>(simd_sum(ag[r]));
++    if (slot < 0) {
++      if (lane == 0) sgate[0] = g;
++      continue;
++    }
++    const T u = static_cast<T>(simd_sum(au[r]));
++    if (lane == 0) {
++      const T sig = mlx_sigmoid<T>(g);
++      const T silu = g * sig;
++      act[size_t(slot) * N + (b % BPE) * (NSG * ROWS) + int(sg) * ROWS + r] = silu * u;
++    }
++  }
++"""
++
++_DOWN_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint slot = simdgroup_index_in_threadgroup;   // 0..TOPK-1 routed, TOPK shared
++  constexpr int KW = I / 4;
++  constexpr int KG = I / GS;
++  const int row0 = int(threadgroup_position_in_grid.y) * ROWS;
++  threadgroup T part[(TOPK + 1) * ROWS];
++
++  const bool routed = slot < TOPK;
++  const size_t row = routed ? size_t(inds[slot]) * H + row0 : size_t(row0);
++  const device uint16_t* w = (const device uint16_t*)(routed ? d_w : sd_w);
++  const device T* sc = routed ? d_s : sd_s;
++  const device T* bi = routed ? d_b : sd_b;
++
++  float acc[ROWS] = {0.0f};
++  for (int k = 0; k < I; k += 512) {
++    const int kk = k + int(lane) * 16;
++    float xt[16];
++    const float sum = mlx_load16(act + size_t(slot) * I + kk, xt);
++    const int gi = kk / GS;
++    for (int r = 0; r < ROWS; ++r) {
++      const size_t rr = row + r;
++      acc[r] += mlx_qdot16(w + rr * KW + kk / 4, xt, float(sc[rr * KG + gi]), float(bi[rr * KG + gi]), sum);
++    }
++  }
++  for (int r = 0; r < ROWS; ++r) {
++    const T v = static_cast<T>(simd_sum(acc[r]));
++    if (lane == 0) part[slot * ROWS + r] = v;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  // Patch 030's combine: float32 over the routed experts in slot order, then the gated
++  // shared expert, rounded once.
++  if (slot == 0 && int(lane) < ROWS) {
++    float total = 0;
++    for (int e = 0; e < TOPK; e++) {
++      total += float(part[e * ROWS + lane]) * float(scores[e]);
++    }
++    float g = 1.0f / (1.0f + exp(-float(sgate[0])));
++    y[row0 + lane] = static_cast<T>(total + g * float(part[TOPK * ROWS + lane]));
++  }
++"""
++
++# The router's float32 logits from its bf16 weight as stored, as MLX's one-row matrix-vector
++# kernel computes ``x.astype(float32) @ weight.T`` for a 256 x 2048 weight (the layout of patch
++# 036's Flint router): a simdgroup owns four experts, a lane four consecutive columns of every
++# 128, then a shuffle-down reduction.
++_ROUTER_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint row = (thread_position_in_grid.x / 32) * 4;
++  float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  int bn = lane * 4;
++  for (int i = 0; i < D / 128; i++) {
++    float v[4];
++    for (int tn = 0; tn < 4; tn++) {
++      v[tn] = static_cast<float>(x[bn + tn]);
++    }
++    for (int tm = 0; tm < 4; tm++) {
++      for (int tn = 0; tn < 4; tn++) {
++        result[tm] += static_cast<float>(w[size_t(row + tm) * D + bn + tn]) * v[tn];
++      }
++    }
++    bn += 128;
++  }
++  for (int tm = 0; tm < 4; tm++) {
++    for (ushort sn = 16; sn >= 1; sn >>= 1) {
++      result[tm] += simd_shuffle_down(result[tm], sn);
++    }
++  }
++  if (lane == 0) {
++    for (int tm = 0; tm < 4; tm++) {
++      logits[row + tm] = result[tm];
++    }
++  }
++"""
++
++_kernel_cache: dict = {}
++# SGLANG_MLX_QWEN4_ROUTER_KERNEL (patch 097): the router kernel in place of the float32 copy.
++ROUTER_KERNEL = False
++
++
++def _kernels():
++    if "up" not in _kernel_cache:
++        _kernel_cache["up"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_experts_up",
++            input_names=["x", "inds", "g_w", "g_s", "g_b", "u_w", "u_s", "u_b",
++                         "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "eg_w", "eg_s", "eg_b"],
++            output_names=["act", "sgate"],
++            header=_HEADER,
++            source=_UP_SOURCE,
++        )
++        _kernel_cache["down"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_experts_down",
++            input_names=["act", "inds", "scores", "sgate", "d_w", "d_s", "d_b", "sd_w", "sd_s", "sd_b"],
++            output_names=["y"],
++            header=_HEADER,
++            source=_DOWN_SOURCE,
++        )
++    return _kernel_cache["up"], _kernel_cache["down"]
++
++
++def _router_logits(weight: mx.array, x: mx.array) -> mx.array:
++    """float32 logits ``(1, 1, E)`` of one bf16 row from the (E, D) bf16 weight."""
++    if "router" not in _kernel_cache:
++        _kernel_cache["router"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_router", input_names=["w", "x"], output_names=["logits"], source=_ROUTER_SOURCE)
++    experts, dim = weight.shape
++    return _kernel_cache["router"](
++        inputs=[weight, x], template=[("D", dim)], grid=(experts // 4 * 32, 1, 1), threadgroup=(32, 1, 1),
++        output_shapes=[(1, 1, experts)], output_dtypes=[mx.float32])[0]
++
++
++def _router(m):
++    """How the block's float32 router runs, decided once a block: ``"kernel"`` (the bf16 weight
++    through ``_router_logits``), a float32 copy of the weight, or None (the module's own call)."""
++    got = m.__dict__.get("_sglang_moe_router", False)
++    if got is not False:
++        return got
++    choice = None
++    gate = m.gate
++    if type(gate) is nn.Linear and "bias" not in gate and gate.weight.dtype != mx.float32:
++        w = gate.weight
++        choice = w.astype(mx.float32)
++        # MLX tiles other shapes differently: the check against the matmul decides.
++        if (ROUTER_KERNEL and w.dtype == mx.bfloat16 and w.ndim == 2 and w.shape[0] % 4 == 0
++                and w.shape[1] % 128 == 0):
++            x = (mx.random.normal((1, 1, w.shape[1]), key=mx.random.key(0)) * 2).astype(mx.bfloat16)
++            if bool(mx.array_equal(_router_logits(w, x), x.astype(mx.float32) @ choice.T)):
++                choice = "kernel"
++        if not isinstance(choice, str):
++            mx.eval(choice)
++    object.__setattr__(m, "_sglang_moe_router", choice)
++    return choice
++
++
++def _quantized(p, shape) -> bool:
++    return (
++        "scales" in p and "biases" in p
++        and p.mode == "affine" and p.bits == 4 and p.group_size == 64 and "bias" not in p
++        and p.weight.dtype == mx.uint32 and p.weight.shape == shape
++        and p.scales.shape == shape[:-1] + (shape[-1] * 8 // 64,) and p.biases.shape == p.scales.shape
++    )
++
++
++class _Launch:
++    """One block's launches, built once: the decode loop calls the same shapes every step."""
++
++    __slots__ = ("router", "up", "down", "up_consts", "down_consts", "validated", "has_eg")
++
++
++def _build_launch(m, x: mx.array, has_eg: bool):
++    """``has_eg``: the up kernel computes the shared expert's gate logit (Qwen4); without it the
++    caller passes the logit in (Qwen3.6, whose 8-bit gate folds with the router)."""
++    sm, sh, eg = m.switch_mlp, m.shared_expert, m.shared_expert_gate
++    k = x.shape[-1]
++    if x.dtype not in (mx.bfloat16, mx.float16) or k % 512 or "weight" not in sm.gate_proj:
++        return None
++    e, n = sm.gate_proj.weight.shape[0], sm.gate_proj.weight.shape[1]
++    ns = sh.gate_proj.weight.shape[0]
++    top_k = m.top_k
++    if (
++        n != ns or n % 512 or n % (2 * _UP_ROWS) or k % _DOWN_ROWS
++        or not all(_quantized(p, (e, n, k // 8)) for p in (sm.gate_proj, sm.up_proj))
++        or not _quantized(sm.down_proj, (e, k, n // 8))
++        or not all(_quantized(p, (n, k // 8)) for p in (sh.gate_proj, sh.up_proj))
++        or not _quantized(sh.down_proj, (k, n // 8))
++        or (has_eg and not _quantized(eg, (1, k // 8)))
++        or any(a.dtype != x.dtype for p in (sm.gate_proj, sm.up_proj, sm.down_proj, sh.gate_proj, sh.up_proj,
++                                             sh.down_proj) + ((eg,) if has_eg else ()) for a in (p.scales, p.biases))
++        or not 0 < top_k <= e
++        or (top_k + 1) * 32 > 1024
++    ):
++        return None
++    launch = _Launch()
++    launch.has_eg = has_eg
++    # mlx-lm routes ``gate(x.astype(float32))``: a bf16 router weight is cast to float32 by the
++    # matmul on every row. The router kernel reads the bf16 weight and multiplies as that matmul
++    # does; a weight it does not reproduce gets a float32 copy made once.
++    launch.router = _router(m) if has_eg else None
++    launch.up = dict(
++        template=[("T", x.dtype), ("K", k), ("N", n), ("GS", 64), ("TOPK", top_k), ("ROWS", _UP_ROWS),
++                  ("NSG", 2), ("HAS_EG", int(has_eg))],
++        grid=(32, 2 * (int(has_eg) + (top_k + 1) * (n // (2 * _UP_ROWS))), 1),
++        threadgroup=(32, 2, 1),
++        output_shapes=[(top_k + 1, n), (1,)],
++        output_dtypes=[x.dtype, x.dtype],
++    )
++    launch.down = dict(
++        template=[("T", x.dtype), ("I", n), ("H", k), ("GS", 64), ("TOPK", top_k), ("ROWS", _DOWN_ROWS)],
++        grid=(32, (top_k + 1) * (k // _DOWN_ROWS), 1),
++        threadgroup=(32, top_k + 1, 1),
++        output_shapes=[(1, 1, k)],
++        output_dtypes=[x.dtype],
++    )
++    q = lambda p: (p.weight, p.scales, p.biases)
++    # Without the shared-gate row its inputs are bound to the shared gate projection, unread.
++    launch.up_consts = (*q(sm.gate_proj), *q(sm.up_proj), *q(sh.gate_proj), *q(sh.up_proj),
++                        *q(eg if has_eg else sh.gate_proj))
++    launch.down_consts = (*q(sm.down_proj), *q(sh.down_proj))
++    launch.validated = False
++    return launch
++
++
++def moe_decode(m, x: mx.array) -> mx.array | None:
++    """The block on one row, as patch 030 computes it (with 032's fold for Qwen3.6), or None."""
++    if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] != 1:
++        return None
++    launches = m.__dict__.get("_sglang_moe_launches")
++    if launches is None:
++        launches = {}
++        object.__setattr__(m, "_sglang_moe_launches", launches)
++    key = (x.dtype, x.shape[-1])
++    launch = launches.get(key, False)
++    if launch is False:
++        launch = launches[key] = _build_launch(m, x, has_eg=_is_qwen4_moe(type(m)))
++    if launch is None:
++        return None
++    up, down = _kernels()
++    if launch.has_eg:
++        if isinstance(launch.router, str):
++            logits = _router_logits(m.gate.weight, x)
++        elif launch.router is not None:
++            logits = x.astype(mx.float32) @ launch.router.T
++        else:
++            logits = m.gate(x.astype(mx.float32))
++    else:
++        logits, sgate = decode_linears((m.gate, m.shared_expert_gate), x)
++    inds, scores = fused_route(logits, m.top_k)
++    inds, scores = inds.reshape(-1), scores.reshape(-1)
++    try:
++        act, eg_out = up(inputs=[x, inds, *launch.up_consts], **launch.up)
++        sgate = eg_out if launch.has_eg else sgate.reshape(-1)
++        (y,) = down(inputs=[act, inds, scores, sgate, *launch.down_consts], **launch.down)
++        if not launch.validated:
++            mx.eval(y)
++            launch.validated = True
++    except Exception:
++        launches[key] = None
++        logger.warning("Qwen4 MoE decode kernels failed; using the stock forward", exc_info=True)
++        return None
++    return y
++
++
++def _moe_call(self, x, *args, **kwargs):
++    # mlx-vlm's block takes ``target_verify`` (positional from its decoder layer); a verify
++    # forward keeps its own path.
++    target_verify = args[0] if args else kwargs.get("target_verify", False)
++    if not self.training and not target_verify:
++        out = moe_decode(self, x)
++        if out is not None:
++            return out
++    return self._sglang_moe_base_call(x, *args, **kwargs)
++
++
++_swapped: dict = {}
++
++
++def _is_qwen4_moe(cls) -> bool:
++    return any(c.__name__ == "SparseMoeBlock" and c.__module__.startswith("mlx_lm.models.qwen4") for c in cls.__mro__)
++
++
++def _is_qwen36_moe(cls) -> bool:
++    return any(c.__name__ == "Qwen3_5MoeSparseMoeBlock" for c in cls.__mro__)
++
++
++def _patch(model, match) -> int:
++    n = 0
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _swapped.values():
++            n += match(cls)
++            continue
++        # Through the bases: patch 030 may have swapped the class already.
++        if not match(cls):
++            continue
++        if cls not in _swapped:
++            _swapped[cls] = type(f"Kernel{cls.__name__}", (cls,),
++                                 {"__call__": _moe_call, "_sglang_moe_base_call": cls.__call__})
++        module.__class__ = _swapped[cls]
++        n += 1
++    return n
++
++
++def patch_qwen4_moe(model) -> int:
++    """Swap Qwen4's MoE blocks (mlx-lm ``qwen4_exp``) for the decode kernels.
++    Returns the number swapped; idempotent; other models are left alone."""
++    return _patch(model, _is_qwen4_moe)
++
++
++def patch_qwen36_moe(model) -> int:
++    """Swap Qwen3.6's MoE blocks (mlx-vlm ``Qwen3_5MoeSparseMoeBlock``) for the decode kernels.
++    Returns the number swapped; idempotent; other models are left alone."""
++    return _patch(model, _is_qwen36_moe)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
+new file mode 100644
+index 0000000000..a149c40ec4
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
+@@ -0,0 +1,520 @@
++"""Qwen4's sparse attention on a decode row: the selection and the attention in four kernels.
++
++Past the indexer's budget (2,048 keys), every decode row of mlx-lm's ``QSAIndexer``
++scores all compressed key blocks and keeps the best ``block_topk``:
++
++    the strided block keys cast to float32, a float32 matmul against the four
++    indexer query heads, ReLU, the sum over heads and a scale; ``argpartition``
++    (a full sort on the GPU); the picked blocks' token positions with the query's
++    own partial block, and their mask
++
++and ``Attention._sparse_attention`` gathers those rows from the KV cache for SDPA.
++Some forty launches a layer, ten layers: about 1 ms of a GPU-paced step at 8K and
++1.4 ms at 30K, almost none of it arithmetic. Here:
++
++    qsa_scores   the matmul as MLX's GEMM runs it (8x8 simdgroup multiply-accumulates
++                 in key order, from bf16 block keys read in place), then ReLU, the
++                 head sum in MLX's order and the scale
++    qsa_select   one threadgroup: a radix select for the ``block_topk``-th score,
++                 the blocks above it and the lowest-indexed ties, a bitonic sort into
++                 argsort's order (score down, index up), then positions and mask
++    qsa_sdpa     MLX's two-pass vector SDPA (mlx 0.32 ``sdpa_vector_2pass_1`` / ``_2``
++                 with the same block count) reading the picked key and value rows in
++                 place, where mlx-lm gathers them into new arrays first
++
++``argpartition`` on the GPU returns a stable sort's prefix, so the selection and the
++attention over it are the stock forward's, bit for bit
++(``test_qwen4_qsa_kernels_unit.py``). The first decode row also runs the gather and
++MLX's SDPA and keeps the in-place attention only if the two agree bit for bit; with
++``MLX_SDPA_BLOCKS`` set (which changes MLX's block count) it gathers.
++
++Decode rows only: batch one, one row, no left padding, text positions; anything else
++takes mlx-lm's path. The ideas follow
++Rapid-MLX 1.1.9's fused QSA decode (``rapid_mlx/kernels/qwen4_fused_qsa_decode.py``,
++Apache-2.0), which keeps its own index cache and rounds the scores; this keeps
++mlx-lm's cache and arithmetic.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++import os
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++_SELECT_THREADS = 1024
++
++_SCORES_SOURCE = r"""
++  // One simdgroup a tile of 8 key blocks; the MMA rows are the query heads (padded to 8).
++  const uint lane = thread_index_in_simdgroup;
++  const uint j0 = threadgroup_position_in_grid.x * 8;
++  const int nb = params[0];
++  threadgroup float As[64];
++  threadgroup float Bs[64];
++  threadgroup float Cs[64];
++  simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
++  for (int k0 = 0; k0 < D; k0 += 8) {
++    for (uint e = lane; e < 64; e += 32) {
++      const uint r = e / 8, c = e % 8;
++      As[e] = r < QH ? q[r * D + k0 + c] : 0.0f;
++      const uint j = j0 + c;
++      // Block j's key sits at the block's last row of the indexer's values buffer.
++      Bs[e] = int(j) < nb ? float(values[size_t(j * RATIO + RATIO - 1) * D + k0 + r]) : 0.0f;
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    simdgroup_float8x8 a, b;
++    simdgroup_load(a, As, 8);
++    simdgroup_load(b, Bs, 8);
++    simdgroup_multiply_accumulate(acc, a, b, acc);
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  simdgroup_store(acc, Cs, 8);
++  simdgroup_barrier(mem_flags::mem_threadgroup);
++  if (lane < 8 && int(j0 + lane) < nb) {
++    float t = 0.0f;
++    for (int h = 0; h < QH; h++) { const float c = Cs[h * 8 + lane]; t += c > 0.0f ? c : 0.0f; }
++    scores[j0 + lane] = t / scale;
++  }
++"""
++
++_SELECT_SOURCE = r"""
++  // Keys order the scores as floats; -0 counts as +0, as a float compare does.
++  const uint tid = thread_position_in_threadgroup.x;
++  const uint lane = thread_index_in_simdgroup;
++  const uint sg = simdgroup_index_in_threadgroup;
++  const int nb = params[0];
++  const int kv_len = params[1];
++  threadgroup atomic_uint hist[256];
++  threadgroup uint shared_u[4];
++  threadgroup uint scan_gt[NT / 32];
++  threadgroup uint scan_eq[NT / 32];
++  threadgroup uint ck[TOPK];
++  threadgroup uint ci[TOPK];
++
++  uint prefix = 0, pmask = 0, need = TOPK;
++  for (int shift = 24; shift >= 0; shift -= 8) {
++    for (uint b = tid; b < 256; b += NT) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int i = int(tid); i < nb; i += NT) {
++      const uint key = qsa_key(scores[i]);
++      if ((key & pmask) == prefix) {
++        atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) {
++      uint above = 0, bin = 0;
++      for (int b = 255; b >= 0; b--) {
++        const uint hb = atomic_load_explicit(&hist[b], memory_order_relaxed);
++        if (above + hb >= need) { bin = uint(b); break; }
++        above += hb;
++      }
++      shared_u[0] = bin;
++      shared_u[1] = above;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    prefix |= shared_u[0] << shift;
++    pmask |= 255u << shift;
++    need -= shared_u[1];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  // prefix is the TOPK-th key; need of its ties are kept, the lowest-indexed.
++  const int chunk = (nb + NT - 1) / NT;
++  const int i0 = int(tid) * chunk;
++  const int i1 = min(nb, i0 + chunk);
++  uint n_gt = 0, n_eq = 0;
++  for (int i = i0; i < i1; i++) {
++    const uint key = qsa_key(scores[i]);
++    n_gt += key > prefix;
++    n_eq += key == prefix;
++  }
++  // Exclusive scans over threads in index order.
++  const uint gt_in = simd_prefix_exclusive_sum(n_gt);
++  const uint eq_in = simd_prefix_exclusive_sum(n_eq);
++  if (lane == 31) { scan_gt[sg] = gt_in + n_gt; scan_eq[sg] = eq_in + n_eq; }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (sg == 0) {
++    const uint g = lane < NT / 32 ? scan_gt[lane] : 0;
++    const uint q = lane < NT / 32 ? scan_eq[lane] : 0;
++    const uint gs = simd_prefix_exclusive_sum(g);
++    const uint qs = simd_prefix_exclusive_sum(q);
++    if (lane < NT / 32) { scan_gt[lane] = gs; scan_eq[lane] = qs; }
++    if (lane == NT / 32 - 1) shared_u[2] = gs + g;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const uint count_gt = shared_u[2];
++  uint wgt = scan_gt[sg] + gt_in;
++  uint weq = scan_eq[sg] + eq_in;
++  for (int i = i0; i < i1; i++) {
++    const uint key = qsa_key(scores[i]);
++    if (key > prefix) { ck[wgt] = key; ci[wgt] = uint(i); wgt++; }
++    else if (key == prefix) {
++      if (weq < need) { ck[count_gt + weq] = key; ci[count_gt + weq] = uint(i); }
++      weq++;
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  // Bitonic sort: score down, index up (a stable sort of the negated scores).
++  for (uint size = 2; size <= TOPK; size <<= 1) {
++    for (uint stride = size >> 1; stride > 0; stride >>= 1) {
++      for (uint t = tid; t < TOPK / 2; t += NT) {
++        const uint lo = 2 * stride * (t / stride) + (t % stride);
++        const uint hi = lo + stride;
++        const bool up = ((lo & size) == 0);
++        const uint klo = ck[lo], khi = ck[hi], ilo = ci[lo], ihi = ci[hi];
++        const bool lo_first = (klo > khi) || (klo == khi && ilo < ihi);
++        if (lo_first != up) { ck[lo] = khi; ck[hi] = klo; ci[lo] = ihi; ci[hi] = ilo; }
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++  // Positions: the picked blocks, then the query's own partial block.
++  for (int l = int(tid); l < (TOPK + 1) * RATIO; l += NT) {
++    int t;
++    if (l < TOPK * RATIO) {
++      t = int(ci[l / RATIO]) * RATIO + l % RATIO;
++    } else {
++      t = nb * RATIO + (l - TOPK * RATIO);
++    }
++    valid[l] = t <= kv_len - 1;
++    tok[l] = min(t, kv_len - 1);
++  }
++"""
++
++_SELECT_HEADER = r"""
++inline uint qsa_key(float f) {
++  uint u = as_type<uint>(f);
++  if (f == 0.0f) u = 0u;
++  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
++}
++"""
++
++_GATHER_SOURCE = r"""
++  // One simdgroup a picked row of one kv head: D values of keys and values.
++  const uint lane = thread_index_in_simdgroup;
++  const uint l = threadgroup_position_in_grid.x;
++  const uint g = threadgroup_position_in_grid.y;
++  const size_t src = (size_t(g) * T + size_t(tok[l])) * D;
++  const size_t dst = (size_t(g) * L + l) * D;
++  for (uint d = lane; d < D; d += 32) {
++    out_k[dst + d] = keys[src + d];
++    out_v[dst + d] = values[src + d];
++  }
++"""
++
++# MLX's two-pass vector SDPA for a decode row with a bool mask, keys and values at rows tok[i]
++# (mlx/backend/metal/kernels/sdpa_vector.h, sdpa_vector_2pass_1 / _2, mlx 0.32).
++_SDPA_PASS1_SOURCE = r"""
++  // sdpa_vector_2pass_1 for one query row with a bool mask: keys and values at rows tok[i].
++  constexpr int BD = 32;
++  constexpr int qk_per_thread = D / BD;
++  constexpr int v_per_thread = D / BD;
++  const uint simd_lid = thread_index_in_simdgroup;
++  const int kv_head_idx = threadgroup_position_in_grid.x;
++  const int block_idx = threadgroup_position_in_grid.z;
++  const int gqa_factor = threads_per_threadgroup.y;
++  const int q_head_idx = gqa_factor * kv_head_idx + int(thread_position_in_threadgroup.y);
++  const int o_offset = q_head_idx;
++  float q[qk_per_thread];
++  float o[v_per_thread] = {0};
++  const device T* qp = queries + o_offset * D + simd_lid * qk_per_thread;
++  for (int i = 0; i < qk_per_thread; i++) q[i] = static_cast<float>(scale) * qp[i];
++  const size_t head_off = size_t(kv_head_idx) * T_ALLOC * D;
++  float max_score = metal::numeric_limits<float>::lowest();
++  float sum_exp_score = 0;
++  int i = block_idx;
++  for (; i + (TK - 1) * BLOCKS < N; i += BLOCKS * TK) {
++    T k_reg[TK][qk_per_thread];
++    T v_reg[TK][v_per_thread];
++    for (int t = 0; t < TK; t++) {
++      const device T* kp = keys + head_off + size_t(tok[i + t * BLOCKS]) * D + simd_lid * qk_per_thread;
++      for (int j = 0; j < qk_per_thread; j++) k_reg[t][j] = kp[j];
++    }
++    for (int t = 0; t < TK; t++) {
++      const device T* vp = values + head_off + size_t(tok[i + t * BLOCKS]) * D + simd_lid * v_per_thread;
++      for (int j = 0; j < v_per_thread; j++) v_reg[t][j] = vp[j];
++    }
++    for (int t = 0; t < TK; t++) {
++      if (valid[i + t * BLOCKS]) {
++        float score = 0;
++        for (int j = 0; j < qk_per_thread; j++) score += q[j] * static_cast<float>(k_reg[t][j]);
++        score = simd_sum(score);
++        float new_max = max(max_score, score);
++        float factor = fast::exp(max_score - new_max);
++        float exp_score = fast::exp(score - new_max);
++        max_score = new_max;
++        sum_exp_score = sum_exp_score * factor + exp_score;
++        for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * static_cast<float>(v_reg[t][j]);
++      }
++    }
++  }
++  for (; i < N; i += BLOCKS) {
++    if (valid[i]) {
++      const device T* kp = keys + head_off + size_t(tok[i]) * D + simd_lid * qk_per_thread;
++      const device T* vp = values + head_off + size_t(tok[i]) * D + simd_lid * v_per_thread;
++      float score = 0;
++      for (int j = 0; j < qk_per_thread; j++) score += q[j] * kp[j];
++      score = simd_sum(score);
++      float new_max = max(max_score, score);
++      float factor = fast::exp(max_score - new_max);
++      float exp_score = fast::exp(score - new_max);
++      max_score = new_max;
++      sum_exp_score = sum_exp_score * factor + exp_score;
++      for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * vp[j];
++    }
++  }
++  const int po = o_offset * BLOCKS + block_idx;
++  if (simd_lid == 0) { sums[po] = sum_exp_score; maxs[po] = max_score; }
++  for (int k = 0; k < v_per_thread; k++) partials[size_t(po) * D + simd_lid * v_per_thread + k] = static_cast<T>(o[k]);
++"""
++
++_SDPA_PASS2_SOURCE = r"""
++  constexpr int BN = 32;
++  constexpr int BD = 32;
++  constexpr int elem_per_thread = D / BD;
++  const uint simd_gid = simdgroup_index_in_threadgroup;
++  const uint simd_lid = thread_index_in_simdgroup;
++  float o[elem_per_thread] = {0};
++  threadgroup float outputs[BN * BD];
++  const int q_offset = threadgroup_position_in_grid.x;
++  const device T* pp = partials + q_offset * BLOCKS * D + simd_gid * D + simd_lid * elem_per_thread;
++  const device float* sp = sums + q_offset * BLOCKS;
++  const device float* mp = maxs + q_offset * BLOCKS;
++  float sum_exp_score = 0.0;
++  float max_score = metal::numeric_limits<float>::lowest();
++  for (int b = 0; b < BLOCKS / BN; ++b) max_score = max(max_score, mp[simd_lid + BN * b]);
++  max_score = simd_max(max_score);
++  for (int b = 0; b < BLOCKS / BN; ++b) {
++    float factor = fast::exp(mp[simd_lid + BN * b] - max_score);
++    sum_exp_score += factor * sp[simd_lid + BN * b];
++  }
++  sum_exp_score = simd_sum(sum_exp_score);
++  for (int b = 0; b < BLOCKS / BN; ++b) {
++    float factor = fast::exp(mp[simd_gid] - max_score);
++    for (int i = 0; i < elem_per_thread; i++) o[i] += factor * static_cast<float>(pp[i]);
++    mp += BN; sp += BN; pp += BN * D;
++  }
++  for (int i = 0; i < elem_per_thread; i++) {
++    outputs[simd_lid * BD + simd_gid] = o[i];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
++    o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  if (simd_lid == 0) {
++    for (int i = 0; i < elem_per_thread; i++) out[q_offset * D + simd_gid * elem_per_thread + i] = static_cast<T>(o[i]);
++  }
++"""
++
++# MLX's block count for the 2,052 keys of a Qwen4 selection.
++_SDPA_BLOCKS = 128
++# None until the first decode row has compared the in-place attention with MLX's.
++_SDPA_STATE: dict = {"verified": None}
++
++_kernel_cache: dict = {}
++
++
++def _kernels():
++    if "scores" not in _kernel_cache:
++        _kernel_cache["scores"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_qsa_scores", input_names=["q", "values", "params", "scale"],
++            output_names=["scores"], header="#include <metal_simdgroup_matrix>\n", source=_SCORES_SOURCE)
++        _kernel_cache["select"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_qsa_select", input_names=["scores", "params"], output_names=["tok", "valid"],
++            header=_SELECT_HEADER, source=_SELECT_SOURCE)
++        _kernel_cache["gather"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_qsa_gather", input_names=["keys", "values", "tok"],
++            output_names=["out_k", "out_v"], source=_GATHER_SOURCE)
++        _kernel_cache["sdpa1"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_qsa_sdpa1", input_names=["queries", "keys", "values", "tok", "valid", "scale"],
++            output_names=["partials", "sums", "maxs"], source=_SDPA_PASS1_SOURCE)
++        _kernel_cache["sdpa2"] = mx.fast.metal_kernel(
++            name="sglang_qwen4_qsa_sdpa2", input_names=["partials", "sums", "maxs"], output_names=["out"],
++            source=_SDPA_PASS2_SOURCE)
++    return _kernel_cache["scores"], _kernel_cache["select"], _kernel_cache["gather"]
++
++
++def _decode_row(idx, x, cache, positions) -> bool:
++    return (
++        not idx.training and positions is None and cache is not None
++        and x.ndim == 3 and x.shape[0] == 1 and x.shape[1] == 1
++        and getattr(cache, "left_padding", None) is None
++        and isinstance(cache.offset, int)
++    )
++
++
++def _selectable(idx, values, kv_len: int) -> bool:
++    k = idx.block_topk
++    return (
++        values is not None and values.ndim == 4 and values.shape[0] == 1 and values.shape[1] == 1
++        and values.shape[3] == idx.head_dim and values.dtype in (mx.bfloat16, mx.float16)
++        and idx.head_dim % 8 == 0 and 0 < idx.n_heads <= 8
++        and k > 0 and k & (k - 1) == 0 and k <= 2048
++        and idx.token_budget == k * idx.compress_ratio
++        and kv_len // idx.compress_ratio >= k
++    )
++
++
++def select(idx, q32: mx.array, values: mx.array, kv_len: int):
++    """``(tok, valid)`` [1, 1, (block_topk + 1) * ratio] as ``QSAIndexer`` returns them for a decode
++    row past its budget, from the float32 indexer queries [1, heads, 1, D] and the indexer cache."""
++    scores_k, select_k, _ = _kernels()
++    r, d, k = idx.compress_ratio, idx.head_dim, idx.block_topk
++    nb = kv_len // r
++    params = mx.array([nb, kv_len], mx.int32)
++    (scores,) = scores_k(
++        inputs=[q32, values, params, mx.array(math.sqrt(d), mx.float32)],
++        template=[("D", d), ("QH", idx.n_heads), ("RATIO", r)],
++        grid=(((nb + 7) // 8) * 32, 1, 1), threadgroup=(32, 1, 1),
++        output_shapes=[(nb,)], output_dtypes=[mx.float32],
++    )
++    n = (k + 1) * r
++    tok, valid = select_k(
++        inputs=[scores, params],
++        template=[("TOPK", k), ("RATIO", r), ("NT", _SELECT_THREADS)],
++        grid=(_SELECT_THREADS, 1, 1), threadgroup=(_SELECT_THREADS, 1, 1),
++        output_shapes=[(n,), (n,)], output_dtypes=[mx.int32, mx.bool_],
++    )
++    return tok.reshape(1, 1, n), valid.reshape(1, 1, n)
++
++
++def gather(keys: mx.array, values: mx.array, tok: mx.array):
++    """The rows ``tok`` [1, 1, L] of every kv head of the cache buffers [1, kv_heads, T, D]."""
++    _, _, gather_k = _kernels()
++    _, g, t, d = keys.shape
++    n = tok.shape[-1]
++    return gather_k(
++        inputs=[keys, values, tok.reshape(-1)],
++        template=[("T", t), ("D", d), ("L", n)],
++        grid=(n * 32, g, 1), threadgroup=(32, 1, 1),
++        output_shapes=[(1, g, n, d), (1, g, n, d)], output_dtypes=[keys.dtype, keys.dtype],
++    )
++
++
++def indexed_sdpa(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float):
++    """MLX's ``scaled_dot_product_attention(q, keys[rows tok], values[rows tok], mask=valid)`` for one
++    decode row [1, heads, 1, D], reading the rows in place."""
++    _kernels()
++    _, h, _, d = q.shape
++    _, g, t, _ = keys.shape
++    n = tok.shape[-1]
++    blocks = _SDPA_BLOCKS
++    partials, sums, maxs = _kernel_cache["sdpa1"](
++        inputs=[q, keys, values, tok.reshape(-1), valid.reshape(-1), mx.array(scale, mx.float32)],
++        template=[("T", q.dtype), ("D", d), ("TK", 4), ("BLOCKS", blocks), ("N", n), ("T_ALLOC", t)],
++        grid=(g * 32, h // g, blocks), threadgroup=(32, h // g, 1),
++        output_shapes=[(h * blocks, d), (h * blocks,), (h * blocks,)], output_dtypes=[q.dtype, mx.float32, mx.float32],
++    )
++    (out,) = _kernel_cache["sdpa2"](
++        inputs=[partials, sums, maxs], template=[("T", q.dtype), ("D", d), ("BLOCKS", blocks)],
++        grid=(h * 1024, 1, 1), threadgroup=(1024, 1, 1), output_shapes=[(h * d,)], output_dtypes=[q.dtype],
++    )
++    return out.reshape(1, h, 1, d)
++
++
++def _indexer_call(self, x, cache=None, positions=None):
++    if not _decode_row(self, x, cache, positions):
++        return self._sglang_qsa_base_call(x, cache, positions)
++    from mlx_lm.models.qwen4_exp.layers import _rope
++
++    # mlx-lm's forward up to the scores.
++    qk = self.index_qk_proj(x)
++    split = self.n_heads * self.head_dim
++    q = qk[..., :split].reshape(1, 1, self.n_heads, self.head_dim)
++    raw_k = qk[..., split:].reshape(1, 1, self.head_dim)
++    offset = cache.offset
++    raw_k = self._update_cache(raw_k, cache, None, None)
++    kv_len = raw_k.shape[1]
++    if kv_len <= self.token_budget:
++        return None
++    q = self.q_layernorm(q).transpose(0, 2, 1, 3)
++    q = _rope(q, offset, None, self.rope, self.mrope).astype(mx.float32)
++    if not _selectable(self, cache.values, kv_len):
++        return self._sglang_qsa_select_stock(q, cache, kv_len)
++    try:
++        return select(self, q, cache.values, kv_len)
++    except Exception:
++        logger.warning("Qwen4 QSA selection kernels failed; using the stock selection", exc_info=True)
++        type(self)._sglang_qsa_disabled = True
++        return self._sglang_qsa_select_stock(q, cache, kv_len)
++
++
++def _select_stock(self, q, cache, kv_len):
++    """mlx-lm's decode-row selection from the prepared float32 queries (the fallback)."""
++    r = self.compress_ratio
++    n_blocks = kv_len // r
++    block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
++    k = min(self.block_topk, n_blocks)
++    scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
++    scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
++    top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
++    ids = mx.concatenate([top, mx.full((1, 1, 1), n_blocks, top.dtype)], axis=-1)
++    tok = (ids[..., None] * r + mx.arange(r)).reshape(1, 1, -1)
++    valid = tok <= kv_len - 1
++    return mx.minimum(tok, kv_len - 1), valid
++
++
++def _sparse_call(self, q, keys, values, tok, valid):
++    if (
++        q.shape[0] == 1 and q.shape[2] == 1 and tok.dtype == mx.int32 and keys.ndim == 4
++        and keys.shape == values.shape and keys.dtype == values.dtype == q.dtype
++    ):
++        state = _SDPA_STATE["verified"]
++        if (
++            state is not False and "MLX_SDPA_BLOCKS" not in os.environ
++            and q.shape[3] % 32 == 0 and q.shape[3] <= 256 and q.shape[1] % keys.shape[1] == 0
++            and tok.shape[-1] > 1024
++        ):
++            out = indexed_sdpa(q, keys, values, tok, valid, self.scale)
++            if state:
++                return out
++            k, v = gather(keys, values, tok)
++            want = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
++            _SDPA_STATE["verified"] = bool(mx.array_equal(out, want))
++            if not _SDPA_STATE["verified"]:
++                logger.warning("Qwen4 QSA in-place attention differs from MLX's SDPA; gathering instead")
++            return want
++        k, v = gather(keys, values, tok)
++        return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
++    return self._sglang_qsa_base_sparse(q, keys, values, tok, valid)
++
++
++_swapped: dict = {}
++
++
++def _is_qwen4(cls, name: str) -> bool:
++    return any(c.__name__ == name and c.__module__.startswith("mlx_lm.models.qwen4") for c in cls.__mro__)
++
++
++def patch_qwen4_qsa(model) -> int:
++    """Swap Qwen4's sparse-attention indexers and attention modules (mlx-lm ``qwen4_exp``) for the
++    decode kernels. Returns the number of attention layers covered; idempotent."""
++    n = 0
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _swapped.values():
++            n += _is_qwen4(cls, "Attention")
++            continue
++        if _is_qwen4(cls, "QSAIndexer"):
++            if cls not in _swapped:
++                _swapped[cls] = type(f"Kernel{cls.__name__}", (cls,), {
++                    "__call__": lambda self, x, cache=None, positions=None: (
++                        self._sglang_qsa_base_call(x, cache, positions) if type(self)._sglang_qsa_disabled
++                        else _indexer_call(self, x, cache, positions)),
++                    "_sglang_qsa_base_call": cls.__call__,
++                    "_sglang_qsa_select_stock": _select_stock,
++                    "_sglang_qsa_disabled": False,
++                })
++            module.__class__ = _swapped[cls]
++        elif _is_qwen4(cls, "Attention"):
++            if cls not in _swapped:
++                _swapped[cls] = type(f"Kernel{cls.__name__}", (cls,), {
++                    "_sparse_attention": _sparse_call,
++                    "_sglang_qsa_base_sparse": cls._sparse_attention,
++                })
++            module.__class__ = _swapped[cls]
++            n += 1
++    return n
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+index 3537c5aa91..aeb95c3081 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+@@ -45,7 +45,7 @@ import math
+ import mlx.core as mx
+ import mlx.nn as nn
+ 
+-from sglang.srt.hardware_backend.mlx import fused_linears
++from sglang.srt.hardware_backend.mlx import fused_linears, qwen4_hc_kernels
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -177,15 +177,43 @@ def _layer_call(self, h, *, mask, conv_mask, cache, ids, positions=None):
+     return inject_streams(h, self.mlp(x), inject)
+ 
+ 
++def _residual_call_hc(self, hyper: mx.array):
++    # A decode row in qwen4_hc_kernels' two launches; prefill rows as _residual_call.
++    if not self.training:
++        out = qwen4_hc_kernels.hc_read(self, hyper)
++        if out is not None:
++            return out
++    return _residual_call(self, hyper)
++
++
++def _layer_call_hc(self, h, *, mask, conv_mask, cache, ids, positions=None):
++    # _layer_call with the mixer's write folded into the MoE read's norm kernel.
++    if self.ple is not None:
++        h = h + self.ple(h, ids, cache, mask=conv_mask)
++
++    x, inject = self.attn_hyper_connection(h)
++    if self.layer_type == "linear_attention":
++        x = self.linear_attn(x, conv_mask, cache)
++    else:
++        x = self.self_attn(x, mask, cache, positions)
++    fused = qwen4_hc_kernels.hc_read(self.mlp_hyper_connection, h, write=(x, inject))
++    if fused is None:
++        h = inject_streams(h, x, inject)
++        x, inject = self.mlp_hyper_connection(h)
++    else:
++        x, h, inject = fused
++    return inject_streams(h, self.mlp(x), inject)
++
++
+ _fused_classes: dict = {}
+ 
+ 
+ def _fused_class(base: type, call) -> type:
+-    if base not in _fused_classes:
+-        _fused_classes[base] = type(
++    if (base, call) not in _fused_classes:
++        _fused_classes[(base, call)] = type(
+             f"Fused{base.__name__}", (base,), {"__call__": call, "_sglang_stock_call": base.__call__}
+         )
+-    return _fused_classes[base]
++    return _fused_classes[(base, call)]
+ 
+ 
+ def stock_call_sha(cls: type) -> str:
+@@ -204,13 +232,16 @@ def _stock_name(module) -> str:
+     return type(module).__name__
+ 
+ 
+-def patch_qwen4_step(model) -> tuple[int, int]:
++def patch_qwen4_step(model, hc_kernels: bool = False) -> tuple[int, int]:
+     """Swap Qwen4's gated residuals and decoder layers for the kernel versions.
+ 
+     Returns ``(residuals, layers)`` swapped. Idempotent; a model that is not
+     mlx-lm's Qwen4 is left alone, and so are the layers when their stock
+-    forward is not the one restated above.
++    forward is not the one restated above. ``hc_kernels`` runs a decode row's
++    hyper-connection reads in ``qwen4_hc_kernels``' two launches.
+     """
++    residual_call = _residual_call_hc if hc_kernels else _residual_call
++    layer_call = _layer_call_hc if hc_kernels else _layer_call
+     residuals = layers = 0
+     restated: dict = {}
+ 
+@@ -230,19 +261,23 @@ def patch_qwen4_step(model) -> tuple[int, int]:
+     for _, module in model.named_modules():
+         cls = type(module)
+         if cls in _fused_classes.values():
++            # Already swapped: move it to the requested variant of the same stock class.
++            base = cls.__bases__[0]
+             if cls.__name__ == "FusedGatedResidual":
++                module.__class__ = _fused_class(base, residual_call)
+                 residuals += 1
+             else:
++                module.__class__ = _fused_class(base, layer_call)
+                 layers += 1
+             continue
+         if not _is_qwen4(module):
+             continue
+         if cls.__name__ == "GatedResidual" and getattr(module, "use_combine", False):
+             if is_restated(cls):
+-                module.__class__ = _fused_class(cls, _residual_call)
++                module.__class__ = _fused_class(cls, residual_call)
+                 residuals += 1
+         elif cls.__name__ == "DecoderLayer" and is_restated(cls):
+-            module.__class__ = _fused_class(cls, _layer_call)
++            module.__class__ = _fused_class(cls, layer_call)
+             layers += 1
+     return residuals, layers
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+index 6556819a8c..cd99ee9492 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+@@ -20,7 +20,8 @@ interface the runner's lookup decode drives (``commit`` / ``propose``):
+   being the next tokens of the positions before them, so the first proposal
+   does not stall on a long prompt;
+ * ``propose_stream`` drops what the last round fed from the head's own
+-  guesses, feeds every held position with its real next token, and drafts.
++  guesses, feeds every held position with its real next token, and drafts;
++  ``propose_lazy`` does the same without waiting on the GPU (patch 093).
+ 
+ The target then checks the proposals in one forward, so the tokens are the
+ target's own whatever the head proposed.
+@@ -113,27 +114,44 @@ class QwenMtpContext:
+         self.fed = start + taps.shape[1]
+ 
+     def _feed(self, tokens: list[int], hidden: mx.array) -> mx.array:
++        return self._feed_ids(mx.array([tokens], dtype=mx.int32), hidden)
++
++    def _feed_ids(self, ids: mx.array, hidden: mx.array) -> mx.array:
+         draft = self.draft
+-        ids = mx.array([tokens], dtype=mx.int32)
+         embed = draft._input_embed(ids) * draft._input_embed_scale
+-        n = len(tokens)
++        n = ids.shape[1]
+         positions = (mx.arange(n, dtype=mx.int32) + self.position)[None, :]
+         out = draft._forward_hidden(embed, hidden, self.cache, positions)
+         self.position += n
+         return out
+ 
++    def _pick_lazy(self, hidden: mx.array) -> mx.array:
++        """The greedy pick after ``hidden``'s last row, ``[1, 1]`` int32."""
++        return mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).astype(mx.int32)
++
+     def _pick(self, hidden: mx.array) -> int:
+-        return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
++        return int(self._pick_lazy(hidden).item())
+ 
+-    def _feed_held(self, tokens: list[int]) -> None:
+-        """Feed the oldest held positions, ``tokens[j]`` following the j-th."""
++    def _feed_held(self, tokens: list[int], *, sync: bool = True) -> None:
++        """Feed the oldest held positions, ``tokens[j]`` following the j-th; with
++        ``sync`` False the last chunk is left for the caller's evaluation."""
+         hidden = self.held[0] if len(self.held) == 1 else mx.concatenate(self.held, axis=1)
+         count = min(len(tokens), hidden.shape[1])
+         self.held = [hidden[:, count:]] if count < hidden.shape[1] else []
+         for lo in range(0, count, FEED_ROWS):
+             rows = hidden[:, lo : min(lo + FEED_ROWS, count)]
+             self.last_hidden = self._feed(tokens[lo : lo + rows.shape[1]], rows)[:, -1:]
+-            mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++            if sync or lo + FEED_ROWS < count:
++                mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++
++    def _drop_guesses(self) -> None:
++        """Last round's guesses stood in for hidden states the target has since
++        computed: feed those positions again from the real ones."""
++        if self.guessed:
++            for entry in self.cache:
++                entry.trim(self.guessed)
++            self.position -= self.guessed
++            self.guessed = 0
+ 
+     def feed_prompt(self, tokens: list[int], start: int) -> None:
+         """Feed held positions whose next token a prompt chunk (``tokens`` at
+@@ -153,13 +171,7 @@ class QwenMtpContext:
+         position ``fed``; ``stream[i]`` is the token at position ``i``."""
+         if self.position is None or count <= 0 or len(stream) != self.fed + 1:
+             return []
+-        if self.guessed:
+-            # Last round's guesses stood in for hidden states the target has
+-            # since computed: feed those positions again from the real ones.
+-            for entry in self.cache:
+-                entry.trim(self.guessed)
+-            self.position -= self.guessed
+-            self.guessed = 0
++        self._drop_guesses()
+         if self.held:
+             self._feed_held(stream[self.position + 1 :])
+         if self.last_hidden is None:
+@@ -172,5 +184,26 @@ class QwenMtpContext:
+             drafts.append(self._pick(hidden))
+         return drafts
+ 
++    def propose_lazy(self, stream: list[int], count: int) -> mx.array | None:
++        """``propose_stream``'s drafts as a ``[1, count]`` int32 array, handed to
++        the GPU here and read by no one until the verify forward's picks are;
++        None where ``propose_stream`` gives nothing."""
++        if self.position is None or count <= 0 or len(stream) != self.fed + 1:
++            return None
++        self._drop_guesses()
++        if self.held:
++            self._feed_held(stream[self.position + 1 :], sync=False)
++        if self.last_hidden is None:
++            return None
++        hidden = self.last_hidden
++        picks = [self._pick_lazy(hidden)]
++        while len(picks) < count:
++            hidden = self._feed_ids(picks[-1], hidden)
++            self.guessed += 1
++            picks.append(self._pick_lazy(hidden))
++        drafts = mx.concatenate(picks, axis=1) if count > 1 else picks[0]
++        mx.async_eval(drafts)
++        return drafts
++
+     def propose(self, anchor: int, count: int, *, confidence: bool = False):
+         raise NotImplementedError("the head pairs hidden states with tokens: use propose_stream")
+diff --git a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
+index a926087a49..7937081e94 100644
+--- a/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
++++ b/python/sglang/srt/hardware_backend/mlx/scheduler_mixin.py
+@@ -203,10 +203,13 @@ class SchedulerMlxOverlapMixin:
+             # chain breaks, prepare_for_decode() may run SWA maintenance
+             # before the next fresh launch gets a chance to re-stamp it.
+             prev.schedule_batch.forward_iter = batch_copy.forward_iter
++            launch = self.tp_worker.async_chained_decode_mlx(prev.launch.decode)
+             return replace(
+                 prev,
+-                launch=self.tp_worker.async_chained_decode_mlx(prev.launch.decode),
++                launch=launch,
+                 batch_copy=batch_copy,
++                # A chained step can end the chain (a drafter's next step drafts).
++                chain_safe=prev.chain_safe and not launch.decode.no_chain,
+             )
+ 
+         while True:

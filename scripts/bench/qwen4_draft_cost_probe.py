@@ -16,7 +16,7 @@ At each depth, after a prefill, it times:
             proposals stay on the GPU, which starts them while the host builds the
             verify forward; nothing is read back until the verify's picks.
 
-    python scripts/bench/qwen4_draft_cost_probe.py --out <json>   (sglang-100-qwen4 env;
+    python scripts/bench/qwen4_draft_cost_probe.py --out <json>   (sglang-101-qwen4 env;
     MLX_MAX_MB_PER_BUFFER=200 as the preset; no server may be running)
 """
 import argparse

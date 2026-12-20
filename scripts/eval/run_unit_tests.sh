@@ -7,7 +7,7 @@
 # A test passes with exit 0; one that prints a line starting with SKIP (a checkpoint that is not
 # in the Hugging Face cache, an mlx-lm without the model family) counts as skipped. Tests for the
 # Inkling 2 and Qwen4 model families skip in the main env and run in theirs
-# (`conda activate sglang-100-inkling`, `sglang-100-qwen4`).
+# (`conda activate sglang-101-inkling`, `sglang-101-qwen4`).
 #
 #   bash scripts/eval/run_unit_tests.sh              # all
 #   bash scripts/eval/run_unit_tests.sh sandbox swa  # names containing any of these words

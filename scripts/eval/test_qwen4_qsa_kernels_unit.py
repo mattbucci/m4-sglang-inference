@@ -11,7 +11,7 @@ an indexer of 4 heads of 128 with a 2,048-token budget and blocks of 4), no down
   3. Scope: under the budget, several rows, and a cache with left padding take mlx-lm's path;
      the swap is idempotent.
 
-  python scripts/eval/test_qwen4_qsa_kernels_unit.py   (sglang-100-qwen4 env)
+  python scripts/eval/test_qwen4_qsa_kernels_unit.py   (sglang-101-qwen4 env)
 """
 import copy
 import importlib.util
@@ -27,7 +27,7 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.cache import KVCache  # noqa: E402

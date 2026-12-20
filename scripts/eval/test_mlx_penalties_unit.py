@@ -3,7 +3,7 @@
 
 Metal (small arrays), no server, no model.
 
-  1. Rows: penalty_rows + apply_penalties reproduce SGLang's penaltylib
+  1. Rows: penalty_rows + apply_penalties reproduce SGLang's penalties (sampling/penalties.py)
      (BatchedPenalizerOrchestrator with the four penalizers, as CUDA's default
      overlap path applies them) step by step over a token stream, for a batch
      mixing every penalty and none.
@@ -41,8 +41,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (  # noqa: E402
     request_stop_ids,
 )
 from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker  # noqa: E402
-from sglang.srt.sampling import penaltylib  # noqa: E402
-from sglang.srt.sampling.penaltylib.repetition_penalty import apply_scaling_penalties  # noqa: E402
+from sglang.srt.sampling.penalties import _compute_logit_penalties  # noqa: E402
 
 fails, count = [], 0
 
@@ -77,7 +76,7 @@ def same(a, b):
     return err < 1e-5, err
 
 
-print("1. rows against penaltylib")
+print("1. rows against SGLang's penalties")
 V = 48
 reqs = [
     make_req("freq", freq=0.7),
@@ -86,24 +85,33 @@ reqs = [
     make_req("all+min", freq=0.2, pres=0.1, rep=1.5, min_new=3, stop=(5,), eos=(7,)),
     make_req("none"),
 ]
-batch = FakeBatch(reqs)
-orch = penaltylib.BatchedPenalizerOrchestrator(
-    vocab_size=V, batch=batch,
-    penalizers={penaltylib.BatchedFrequencyPenalizer, penaltylib.BatchedMinNewTokensPenalizer,
-                penaltylib.BatchedPresencePenalizer, penaltylib.BatchedRepetitionPenalizer})
 rng = np.random.default_rng(0)
 stream = [[3, 9, 3, 11, 9], [9, 9, 2, 40, 2], [1, 3, 3, 3, 5], [5, 7, 5, 30, 7], [4, 4, 4, 4, 4]]
+
+
+def col(values):
+    return torch.tensor(values, dtype=torch.float32).unsqueeze(1)
+
+
+# One stop-id row per request, padded with the vocab size (the column the reference drops).
+stops = [sorted(request_stop_ids(r)) for r in reqs]
+width = max(1, max(len(x) for x in stops))
+stop_ids = torch.tensor([x + [V] * (width - len(x)) for x in stops], dtype=torch.long)
 for step in range(6):
     logits = rng.normal(0, 3, size=(len(reqs), V)).astype(np.float32)
-    # CUDA's overlap path (its default): accumulated additive penalties, then the
-    # scaling ones. orchestrator.apply walks a set of penalizer classes, so its
-    # order between the two kinds is not fixed across processes.
-    acc = torch.zeros((len(reqs), V), dtype=torch.float32)
-    orch.accumulate_additive_penalties(acc)
+    # CUDA's order: the additive penalties, then the scaling ones.
+    counts = torch.zeros((len(reqs), V), dtype=torch.float32)
+    for i, r in enumerate(reqs):
+        for t in r.output_ids:
+            counts[i, t] += 1
+    acc, scaling = _compute_logit_penalties(
+        counts, torch.tensor([float(len(r.output_ids)) for r in reqs]),
+        col([r.sampling_params.frequency_penalty for r in reqs]),
+        col([r.sampling_params.presence_penalty for r in reqs]),
+        col([r.sampling_params.repetition_penalty for r in reqs]),
+        torch.tensor([float(r.sampling_params.min_new_tokens) for r in reqs]).unsqueeze(1), stop_ids)
     ref = torch.tensor(logits) + acc
-    scaling = orch.accumulate_scaling_penalties()
-    if scaling is not None:
-        apply_scaling_penalties(ref, scaling)
+    ref = torch.where(ref < 0, ref * scaling, ref / scaling)
     adds, scales = [], []
     for r in reqs:
         sp = r.sampling_params
@@ -114,12 +122,11 @@ for step in range(6):
         scales.append(np.ones(V, np.float32) if scale is None else scale)
     got = apply_penalties(mx.array(logits), mx.array(np.stack(adds)), mx.array(np.stack(scales)))
     ok, err = same(np.array(got), ref.numpy())
-    check(f"step {step}: equals penaltylib (output length {step})", ok, err)
+    check(f"step {step}: equals SGLang's penalties (output length {step})", ok, err)
     if step < 5:
         toks = [s[step] for s in stream]
         for r, t in zip(reqs, toks):
             r.output_ids.append(t)
-        orch.cumulate_output_tokens(torch.tensor(toks))
 add, scale = penalty_rows(output_ids=[], vocab_size=V, frequency=0.5, presence=0.5, repetition=2.0,
                           min_new_tokens=0, stop_ids=[])
 check("no output yet: every penalty is inert", add is None and scale is None)
@@ -185,7 +192,7 @@ check("min_new_tokens counts while the output is shorter",
 from sglang.srt.hardware_backend.mlx import scheduler_mixin  # noqa: E402
 
 scheduler_mixin.get_device = lambda: SimpleNamespace(mlx_enable_sampling=True)
-info = SimpleNamespace(has_custom_logit_processor=False)
+info = SimpleNamespace(facts=SimpleNamespace(custom_logit_processor=False))
 chain_safe = scheduler_mixin.SchedulerMlxOverlapMixin._mlx_batch_chain_safe
 check("a batch with a penalized request does not chain",
       not chain_safe(None, SimpleNamespace(sampling_info=info, has_grammar=False, reqs=[make_req("x"), make_req("y", rep=1.1)])))

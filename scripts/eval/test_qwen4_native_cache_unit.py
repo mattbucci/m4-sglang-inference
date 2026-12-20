@@ -75,10 +75,12 @@ TEXT = {
 }
 
 print("1. registry")
-from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY  # noqa: E402
+from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig  # noqa: E402
 
-cfg = _CONFIG_REGISTRY["qwen4_moe"](text_config=dict(TEXT), architectures=["Qwen4MoeForConditionalGeneration"])
-check("qwen4_moe is registered", cfg.model_type == "qwen4_moe")
+# SGLang registers the release's qwen4_moe schema itself and reads it as Qwen4-Exp.
+cfg = Qwen4MoeConfig.from_dict(
+    {"model_type": "qwen4_moe", "text_config": dict(TEXT), "architectures": ["Qwen4MoeForConditionalGeneration"]})
+check("qwen4_moe reads as the Qwen4-Exp schema", cfg.model_type == "qwen4_exp", cfg.model_type)
 check("its nested text config is built, not left a dict",
       type(cfg.text_config).__name__ == "Qwen4ExpTextConfig" and cfg.text_config.num_hidden_layers == 4,
       type(cfg.text_config))

@@ -1,0 +1,2536 @@
+diff --git a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+index 3902754d03..849a011816 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
++++ b/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
+@@ -46,6 +46,12 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
+     page_size=64 needs page-aligned full-KV allocation (slots are full_slot // ratio),
+     which in turn needs the mamba extra-buffer strategy or --disable-radix-cache.
+     """
++    # The MLX backend serves Qwen4 from mlx-lm's own caches (native cache mode): none of
++    # the paged-KV, KV-dtype or attention-backend choices below apply there.
++    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++    if use_mlx():
++        return {}
+     cfg = resolving_view(server_args)
+     if (
+         cfg.disaggregation_mode != "null"
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index a248ebab31..da28e7f5d5 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -3102,6 +3102,9 @@ multimodal_model_archs = [
+     "Qwen3_5ForConditionalGeneration",
+     "Qwen3_5MoeForConditionalGeneration",
+     "Qwen4ExpForConditionalGeneration",
++    "Qwen4MoeForConditionalGeneration",
++    "Inkling2ForConditionalGeneration",
++    "Inkling2LoopForConditionalGeneration",
+     "InternS2PreviewForConditionalGeneration",
+     "InternS2MobiusForConditionalGeneration",
+     "Qwen3ASRForConditionalGeneration",
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0047a3dd18..6225b60640 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1391,6 +1391,9 @@ class Envs:
+     # One-launch router logits and expert combine for Flint's MoE block
+     # (moe/fused_flint_block.py), bit-equal to the stock ops.
+     SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
++    # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
++    # float32 with one rounding, not bit-identical to mlx-lm's chain.
++    SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
+     # Submit a decode step to the GPU in this many parts (decode_submit.py):
+     # the GPU runs the front of a step while the host builds the rest.
+     SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 221e7e7929..5c0ac89d82 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -73,6 +73,23 @@ GEMMA4_MOE_STEP_MS = {
+ GEMMA4_MOE_RUN_RATES = (0.80, 0.72)
+ 
+ 
++# Qwen4-35B-A3B with its MTP head (patch 081), qwen4 preset with the step folds and
++# the 200 MB command buffer of patch 086: ms per step by verify rows, proposals
++# excluded (2.5 ms each with the head's feed). Row 1 is the plain step; rows 2 to 4
++# are decode time over forwards on the six-prompt mix at one, two and three fixed
++# drafts (benchmarks/perf/2026-12-15/qwen4-step/mix_k.txt). The folds took 5 ms off
++# the plain step and 6.5 off a drafting forward, so a draft has to be right more
++# often than before to pay. At 8K the plain step is measured and the rows take the
++# 1K increments.
++QWEN4_STEP_MS = {
++    1024: {1: 13.7, 2: 19.0, 3: 22.6, 4: 26.3},
++    8192: {1: 15.1, 2: 20.4, 3: 24.0, 4: 27.7},
++}
++QWEN4_DRAFT_MS_PER_TOKEN = 2.5
++# Greedy acceptance by position, the probe's prose and code averaged.
++QWEN4_RUN_RATES = (0.85, 0.53, 0.18)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -238,3 +255,11 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+         prior=conditional_rates(GEMMA4_MOE_RUN_RATES),
+         probe_every=8,
+     )
++
++
++def qwen4_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(QWEN4_STEP_MS, QWEN4_DRAFT_MS_PER_TOKEN),
++        prior=conditional_rates(QWEN4_RUN_RATES),
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+index f7f39504da..f44a9c4a81 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+@@ -101,6 +101,12 @@ class ThinkingEntry:
+     def __getitem__(self, idx):
+         return (self._kv, self._state)[idx]
+ 
++    @property
++    def caches(self) -> tuple:
++        """Both members, as an mlx-lm CacheList exposes its caches (the prefix
++        cache's snapshot walks them)."""
++        return (self._kv, self._state)
++
+     @property
+     def slots(self) -> list:
+         return self._state.cache
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py b/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py
+new file mode 100644
+index 0000000000..291a83d471
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_vision.py
+@@ -0,0 +1,171 @@
++"""Image prompts for mlx-lm's Inkling 2 in native cache mode (patch 085).
++
++Inkling 2 gives an image one token per 40 x 40 pixel block (``native_patch_size`` 20
++times ``adapter_merge_size`` 2): its vision tower turns a (3, H, W) image padded to
++whole blocks into one row per block, and the model splices the rows into the token
++embeddings at the image-token positions (``Model.embed_inputs``). There are no image
++positions beyond that, so a chunk needs only its slice of the rows.
++
++The runner forwards a prompt in chunks, some served by the native prefix cache, so the
++image is bound to the request's cache list as on Qwen4 (``qwen4_vision``): the text
++model's ``__call__`` reads the binding and embeds each chunk itself.
++
++``multimodal/processors/inkling2_mlx.py`` hands over one float32 row per block, the block's
++(40, 40, 3) pixels flattened, with the grid as ``image_grid_thw`` rows (1, rows, cols):
++rows of every image concatenate along axis 0 whatever the image sizes. ``block_image``
++puts an image's rows back into the (3, H, W) array the tower takes.
++
++The native prefix cache keys entries by token ids, and every image of a size has the
++same image-token ids; ``prefix_key`` replaces each image's ids with a value derived
++from its pixels, so a cached prefix holding an image matches only that image.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import logging
++from typing import Any
++
++import mlx.core as mx
++import numpy as np
++
++logger = logging.getLogger(__name__)
++
++
++def supports(model: Any) -> bool:
++    """An mlx-lm inkling2 model built with its vision tower."""
++    inner = getattr(model, "model", None)
++    return (
++        type(model).__module__.startswith("mlx_lm.models.inkling2")
++        and inner is not None
++        and "vision_tower" in inner
++        and getattr(model.args, "image_token_id", None) is not None
++    )
++
++
++def block_image(blocks: mx.array, rows: int, cols: int, block: int) -> mx.array:
++    """One image's block rows ([rows * cols, block * block * 3], raster order, each
++    row a (block, block, 3) block) as the (3, rows * block, cols * block) image."""
++    x = blocks.reshape(rows, cols, block, block, 3).transpose(0, 2, 1, 3, 4)
++    return x.reshape(rows * block, cols * block, 3).transpose(2, 0, 1)
++
++
++def _image_grids(grid_thw: Any) -> list[tuple[int, int]]:
++    grids = np.asarray(grid_thw, dtype=np.int64).reshape(-1, 3)
++    for t, _, _ in grids:
++        if int(t) != 1:
++            raise ValueError("Inkling 2 on MLX takes images; video frames are not supported.")
++    return [(int(r), int(c)) for _, r, c in grids]
++
++
++class ImagePrompt:
++    """One prompt's images: the image-token positions and each image's pixels, span
++    and prefix-cache key."""
++
++    def __init__(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any,
++                 token_id: int, block: int):
++        grids = _image_grids(grid_thw)
++        arr = np.asarray(ids, dtype=np.int64)
++        self.length = arr.size
++        self.positions = np.flatnonzero(arr == token_id)
++        counts = [r * c for r, c in grids]
++        if sum(counts) != self.positions.size or sum(counts) != pixel_values.shape[0]:
++            raise ValueError(
++                f"The prompt has {self.positions.size} image tokens and "
++                f"{pixel_values.shape[0]} pixel blocks for images of {sum(counts)}."
++            )
++        self.images, self.spans, self.keys, self.counts = [], [], [], counts
++        row = 0
++        for (r, c), n in zip(grids, counts):
++            blocks = pixel_values[row : row + n]
++            self.images.append(block_image(blocks, r, c, block))
++            self.spans.append((int(self.positions[row]), int(self.positions[row + n - 1]) + 1))
++            digest = hashlib.sha1(
++                np.asarray(blocks.astype(mx.float32)).tobytes() + bytes(f"{r}x{c}", "ascii")
++            ).digest()
++            self.keys.append(-1 - int.from_bytes(digest[:4], "little") % (1 << 30))
++            row += n
++        self.rows: mx.array | None = None
++        self.row_base = 0
++
++    def prefix_key(self, ids: list[int]) -> list[int]:
++        """``ids`` with each image's token ids replaced by that image's key."""
++        key = list(ids)
++        for (lo, hi), k in zip(self.spans, self.keys):
++            key[lo:hi] = [k] * (hi - lo)
++        return key
++
++    def embed_from(self, tower: Any, start: int) -> None:
++        """Run the tower on the images whose tokens reach past ``start`` (the prefix
++        cache serves the tokens before it)."""
++        first = next((i for i, (_, hi) in enumerate(self.spans) if hi > start), None)
++        if first is None:
++            self.rows, self.row_base = None, self.positions.size
++            return
++        self.row_base = sum(self.counts[:first])
++        self.rows = mx.concatenate([tower(image) for image in self.images[first:]])
++        mx.eval(self.rows)
++
++
++class Inkling2Vision:
++    """Binds image prompts to cache lists and embeds each chunk for the text model."""
++
++    def __init__(self, model: Any):
++        self._text = model.model.language_model
++        self._tower = model.model.vision_tower
++        self._token_id = int(model.args.image_token_id)
++        vision = model.args.vision
++        self._block = int(vision.native_patch_size) * int(vision.adapter_merge_size)
++        self._bound: dict[int, ImagePrompt] = {}
++        text_cls = type(self._text)
++        owner = self
++
++        class _ImageText(text_cls):
++            def __call__(self, inputs, cache=None, input_embeddings=None):
++                if input_embeddings is None and cache is not None:
++                    input_embeddings = owner._chunk_embeddings(inputs, cache)
++                return super().__call__(inputs, cache, input_embeddings)
++
++        _ImageText.__name__ = text_cls.__name__
++        self._text.__class__ = _ImageText
++
++    def prepare(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any) -> ImagePrompt:
++        if grid_thw is None:
++            raise ValueError("an Inkling 2 image request carries no image_grid_thw")
++        return ImagePrompt(
++            ids=ids, pixel_values=pixel_values, grid_thw=grid_thw,
++            token_id=self._token_id, block=self._block,
++        )
++
++    def bind(self, cache: list[Any], prompt: ImagePrompt | None, *, start: int = 0) -> None:
++        """Bind ``prompt`` to ``cache`` (None clears it: every request that takes a
++        cache list rebinds it, so a reused list never carries an old image)."""
++        self._bound.pop(id(cache), None)
++        if prompt is None:
++            return
++        prompt.embed_from(self._tower, start)
++        self._bound[id(cache)] = prompt
++
++    def unbind(self, cache: list[Any] | None) -> None:
++        if cache is not None:
++            self._bound.pop(id(cache), None)
++
++    def _chunk_embeddings(self, ids: mx.array, cache: list[Any]) -> mx.array | None:
++        prompt = self._bound.get(id(cache))
++        if prompt is None:
++            return None
++        start = int(cache[0][0].offset)
++        n = ids.shape[1]
++        if start >= prompt.length or start + n > prompt.length:
++            # Decode, or a row past the prompt: plain token embeddings from here on.
++            self._bound.pop(id(cache), None)
++            return None
++        i0, i1 = np.searchsorted(prompt.positions, [start, start + n])
++        if i1 == i0:
++            return None
++        if prompt.rows is None or i0 < prompt.row_base:
++            raise RuntimeError("image rows for a chunk the tower did not run on")
++        from mlx_lm.layers.common import splice
++
++        rows = prompt.rows[i0 - prompt.row_base : i1 - prompt.row_base]
++        return splice(self._text.embed(ids), ids, rows=rows, token_id=self._token_id)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index fed797a786..2587e383bd 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -31,7 +31,7 @@ import os
+ import time
+ from dataclasses import dataclass
+ from types import MappingProxyType
+-from typing import Any, Mapping
++from typing import Any, Mapping, Sequence
+ 
+ import mlx.core as mx
+ import numpy as np
+@@ -82,12 +82,16 @@ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+ from sglang.srt.hardware_backend.mlx import sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
++from sglang.srt.hardware_backend.mlx import inkling2_vision, qwen4_loop, qwen4_vision
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import GRID as PREFIX_GRID
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import TAIL as PREFIX_TAIL
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import (
+     NativePrefixCache,
+     PrefixEntry,
++    native_token_counter,
++    restore_cache,
++    snapshot_cache,
+ )
+ from sglang.srt.hardware_backend.mlx.native_prefix_cache import grid_due as prefix_grid_due
+ from sglang.srt.hardware_backend.mlx.sampling import (
+@@ -99,6 +103,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     all_greedy,
+     apply_penalties,
+     compute_logprobs,
++    draft_penalty_rows,
+     lazy_logprob_arrays,
+     sample_tokens,
+     sanitize_logits,
+@@ -294,6 +299,11 @@ class MlxModelRunner:
+     # Native cache mode's prefix cache (see _native_prefill_start).
+     _native_prefix_on = False
+     _native_prefixes = None
++    # Patch 080: Qwen4 image prompts (qwen4_vision.Qwen4Vision); patch 085: Inkling 2's
++    # (inkling2_vision.Inkling2Vision); else None.
++    _qwen4_vision = None
++    # Patch 081: Qwen4's drafting-forward rollback (qwen4_draft_rollback), else None.
++    _qwen4_rollback = None
+     # Decode routing (set in __init__); defaults keep upstream's batched-attention path.
+     _attention_wrapper_batchable = True
+     _mrope_batched_decode = False
+@@ -477,14 +487,10 @@ class MlxModelRunner:
+         submit_parts = envs.SGLANG_MLX_DECODE_SUBMIT_PARTS.get()
+         if submit_parts > 1:
+             # Native cache mode lays out cache entries, not layers: the
+-            # language model's own layer list is the one to mark.
++            # language model's own layer list is the one to mark (Inkling 2
++            # nests it under language_model, Qwen4 is a plain mlx-lm model).
+             submit_layers = (
+-                getattr(
+-                    getattr(getattr(self.model, "model", None), "language_model", None),
+-                    "layers",
+-                    None,
+-                )
+-                or ()
++                self._native_layer_list()
+                 if self._native_cache_only
+                 else self._cache_layout.layers
+             )
+@@ -503,6 +509,18 @@ class MlxModelRunner:
+         if self._native_cache_only:
+             # Every chunk runs the model's own forward: no headless trunk.
+             self._trunk = None
++        # Patch 080: Qwen4's images in native cache mode (the trunk reads them per chunk).
++        self._qwen4_vision = (
++            qwen4_vision.Qwen4Vision(self.model)
++            if self._native_cache_only and qwen4_vision.supports(self.model)
++            else None
++        )
++        if self._qwen4_vision is not None:
++            logger.info("MLX Qwen4 vision enabled: image prompts in native cache mode")
++        elif self._native_cache_only and inkling2_vision.supports(self.model):
++            # Patch 085: Inkling 2's images take the same hooks (prepare / bind / unbind).
++            self._qwen4_vision = inkling2_vision.Inkling2Vision(self.model)
++            logger.info("MLX Inkling 2 vision enabled: image prompts in native cache mode")
+ 
+         # The batched-decode attention wrapper applies RoPE via
+         # ``inner.rope(offset=...)``. mlx_vlm attention uses ``rotary_emb``
+@@ -637,19 +655,45 @@ class MlxModelRunner:
+         """No layer exposes an attention module the contract recognises, but the
+         model builds its own cache list (Inkling 2: a looped core visits layers
+         6..17 three times, one KV + short-conv cache per visit). Such a model runs
+-        on its own mlx-lm caches, one request at a time, without the radix cache."""
++        on its own mlx-lm caches, one request at a time, without the radix cache.
++        So does a model whose attention layers keep a grouped cache (Qwen4's QSA:
++        the attention KV plus the indexer's block keys), which the pool cannot hold."""
+         try:
+-            find_attention_layers(self.model)
++            _, attn_attrs = find_attention_layers(self.model)
+         except ValueError:
+             if not hasattr(self.model, "make_cache"):
+                 raise
+-            if not self.disable_radix_cache:
+-                raise ValueError(
+-                    f"{type(self.model).__name__} runs on its own mlx-lm caches "
+-                    "only; launch it with --disable-radix-cache."
+-                ) from None
+-            return True
+-        return False
++        else:
++            if not self._attention_cache_grouped(attn_attrs):
++                return False
++        if not self.disable_radix_cache:
++            raise ValueError(
++                f"{type(self.model).__name__} runs on its own mlx-lm caches "
++                "only; launch it with --disable-radix-cache."
++            )
++        return True
++
++    def _native_layer_list(self) -> Sequence[Any]:
++        """The decoder layers of a model on its own caches."""
++        inner = getattr(self.model, "model", None)
++        language_model = getattr(inner, "language_model", None)
++        if language_model is not None:
++            return getattr(language_model, "layers", None) or ()
++        return getattr(inner, "layers", None) or ()
++
++    def _attention_cache_grouped(self, attn_attrs: list[str | None]) -> bool:
++        """An attention layer's own cache entry is an mlx-lm CacheList."""
++        if not hasattr(self.model, "make_cache"):
++            return False
++        cache = self.model.make_cache()
++        if len(cache) < len(attn_attrs):
++            return False
++        # A looped Qwen4 (patch 082) appends its extra passes' entries after the layers'.
++        cache = cache[: len(attn_attrs)]
++        return any(
++            attr is not None and type(entry).__name__ == "CacheList"
++            for attr, entry in zip(attn_attrs, cache)
++        )
+ 
+     def _maybe_patch_inkling2_loopcd(self) -> None:
+         """LoopCD (arXiv:2610.02185) for a looped Inkling 2, off by default.
+@@ -866,12 +910,7 @@ class MlxModelRunner:
+ 
+     def _first_attention_cache(self, cache: list[Any]) -> Any:
+         if self._native_cache_only:
+-            # The first entry may group caches (mlx-lm CacheList); its first
+-            # member counts the request's tokens.
+-            first = cache[0]
+-            while not hasattr(first, "offset"):
+-                first = first[0]
+-            return first
++            return native_token_counter(cache)
+         return cache[self._cache_layout.first_attention_layer_index]
+ 
+     def _get_auxiliary_state_pool_index(self, req_pool_idx: int) -> Any | None:
+@@ -1263,6 +1302,13 @@ class MlxModelRunner:
+                     f"{bytes_after / 1024**3:.2f} GB ({pct_reduction:.1f}% reduction)"
+                 )
+ 
++        # Patch 082: a looped Qwen4 (SGLANG_MLX_QWEN4_LOOP = a loop adapter directory).
++        loop_dir = os.environ.get("SGLANG_MLX_QWEN4_LOOP")
++        if loop_dir and qwen4_loop.supports(self.model):
++            qwen4_loop.install(self.model, qwen4_loop.Qwen4LoopAdapter.load(loop_dir))
++        elif loop_dir:
++            logger.warning("SGLANG_MLX_QWEN4_LOOP ignored: %s is not a Qwen4 model", type(self.model).__name__)
++
+         # Force-evaluate weights so mx.get_active_memory() reflects
+         # actual usage before attention KV pool sizing.
+         mx.eval(self.model.parameters())
+@@ -1332,6 +1378,13 @@ class MlxModelRunner:
+             )
+ 
+             n_patched = patch_fused_decode_linears(self.model)
++            # mlx-lm's Qwen4 has no fold of its own to hook behind: its sets are
++            # grouped member by member (qwen4_step.py).
++            from sglang.srt.hardware_backend.mlx.qwen4_step import (
++                patch_qwen4_linear_groups,
++            )
++
++            n_patched += patch_qwen4_linear_groups(self.model)
+             logger.info(
+                 f"MLX grouped decode linears enabled: hooked {n_patched} modules"
+             )
+@@ -1346,6 +1399,17 @@ class MlxModelRunner:
+             n_patched = patch_flint_moe_blocks(self.model)
+             logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
+ 
++        # Optional: Qwen4's hyper-connection arithmetic in three kernels
++        # (SGLANG_MLX_FUSE_QWEN4_STEP=1, qwen4_step.py).
++        if envs.SGLANG_MLX_FUSE_QWEN4_STEP.get():
++            from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
++
++            residuals, layers = patch_qwen4_step(self.model)
++            logger.info(
++                f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
++                f"and {layers} decoder layers"
++            )
++
+     def _attention_module_for_layer(self, layer_idx: int) -> Any:
+         attn = getattr(
+             self._cache_layout.layers[layer_idx],
+@@ -1942,7 +2006,14 @@ class MlxModelRunner:
+             if req is not None:
+                 self._lookup_limits[req_id] = request_limits(req)
+ 
+-        if self._native_prefix_on and not model_kwargs:
++        image = None
++        if self._native_prefix_on and model_kwargs and self._qwen4_vision is not None:
++            image = self._qwen4_vision.prepare(
++                ids=list(req.origin_input_ids) if req is not None else list(full_token_ids),
++                pixel_values=pixel_values,
++                grid_thw=mm_kwargs.get("image_grid_thw"),
++            )
++        if self._native_prefix_on and (not model_kwargs or image is not None):
+             return self._native_prefill_start(
+                 req_id=req_id,
+                 new_token_ids=new_token_ids,
+@@ -1953,6 +2024,7 @@ class MlxModelRunner:
+                 needs_logits=needs_logits,
+                 logit_edit_row=logit_edit_row,
+                 logprob_spec=logprob_spec,
++                image=image,
+             )
+         if self.disable_radix_cache:
+             cache = self._acquire_cache(required_len)
+@@ -3021,6 +3093,11 @@ class MlxModelRunner:
+         if is_qwen_mtp(draft_dir):
+             self._load_qwen_mtp(draft_dir)
+             return
++        from sglang.srt.hardware_backend.mlx.qwen4_mtp_draft import is_qwen4_mtp
++
++        if is_qwen4_mtp(draft_dir):
++            self._load_qwen4_mtp(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+@@ -3218,6 +3295,49 @@ class MlxModelRunner:
+             "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
+         )
+ 
++    def _load_qwen4_mtp(self, draft_dir: str) -> None:
++        """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
++        target's streams before its final mixer; wrong drafts are cut back at the
++        last kept row (qwen4_draft_rollback.py)."""
++        from sglang.srt.hardware_backend.mlx.qwen4_draft_rollback import (
++            MixerCapture,
++            Qwen4StateCapture,
++        )
++        from sglang.srt.hardware_backend.mlx.qwen4_mtp_draft import _context_cls, load_qwen4_mtp
++
++        if not self._native_cache_only or not type(self.model).__module__.startswith(
++            "mlx_lm.models.qwen4_exp"
++        ):
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Qwen4 MTP head) needs the qwen4 preset; ignored")
++            return
++        if getattr(self.model, "loop_adapter", None) is not None:
++            # The head reads unlooped streams, and its rollback records each layer once per forward.
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Qwen4 MTP head) ignored: the model is looped (patch 082)")
++            return
++        bits = int(os.environ.get("SGLANG_MLX_MTP_BITS", "8")) or None
++        self._dspark = load_qwen4_mtp(draft_dir, self.model, quantize_bits=bits)
++        self._dspark_context_cls = _context_cls()
++        self._dspark_capture = MixerCapture(self.model)
++        self._qwen4_rollback = Qwen4StateCapture(self.model)
++        self._gdn_capture = self._qwen4_rollback
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Qwen4 MTP head enabled: %s, %d drafts per step, %s-bit head, wrong "
++            "drafts cut at the last kept row",
++            draft_dir,
++            self._dspark_drafts,
++            bits or 16,
++        )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import qwen4_policy
++
++            self._dspark_policy = qwen4_policy(self._dspark_drafts)
++            logger.info(
++                "MLX Qwen4 MTP adaptive draft count: 0 to %d per step (Qwen4 step costs)",
++                self._dspark_drafts,
++            )
++
+     def _mtp_shared_kv(self, req_id: str) -> dict | None:
+         """The request's keys and values for the assistant draft, by layer type."""
+         cache = self._req_caches.get(req_id)
+@@ -3315,23 +3435,8 @@ class MlxModelRunner:
+         kind: str = PREFIX_TAIL,
+         supersedes: PrefixEntry | None = None,
+     ) -> None:
+-        """Keep the request's cache list as a prefix cache entry.
+-
+-        A full-attention cache only ever writes past its offset, so its arrays are
+-        held as they are. A rotating window and the conv states are rewritten in
+-        place by later decode steps, so the window is copied (a derived array keeps
+-        the value it was built from).
+-        """
+-        saved = []
+-        for entry in cache:
+-            kv, conv = entry[0], entry[1]
+-            if kv.keys is None:
+-                kv_state = (None, None, kv.offset, getattr(kv, "_idx", None), False)
+-            elif hasattr(kv, "_idx"):
+-                kv_state = (mx.array(kv.keys), mx.array(kv.values), kv.offset, kv._idx, True)
+-            else:
+-                kv_state = (kv.keys, kv.values, kv.offset, None, False)
+-            saved.append((kv_state, list(conv.cache)))
++        """Keep the request's cache list as a prefix cache entry (snapshot_cache)."""
++        saved = [snapshot_cache(entry) for entry in cache]
+         ctx = self._dspark_ctx.get(req_id) if self._dspark is not None else None
+         if self._native_prefixes is None:
+             self._native_prefixes = self._new_native_prefix_cache()
+@@ -3349,17 +3454,8 @@ class MlxModelRunner:
+         """A fresh cache list holding an entry's state (the newest entry by default)."""
+         prefix = prefix or self._native_prefixes.newest()
+         cache = self._new_native_cache()
+-        for entry, (kv_state, conv_state) in zip(cache, prefix.saved):
+-            kv, conv = entry[0], entry[1]
+-            keys, values, offset, idx, rotating = kv_state
+-            if rotating:
+-                # The restored request rewrites its window in place: give it its own copy.
+-                kv.keys, kv.values, kv._idx = mx.array(keys), mx.array(values), idx
+-            elif keys is not None:
+-                kv.keys, kv.values = keys, values
+-            kv.offset = offset
+-            for i, state in enumerate(conv_state):
+-                conv.cache[i] = state
++        for entry, state in zip(cache, prefix.saved, strict=True):
++            restore_cache(entry, state)
+         return cache
+ 
+     def _native_prefill_start(
+@@ -3374,14 +3470,18 @@ class MlxModelRunner:
+         needs_logits: bool,
+         logit_edit_row: mx.array | None,
+         logprob_spec: MlxLogprobSpec | None,
++        image: qwen4_vision.ImagePrompt | None = None,
+     ) -> MlxPendingPrefill:
+         """First prompt chunk in native cache mode, from the prefix cache when the
+         prompt starts with its tokens. ``full_token_ids`` is the tokens filled so
+-        far (this chunk); ``prompt_ids`` the whole prompt."""
+-        full = list(prompt_ids)
++        far (this chunk); ``prompt_ids`` the whole prompt. With ``image`` the prefix
++        cache key carries each image's own ids (``ImagePrompt.prefix_key``)."""
++        full = image.prefix_key(prompt_ids) if image is not None else list(prompt_ids)
+         prefix = self._native_prefixes.lookup(full)
+         hit = len(prefix.tokens) if prefix is not None else 0
+         cache = self._native_restore_prefix(prefix) if hit else self._acquire_cache(required_len)
++        if self._qwen4_vision is not None:
++            self._qwen4_vision.bind(cache, image, start=hit)
+         # "grid": the deepest position this request has a checkpoint at.
+         self._native_req[req_id] = {
+             "hit": hit, "pos": 0, "full": full, "prefix": prefix, "grid": hit,
+@@ -3549,6 +3649,9 @@ class MlxModelRunner:
+ 
+     def _lookup_set_offset(self, *, cache: list[Any], offset: int) -> None:
+         """Shorten the attention caches; rows past the offset are overwritten."""
++        if self._qwen4_rollback is not None:
++            self._qwen4_rollback.set_offset(cache, offset)
++            return
+         for layer_idx in self._cache_layout.attention_layer_indices:
+             entry = cache[layer_idx]
+             if type(entry) is WindowedAttentionKVCache:
+@@ -3562,6 +3665,9 @@ class MlxModelRunner:
+     ) -> None:
+         """Put a hybrid's caches back to where a drafting forward started."""
+         offset, views = mark
++        if self._qwen4_rollback is not None:
++            self._qwen4_rollback.restore(cache, views)
++            return
+         if self._native_cache_only:
+             self._native_restore(cache, views)
+             return
+@@ -3589,16 +3695,46 @@ class MlxModelRunner:
+         with verify_rows():
+             return self._extract_logits(self.model(input_ids, cache=cache))
+ 
++    def _lookup_penalty_ok(self, req_id: str) -> bool:
++        """Lookup decode may run: no penalty rows, or rows with a draft spec."""
++        row = self._req_penalties.get(req_id)
++        return row is None or (len(row) > 2 and row[2] is not None)
++
+     def _lookup_select(
+-        self, *, req_id: str, rows: mx.array, position: int
++        self,
++        *,
++        req_id: str,
++        rows: mx.array,
++        position: int,
++        drafts: Sequence[int] = (),
+     ) -> mx.array:
+         """One token per row, by the request's own selection rule.
+ 
+         Row i is the distribution after ``position + i`` tokens. A sampled
+         request draws every row on its own noise (a seeded one on the noise
+         the ordinary loop has at that position), so the draw of a row whose
+-        draft prefix was kept is a draw of the ordinary loop.
++        draft prefix was kept is a draw of the ordinary loop. A penalized
++        request's row i also counts the first i drafts as output, as the
++        ordinary loop's rows would once it emitted them.
+         """
++        penalty = self._req_penalties.get(req_id)
++        if penalty is not None:
++            # _lookup_penalty_ok let this request in, so the rows carry a spec.
++            for part in (penalty[0], penalty[1]):
++                if part is not None and part.shape[-1] != rows.shape[-1]:
++                    raise RuntimeError(
++                        "Penalty rows do not match the model's vocabulary: "
++                        f"{part.shape[-1]} vs lm_head width {rows.shape[-1]}"
++                    )
++            add, scale = draft_penalty_rows(
++                add=penalty[0],
++                scale=penalty[1],
++                spec=penalty[2],
++                drafts=drafts,
++                rows=rows.shape[0],
++                vocab_size=rows.shape[-1],
++            )
++            rows = apply_penalties(rows.astype(mx.float32), add, scale)
+         params = self._req_sampling[req_id] if self._enable_sampling else None
+         if params is None or params.is_greedy:
+             return mx.argmax(rows, axis=-1)
+@@ -3622,8 +3758,9 @@ class MlxModelRunner:
+         no pending, and the request's stream when the ordinary one-row
+         forward that follows belongs to a lookup request.
+ 
+-        A step of several requests, or one with logit edits, logprobs or a
+-        logits hook, ends lookup decode for its requests.
++        A step of several requests, or one with logit edits, logprobs, a
++        logits hook or a min_new_tokens ban in force, ends lookup decode for
++        its requests.
+         """
+         if len(req_ids) != 1 or not plain_logits:
+             # Sharing a step pauses lookup decode (DSpark keeps its context fed,
+@@ -3680,7 +3817,9 @@ class MlxModelRunner:
+             and self._dspark is not None
+             and self._dspark_capture.records_windows
+         )
+-        if drafts and self._native_cache_only and not native_trim:
++        if drafts and self._qwen4_rollback is not None:
++            state.mark = (consumed, self._qwen4_rollback.mark(cache))
++        elif drafts and self._native_cache_only and not native_trim:
+             # Every native entry may hold rows a wrong draft wrote.
+             state.mark = (consumed, self._native_mark(cache))
+         elif drafts and self._has_snapshot_state and not self._lookup_trims_windows:
+@@ -3705,7 +3844,7 @@ class MlxModelRunner:
+         base = len(inputs) - 1
+         state.replay_row_ct += base
+         lazy_rows = self._lookup_select(
+-            req_id=rid, rows=logits[0, base:, :], position=consumed + base
++            req_id=rid, rows=logits[0, base:, :], position=consumed + base, drafts=drafts
+         )
+         return (
+             MlxPendingDecode(
+@@ -3873,7 +4012,7 @@ class MlxModelRunner:
+                 plain_logits=edit_rows is None
+                 and logprob_spec is None
+                 and logits_hook is None
+-                and not any(rid in self._req_penalties for rid in req_ids),
++                and all(self._lookup_penalty_ok(rid) for rid in req_ids),
+             )
+             if pending is not None:
+                 return pending
+@@ -4048,6 +4187,8 @@ class MlxModelRunner:
+             self._req_penalties.pop(req_id)
+         if self._native_prefix_on:
+             self._native_req.pop(req_id, None)
++        if self._qwen4_vision is not None:
++            self._qwen4_vision.unbind(self._req_caches.get(req_id))
+         if self._lookup_rows:
+             self._lookup_forget(req_id)
+         if self.is_vlm:
+diff --git a/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py b/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
+index 5a9cb601fe..d162144243 100644
+--- a/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
++++ b/python/sglang/srt/hardware_backend/mlx/moe/fused_router.py
+@@ -21,9 +21,10 @@ over the routed experts and, for blocks with a shared expert, the
+ 
+ Neither kernel is bit-identical to the stock chain, which rounds to the model
+ dtype after every primitive; both are closer to the float32 result. The swap
+-is opt-in (``SGLANG_MLX_FUSE_MOE_ROUTER=1``) and covers the two block shapes
+-that share this router: mlx-vlm ``Qwen3_5MoeSparseMoeBlock`` (shared expert)
+-and mlx-lm ``Qwen3MoeSparseMoeBlock``. Anything else is left alone.
++is opt-in (``SGLANG_MLX_FUSE_MOE_ROUTER=1``) and covers the block shapes that
++share this router: mlx-vlm ``Qwen3_5MoeSparseMoeBlock`` (shared expert), mlx-lm
++``Qwen3MoeSparseMoeBlock`` and mlx-lm's Qwen4 ``SparseMoeBlock`` (shared
++expert, router logits in float32). Anything else is left alone.
+ """
+ 
+ from __future__ import annotations
+@@ -205,12 +206,28 @@ def _call_plain_block(self, x):
+     return fused_combine(self.switch_mlp(x, inds), scores)
+ 
+ 
++def _call_qwen4_block(self, x):
++    # mlx-lm qwen4_exp SparseMoeBlock: the router reads x in float32 and the
++    # scores are the softmax of the top-k logits (the renormalised top-k).
++    if self.training:
++        return self._sglang_stock_call(x)
++    inds, scores = fused_route(self.gate(x.astype(mx.float32)), self.top_k)
++    return fused_combine(
++        self.switch_mlp(x, inds), scores, self.shared_expert(x), self.shared_expert_gate(x)
++    )
++
++
+ _BLOCK_CALLS = {
+     "Qwen3_5MoeSparseMoeBlock": (
+         _call_shared_expert_block,
+         ("gate", "switch_mlp", "shared_expert", "shared_expert_gate"),
+     ),
+     "Qwen3MoeSparseMoeBlock": (_call_plain_block, ("gate", "switch_mlp")),
++    # Named by module as well: the class name alone is generic.
++    "mlx_lm.models.qwen4_exp.layers.SparseMoeBlock": (
++        _call_qwen4_block,
++        ("gate", "switch_mlp", "shared_expert", "shared_expert_gate"),
++    ),
+ }
+ _fused_classes: dict = {}
+ 
+@@ -229,6 +246,8 @@ def _eligible(block, attrs) -> bool:
+     if not all(hasattr(block, a) for a in attrs):
+         return False
+     num_experts = getattr(block, "num_experts", 0)
++    if not num_experts and "weight" in block.gate:
++        num_experts = block.gate.weight.shape[0]  # Qwen4's block keeps no count
+     top_k = getattr(block, "top_k", 0)
+     if not (0 < top_k <= num_experts <= MAX_EXPERTS):
+         return False
+@@ -248,7 +267,9 @@ def patch_moe_blocks_with_fused_router(model) -> int:
+         if cls in _fused_classes.values():
+             swapped += 1
+             continue
+-        entry = _BLOCK_CALLS.get(cls.__name__)
++        entry = _BLOCK_CALLS.get(cls.__name__) or _BLOCK_CALLS.get(
++            f"{cls.__module__}.{cls.__name__}"
++        )
+         if entry is None:
+             continue
+         call, attrs = entry
+diff --git a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+index f24d8bd87f..655ace85a3 100644
+--- a/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/native_prefix_cache.py
+@@ -28,7 +28,6 @@ counted once per distinct array.
+ 
+ from __future__ import annotations
+ 
+-import itertools
+ from typing import Any
+ 
+ import mlx.core as mx
+@@ -48,10 +47,80 @@ class PrefixEntry:
+         self.used = 0
+ 
+     def arrays(self):
+-        for kv_state, conv_state in self.saved:
+-            for item in itertools.chain(kv_state[:2], conv_state):
+-                if isinstance(item, mx.array):
+-                    yield item
++        for state in self.saved:
++            yield from _state_arrays(state)
++
++
++def native_token_counter(cache: list[Any]) -> Any:
++    """The first KV cache of a native cache list: its offset counts the request's
++    tokens. Entries may group caches (mlx-lm CacheList) or hold only recurrent
++    state (ArraysCache: Qwen4's DeltaNet layers come first)."""
++    for entry in cache:
++        found = _first_kv(entry)
++        if found is not None:
++            return found
++    raise ValueError("the native cache list holds no KV cache")
++
++
++def _first_kv(entry: Any) -> Any:
++    if hasattr(entry, "caches"):
++        for member in entry.caches:
++            found = _first_kv(member)
++            if found is not None:
++                return found
++        return None
++    return entry if hasattr(entry, "offset") else None
++
++
++def snapshot_cache(entry: Any) -> tuple:
++    """One cache entry's state, kept by a prefix cache entry.
++
++    A full-attention cache only ever writes past its offset, so its arrays are
++    held as they are. A rotating window is rewritten in place by later decode
++    steps, so it is copied. Recurrent and conv states are rebound, not written,
++    so holding the arrays keeps their values.
++    """
++    if hasattr(entry, "caches"):
++        return ("group", tuple(snapshot_cache(c) for c in entry.caches))
++    if hasattr(entry, "offset"):
++        idx = getattr(entry, "_idx", None)
++        if entry.keys is None:
++            return ("kv", None, None, entry.offset, idx, False)
++        if hasattr(entry, "_idx"):
++            return ("kv", mx.array(entry.keys), mx.array(entry.values), entry.offset, idx, True)
++        return ("kv", entry.keys, entry.values, entry.offset, None, False)
++    return ("arrays", tuple(entry.cache))
++
++
++def restore_cache(entry: Any, state: tuple) -> None:
++    """Put a :func:`snapshot_cache` state into a fresh entry of the same kind."""
++    kind = state[0]
++    if kind == "group":
++        for member, member_state in zip(entry.caches, state[1], strict=True):
++            restore_cache(member, member_state)
++    elif kind == "kv":
++        _, keys, values, offset, idx, rotating = state
++        if rotating:
++            # The restored request rewrites its window in place: give it its own copy.
++            entry.keys, entry.values, entry._idx = mx.array(keys), mx.array(values), idx
++        elif keys is not None:
++            entry.keys, entry.values = keys, values
++        entry.offset = offset
++    else:
++        for i, value in enumerate(state[1]):
++            entry.cache[i] = value
++
++
++def _state_arrays(state: tuple):
++    kind = state[0]
++    if kind == "group":
++        for member in state[1]:
++            yield from _state_arrays(member)
++        return
++    items = state[1:3] if kind == "kv" else state[1]
++    for item in items:
++        if isinstance(item, mx.array):
++            yield item
+ 
+ 
+ class NativePrefixCache:
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+new file mode 100644
+index 0000000000..de64393221
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
+@@ -0,0 +1,211 @@
++"""Drafting on Qwen4 in native cache mode (patch 081): the target's taps for the MTP
++head, and cutting its caches back to the last kept row of a drafting forward.
++
++The head reads the target's four streams before the final mixer (``MixerCapture``).
++
++A drafting forward writes every row into the caches; a wrong draft leaves rows the
++next forward must not see. The attention layers keep keys (and the indexer's block
++keys) in token rows, so lowering their offset cuts them. The other caches are
++windows and a recurrent state:
++
++* a GatedDeltaNet keeps the last ``kernel - 1`` rows of its conv input and the
++  delta rule's state;
++* the n-gram (PLE) layer keeps the last rows of its short-conv input and the last
++  ``ngram_size - 1`` tokens.
++
++While armed, ``Qwen4StateCapture`` records what each such layer computed (the conv
++input, the delta rule's inputs and starting state, the short-conv input, the token
++history); ``accept`` sets each window to the rows that end at the last kept row and
++runs the delta rule again over the kept rows only, from the state the forward
++started with. The image position state needs nothing: during decode every row's
++position delta is the same.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++
++
++class MixerCapture:
++    """Record the input of the target's final mixer (``[B, rows, hc * d]``) on every
++    forward."""
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, model: Any):
++        self.out: mx.array | None = None
++        capture = self
++        mixer = model.model.hyper_connection_mixer
++        base = type(mixer)
++
++        def call(self, hyper, _base=base):
++            capture.out = hyper
++            return _base.__call__(self, hyper)
++
++        mixer.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        return self.out
++
++
++class Qwen4StateCapture:
++    """Record the windowed and recurrent layers of drafting forwards; cut them back."""
++
++    def __init__(self, model: Any):
++        from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
++
++        self._gdu = gated_delta_update
++        self.armed = False
++        self.records: dict[int, dict[str, tuple]] = {}
++        layers = model.model.layers
++        self.attention = [i for i, l in enumerate(layers) if l.layer_type == "full_attention"]
++        self.recurrent = [i for i, l in enumerate(layers) if l.layer_type == "linear_attention"]
++        for idx, layer in enumerate(layers):
++            if layer.layer_type == "linear_attention":
++                self._wrap_gdn(layer.linear_attn, idx, normalize_qk, gated_delta_update)
++            if layer.ple is not None:
++                self._wrap_ple(layer.ple, idx)
++
++    # -- recording ---------------------------------------------------------
++
++    def _rec(self, idx: int) -> dict[str, tuple]:
++        return self.records.setdefault(idx, {})
++
++    def _wrap_gdn(self, gdn: Any, idx: int, normalize_qk: Any, gated_delta_update: Any) -> None:
++        capture = self
++        base = type(gdn)
++
++        def call(self, x, mask=None, cache=None, _base=base):
++            # mlx-lm's GatedDeltaNet.__call__, recording the conv input and the delta
++            # rule's inputs while a drafting forward is armed.
++            if not (capture.armed and cache is not None):
++                return _base.__call__(self, x, mask, cache)
++            B, S, _ = x.shape
++            mixed_qkv = self.in_proj_qkv(x)
++            z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
++            b = self.in_proj_b(x)
++            a = self.in_proj_a(x)
++            conv_state = (
++                cache[0]
++                if cache[0] is not None
++                else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype)
++            )
++            if mask is not None:
++                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
++            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
++            cache[0] = mx.contiguous(conv_input[:, -(self.conv_kernel_size - 1):])
++            conv_out = nn.silu(self.conv1d(conv_input))
++            q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
++            q = q.reshape(B, S, self.n_k, self.dk)
++            k = k.reshape(B, S, self.n_k, self.dk)
++            v = v.reshape(B, S, self.n_v, self.dv)
++            q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
++            state0 = cache[1]
++            out, state = gated_delta_update(
++                q, k, v, a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
++                state=state0, mask=mask, use_kernel=not self.training,
++            )
++            cache[1] = state
++            cache.advance(S)
++            capture._rec(idx)["gdn"] = (self, conv_input, q, k, v, a, b, state0)
++            return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
++
++        gdn.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def _wrap_ple(self, ple: Any, idx: int) -> None:
++        capture = self
++        base = type(ple)
++
++        def short_conv(self, x, cache, _base=base):
++            if not (capture.armed and cache is not None):
++                return _base._short_conv(self, x, cache)
++            n = self.short_conv_state_len
++            state = cache[2] if cache[2] is not None else mx.zeros((x.shape[0], n, x.shape[-1]), dtype=x.dtype)
++            full = mx.concatenate([state, x], axis=1)
++            cache[2] = mx.contiguous(full[:, -n:])
++            capture._rec(idx)["ple_conv"] = (full, n)
++            return nn.silu(self.conv1d(full))
++
++        ple.__class__ = type(base.__name__, (base,), {"_short_conv": short_conv})
++        emb = ple.ple_embedding
++        ebase = type(emb)
++
++        def embed(self, ids, cache=None, _base=ebase):
++            if capture.armed and cache is not None:
++                n, eos = self.ngram_size, self.eos_token_id
++                prev = cache[3] ^ eos if cache[3] is not None else mx.full((ids.shape[0], n - 1), eos, ids.dtype)
++                capture._rec(idx)["ngram"] = (mx.concatenate([prev, ids], axis=1), n - 1, eos)
++            return _base.__call__(self, ids, cache)
++
++        emb.__class__ = type(ebase.__name__, (ebase,), {"__call__": embed})
++
++    def build_ok(self) -> bool:
++        return bool(self.recurrent)
++
++    def arm(self) -> None:
++        self.records = {}
++        self.armed = True
++
++    def take(self) -> dict[int, dict[str, tuple]]:
++        self.armed = False
++        records, self.records = self.records, {}
++        return records
++
++    # -- cutting back ------------------------------------------------------
++
++    def accept(self, *, cache: list[Any], records: dict, kept: int, rows: int) -> bool:
++        """Put every recorded layer at the state after ``kept`` of the forward's
++        ``rows`` rows. False when a layer of the forward was not recorded."""
++        if kept >= rows:
++            return True
++        if any("gdn" not in records.get(i, {}) for i in self.recurrent):
++            return False
++        for idx, rec in records.items():
++            c = cache[idx]
++            if "gdn" in rec:
++                gdn, conv_input, q, k, v, a, b, state0 = rec["gdn"]
++                w = gdn.conv_kernel_size - 1
++                c[0] = mx.contiguous(conv_input[:, kept : kept + w])
++                if kept == 0:
++                    c[1] = state0
++                else:
++                    _, c[1] = self._gdu(
++                        q[:, :kept], k[:, :kept], v[:, :kept], a=a[:, :kept], b=b[:, :kept],
++                        A_log=gdn.A_log, dt_bias=gdn.dt_bias, state=state0, use_kernel=True,
++                    )
++            if "ple_conv" in rec:
++                full, n = rec["ple_conv"]
++                c[2] = mx.contiguous(full[:, kept : kept + n])
++            if "ngram" in rec:
++                history, n1, eos = rec["ngram"]
++                c[3] = mx.contiguous(history[:, kept : kept + n1]) ^ eos
++        return True
++
++    def set_offset(self, cache: list[Any], offset: int) -> None:
++        """Cut the attention layers' keys (and block keys) back to ``offset`` tokens."""
++        for idx in self.attention:
++            for sub in cache[idx].caches[:2]:
++                sub.trim(sub.offset - offset)
++
++    def mark(self, cache: list[Any]) -> list[tuple]:
++        """What a drafting forward may change: attention offsets and every array
++        state (held by reference: the forward rebinds, it does not write in place)."""
++        saved = []
++        for idx, entry in enumerate(cache):
++            if idx in self.attention:
++                saved.append(("attn", [sub.offset for sub in entry.caches[:2]]))
++            else:
++                saved.append(("arrays", list(entry.cache)))
++        return saved
++
++    def restore(self, cache: list[Any], saved: list[tuple]) -> None:
++        for entry, (kind, state) in zip(cache, saved):
++            if kind == "attn":
++                for sub, off in zip(entry.caches[:2], state):
++                    sub.trim(sub.offset - off)
++            else:
++                entry.cache = list(state)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py b/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py
+new file mode 100644
+index 0000000000..f81bc958a4
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_loop.py
+@@ -0,0 +1,212 @@
++"""Looped Qwen4 (patch 082): the middle layers run T passes per token.
++
++`sliderforthewin/Looped-Qwen4-35B-A3B` (jasontitus/loopedqwen-next, format
++``mlx_serve_looped_qwen4_exp_v1``) keeps Qwen4-35B-A3B's weights and adds a small
++recurrence adapter. Layers ``core_start .. core_end - 1`` (12..27: four [3 GatedDeltaNet
+++ 1 sparse attention] blocks) run once on the anchor (the four streams entering
++``core_start``), giving s_0; each extra pass p = 1 .. T - 1 starts from
++
++    a + gs * (s_hat - a) + tanh(gm) * rms_match(delta, a)
++
++where a is the anchor, s_hat the previous pass's exit RMS-norm'd per stream and RMS-
++matched to a, and delta a rank-128 projection of the two norm'd inputs; before each
++mixer layer (the sparse-attention layers 15, 19, 23, 27) the pass's stream x becomes
++
++    (1 + tanh(dkappa)) * x + tanh(gamma) * rms_match(delta', x)
++
++with delta' a rank-128 projection of the previous pass's exit (``mixer_source:
++core_exit``). The last pass's exit goes through layers ``core_end ..`` once. The
++formulas are the reference's (``mlx_sidecar.MlxLoopedQwen4Adapter``,
++``delta_rms_match: true``).
++
++Each extra pass has its own caches for the looped layers: pass p at token t attends to
++pass p at earlier tokens. ``install`` swaps the trunk's class for the looped forward
++and appends ``(T - 1) * (core_end - core_start)`` entries to ``make_cache``; the base
++layers keep their own entries first, so code that reads a layer's cache by index is
++unchanged.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++
++logger = logging.getLogger(__name__)
++
++FORMAT = "mlx_serve_looped_qwen4_exp_v1"
++EPS = 1e-6
++
++
++class Qwen4LoopAdapter:
++    def __init__(self, weights: dict[str, mx.array], meta: dict[str, Any]):
++        if meta.get("format") != FORMAT:
++            raise ValueError(f"loop adapter format {meta.get('format')!r}, expected {FORMAT!r}")
++        if meta.get("mixer_source", "core_exit") != "core_exit":
++            raise ValueError("only mixer_source=core_exit adapters are supported")
++        self.w = weights
++        self.num_passes = int(meta["num_passes"])
++        self.core_start = int(meta["core_start"])
++        self.core_end = int(meta["core_end"])
++        self.hc = int(meta["hc_count"])
++        self.d = int(meta["hidden_size"])
++        self.mixer_layers = frozenset(int(x) for x in meta.get("mixer_layers", ()))
++        self.s_hat_mode = str(meta.get("s_hat_mode", "rms_match"))
++        self.delta_rms_match = bool(meta.get("delta_rms_match", False))
++        if self.s_hat_mode not in ("rms_match", "mul_ref_rms"):
++            raise ValueError(f"s_hat_mode {self.s_hat_mode!r}")
++        if any(".a_t" in k and "lora" in k for k in weights) or meta.get("coda_lora_layers", 0):
++            raise ValueError("loop adapters with layer LoRAs are not supported (export with --strip-zero-loras)")
++        # Per-pass gates, tanh applied once here (the bundle keeps raw and tanh'd forms).
++        self.gates: dict[str, mx.array] = {}
++        for p in range(1, self.num_passes):
++            self.gates[f"{p}.gs"] = self._f32(f"pass.{p}.workspace_entry.gs_tanh")
++            self.gates[f"{p}.gm"] = self._tanh_gate(f"pass.{p}.workspace_entry.gm")
++            for lid in self.mixer_layers:
++                pre = f"pass.{p}.mixer.{lid}"
++                self.gates[f"{p}.{lid}.gamma"] = self._tanh_gate(f"{pre}.gamma")
++                if self.delta_rms_match:
++                    k = f"{pre}.one_plus_dkappa_tanh"
++                    self.gates[f"{p}.{lid}.kappa"] = (
++                        self._f32(k) if k in weights else 1.0 + mx.tanh(self._f32(f"{pre}.one_plus_dkappa") - 1.0)
++                    )
++                else:
++                    self.gates[f"{p}.{lid}.kappa"] = self._f32(f"{pre}.one_plus_dkappa")
++
++    @classmethod
++    def load(cls, path: str | Path) -> "Qwen4LoopAdapter":
++        path = Path(path).expanduser()
++        meta = json.loads((path / "loop_adapter_mlx.json").read_text())
++        return cls(mx.load(str(path / "loop_adapter_mlx.safetensors")), meta)
++
++    def _f32(self, key: str) -> mx.array:
++        return self.w[key].astype(mx.float32)
++
++    def _tanh_gate(self, key: str) -> mx.array:
++        if not self.delta_rms_match:
++            return self._f32(key)
++        return self._f32(key + "_tanh") if key + "_tanh" in self.w else mx.tanh(self._f32(key))
++
++    def _norm(self, x4: mx.array, weight_key: str) -> mx.array:
++        """RMSNorm per stream with a zero-centered (1 + w) weight, in float32."""
++        inv = mx.rsqrt(mx.mean(x4 * x4, axis=-1, keepdims=True) + EPS)
++        return x4 * inv * (1.0 + self._f32(weight_key))
++
++    @staticmethod
++    def _rms_match(src: mx.array, ref: mx.array) -> mx.array:
++        s = mx.sqrt(mx.mean(src * src, axis=-1, keepdims=True) + EPS)
++        r = mx.sqrt(mx.mean(ref * ref, axis=-1, keepdims=True) + EPS)
++        return src * (r / s)
++
++    def _streams(self, x: mx.array) -> mx.array:
++        return x.astype(mx.float32).reshape(*x.shape[:-1], self.hc, self.d)
++
++    def entry(self, p: int, anchor: mx.array, s_prev: mx.array) -> mx.array:
++        """The input of extra pass ``p``: anchor and previous exit are [B, S, hc * d]."""
++        a, s = self._streams(anchor), self._streams(s_prev)
++        ns = self._norm(s, "workspace_entry.norm_s.weight")
++        na = self._norm(a, "workspace_entry.norm_a.weight")
++        if self.s_hat_mode == "mul_ref_rms":
++            s_hat = ns * mx.sqrt(mx.mean(a * a, axis=-1, keepdims=True) + EPS)
++        else:
++            s_hat = self._rms_match(ns, a)
++        flat = mx.concatenate([ns.reshape(*ns.shape[:-2], -1), na.reshape(*na.shape[:-2], -1)], axis=-1)
++        a_t = self.w["workspace_entry.entry_a_t"]
++        delta = ((flat.astype(a_t.dtype) @ a_t) @ self.w["workspace_entry.entry_b_t"]).astype(mx.float32)
++        delta = delta.reshape(a.shape)
++        if self.delta_rms_match:
++            delta = self._rms_match(delta, a)
++        out = a + self.gates[f"{p}.gs"] * (s_hat - a) + self.gates[f"{p}.gm"] * delta
++        return out.reshape(anchor.shape).astype(anchor.dtype)
++
++    def mix(self, p: int, lid: int, x: mx.array, s_prev: mx.array) -> mx.array:
++        """Pass ``p``'s stream before mixer layer ``lid``, from the previous pass's exit."""
++        m = self._streams(s_prev)
++        u = self._norm(m, f"mixer.{lid}.norm.weight").reshape(*m.shape[:-2], -1)
++        a_t = self.w[f"mixer.{lid}.mix_a_t"]
++        delta = ((u.astype(a_t.dtype) @ a_t) @ self.w[f"mixer.{lid}.mix_b_t"]).astype(mx.float32)
++        x4 = self._streams(x)
++        delta = delta.reshape(x4.shape)
++        if self.delta_rms_match:
++            delta = self._rms_match(delta, x4)
++        out = self.gates[f"{p}.{lid}.kappa"] * x4 + self.gates[f"{p}.{lid}.gamma"] * delta
++        return out.reshape(x.shape).astype(x.dtype)
++
++
++def supports(model: Any) -> bool:
++    return type(model).__module__.startswith("mlx_lm.models.qwen4_exp") and hasattr(model, "model")
++
++
++def install(model: Any, adapter: Qwen4LoopAdapter) -> None:
++    """Loop ``model`` (mlx-lm qwen4_exp) with ``adapter``: trunk forward and cache list."""
++    from mlx_lm.layers.attention import create_attention_mask
++    from mlx_lm.layers.recurrent import create_ssm_mask
++    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
++    from mlx_lm.models.qwen4_exp.layers import image_positions
++
++    inner = model.model
++    n = len(inner.layers)
++    lo, hi, T = adapter.core_start, adapter.core_end, adapter.num_passes
++    if not (0 < lo < hi <= n) or any(inner.layers[i].ple is not None for i in range(lo, hi)):
++        raise ValueError(f"core {lo}..{hi} does not fit this model's {n} layers")
++    width = hi - lo
++    base_cls = type(inner)
++
++    def looped_call(self, ids, cache=None, input_embeddings=None, deltas=None):
++        h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
++        if cache is None:
++            cache = [None] * (n + (T - 1) * width)
++        attn_cache = cache[self.first_attention]
++        mask = create_attention_mask(h, cache=attn_cache[0] if attn_cache is not None else None)
++        conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
++        positions = image_positions(
++            deltas, self.position_state(cache),
++            attn_cache[0].offset if attn_cache is not None else 0,
++            length=h.shape[1], block=self.block,
++        )
++        h = mx.tile(h, (1, 1, self.hc))
++
++        def run(i, x, c):
++            return self.layers[i](x, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions)
++
++        for i in range(lo):
++            h = run(i, h, cache[i])
++        anchor = h
++        for i in range(lo, hi):
++            h = run(i, h, cache[i])
++        s_prev = h
++        for p in range(1, T):
++            x = adapter.entry(p, anchor, s_prev)
++            base = n + (p - 1) * width
++            for j, i in enumerate(range(lo, hi)):
++                if i in adapter.mixer_layers:
++                    x = adapter.mix(p, i, x, s_prev)
++                x = run(i, x, cache[base + j])
++            s_prev = x
++        h = s_prev
++        for i in range(hi, n):
++            h = run(i, h, cache[i])
++        return self.hyper_connection_mixer(h)
++
++    inner.__class__ = type(base_cls.__name__, (base_cls,), {"__call__": looped_call})
++    base_make_cache = model.make_cache
++
++    def make_cache():
++        caches = base_make_cache()
++        for _ in range(1, T):
++            for i in range(lo, hi):
++                if inner.layers[i].layer_type == "full_attention":
++                    caches.append(CacheList(KVCache(), KVCache()))
++                else:
++                    caches.append(ArraysCache(2))
++        return caches
++
++    model.make_cache = make_cache
++    model.loop_adapter = adapter
++    logger.info(
++        "MLX looped Qwen4: layers %d..%d run %d passes per token (%d extra cache entries)",
++        lo, hi - 1, T, (T - 1) * width,
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+new file mode 100644
+index 0000000000..38f83c710c
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+@@ -0,0 +1,171 @@
++"""Qwen4's multi-token-prediction head, as a draft (patch 081).
++
++The release keeps one Qwen4 decoder layer (full attention with the sparse indexer,
++both hyper-connection blocks, the 256-expert MoE) behind an input fusion: the
++embedding of token i + 1 through ``pre_fc_norm_embedding`` and ``fc_embedding`` is
++added to each of the four streams of the target's hidden state at position i
++(before its final mixer: ``pre_fc_norm_hidden`` over all four, ``fc_hidden`` per
++stream). The layer's output streams go through the head's own mixer and the
++target's LM head to predict token i + 2, and are the hidden state the next draft
++step fuses with its token (SGLang's ``Qwen4ExpForCausalLMMTP``).
++
++MLX conversions drop the head; ``scripts/fetch_qwen4_mtp.py`` writes it (the
++release's names, bf16) with a ``config.json`` of ``model_type: qwen4_mtp``. The
++draft follows the interface ``QwenMtpContext`` drives: ``_input_embed``,
++``_forward_hidden`` (four streams in and out), ``_lm_head_fn`` and ``make_cache``.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import json
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import mlx.nn as nn
++
++MTP_MODEL_TYPE = "qwen4_mtp"
++
++# Norms the release stores as `w` for a `1 + w` scale (mlx-lm's qwen4 checkpoint
++# folds the same set for the target).
++_FOLD_ONE = (
++    "q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
++    "hc_norm.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
++)
++
++
++def is_qwen4_mtp(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    return path.exists() and json.loads(path.read_text()).get("model_type") == MTP_MODEL_TYPE
++
++
++class Qwen4MtpHead(nn.Module):
++    def __init__(self, text_args: Any):
++        super().__init__()
++        from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual, RMSNorm
++
++        args = dataclasses.replace(
++            text_args, num_hidden_layers=1, layer_types=["full_attention"], ple_layer_ids=[]
++        )
++        self.hc = args.hc_count
++        self.d = args.hidden_size
++        self.pre_fc_norm_embedding = RMSNorm(self.d, eps=args.rms_norm_eps)
++        self.pre_fc_norm_hidden = RMSNorm(self.hc * self.d, eps=args.rms_norm_eps)
++        self.fc_embedding = nn.Linear(self.d, self.d, bias=False)
++        self.fc_hidden = nn.Linear(self.d, self.d, bias=False)
++        self.layers = [DecoderLayer(args, layer_idx=0)]
++        self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
++
++    def fuse(self, embed: mx.array, hidden: mx.array) -> mx.array:
++        """[B, S, d] embeddings and [B, S, hc * d] target streams to the layer's input."""
++        e = self.fc_embedding(self.pre_fc_norm_embedding(embed))
++        h = self.pre_fc_norm_hidden(hidden)
++        h = self.fc_hidden(h.reshape(*h.shape[:-1], self.hc, self.d))
++        return (e[..., None, :] + h).reshape(hidden.shape)
++
++    def __call__(self, embed: mx.array, hidden: mx.array, cache: list[Any]) -> mx.array:
++        from mlx_lm.layers.attention import create_attention_mask
++
++        x = self.fuse(embed, hidden)
++        mask = create_attention_mask(x, cache=cache[0][0] if cache else None)
++        return self.layers[0](x, mask=mask, conv_mask=None, cache=cache[0] if cache else None, ids=None)
++
++
++def sanitize(weights: dict[str, mx.array]) -> dict[str, mx.array]:
++    """The release's ``mtp.*`` tensors to the head's parameter names."""
++    out: dict[str, mx.array] = {}
++    for k, v in weights.items():
++        if not k.startswith("mtp."):
++            continue
++        k = k[len("mtp."):]
++        if k.endswith("mlp.experts.gate_up_proj"):
++            base = k[: -len("experts.gate_up_proj")]
++            mid = v.shape[-2] // 2
++            out[base + "switch_mlp.gate_proj.weight"] = v[..., :mid, :]
++            out[base + "switch_mlp.up_proj.weight"] = v[..., mid:, :]
++            continue
++        if k.endswith("mlp.experts.down_proj"):
++            out[k[: -len("experts.down_proj")] + "switch_mlp.down_proj.weight"] = v
++            continue
++        if k.endswith(_FOLD_ONE):
++            v = 1.0 + v.astype(mx.float32)
++            v = v.astype(mx.bfloat16)
++        out[k] = v
++    # The block inject rows follow the mix down, as the target's checkpoint merges them.
++    for k in [k for k in out if k.endswith("block_inject_weight.weight")]:
++        p = k[: -len("block_inject_weight.weight")]
++        down = p + "input_mix_weight_down.weight"
++        out[down] = mx.concatenate([out[down], out.pop(k)], axis=0)
++    return out
++
++
++class Qwen4MtpDraft:
++    """The head bound to the target's embedding and LM head."""
++
++    _input_embed_scale = 1.0
++
++    def __init__(self, head: Qwen4MtpHead, target: Any):
++        self.head = head
++        self._embed = target.model.embed_tokens
++        self._tied = target.args.text.tie_word_embeddings
++        self._lm_head = None if self._tied else target.lm_head
++
++    def _input_embed(self, ids: mx.array) -> mx.array:
++        return self._embed(ids)
++
++    def _forward_hidden(self, embed: mx.array, hidden: mx.array, cache: list[Any], positions: Any = None) -> mx.array:
++        # The head's layer numbers tokens by its own cache offset (RoPE is relative).
++        return self.head(embed, hidden, cache)
++
++    def _lm_head_fn(self, hidden: mx.array) -> mx.array:
++        mixed = self.head.hyper_connection_mixer(hidden)
++        return self._embed.as_linear(mixed) if self._tied else self._lm_head(mixed)
++
++    def make_cache(self) -> list[Any]:
++        from mlx_lm.models.cache import CacheList, KVCache
++
++        return [CacheList(KVCache(), KVCache())]
++
++    def parameters(self):
++        return self.head.parameters()
++
++
++def _context_cls():
++    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import QwenMtpContext
++
++    class Qwen4MtpContext(QwenMtpContext):
++        """QwenMtpContext with ``snapshot`` for the native prefix cache: each entry
++        keeps the head's state at its prefix, and a hit starts from a copy of it."""
++
++        def snapshot(self) -> "Qwen4MtpContext":
++            # The head trims its guesses and writes below its old offset, so the copy
++            # takes its own key and value arrays (a slice is a new array).
++            twin = Qwen4MtpContext(self.draft)
++            twin.fed, twin.position, twin.guessed = self.fed, self.position, self.guessed
++            twin.held, twin.last_hidden = list(self.held), self.last_hidden
++            for src, dst in zip(self.cache, twin.cache, strict=True):
++                for s, d in zip(src.caches, dst.caches, strict=True):
++                    if s.keys is not None:
++                        d.keys = s.keys[..., : s.offset, :]
++                        d.values = s.values[..., : s.offset, :]
++                        d.offset = s.offset
++            return twin
++
++    return Qwen4MtpContext
++
++
++def load_qwen4_mtp(draft_dir: str | Path, target: Any, quantize_bits: int | None = 8) -> Qwen4MtpDraft:
++    """The head from ``draft_dir``; its linear and expert weights quantized to
++    ``quantize_bits`` (None keeps bf16)."""
++    head = Qwen4MtpHead(target.args.text)
++    weights = sanitize(mx.load(str(Path(draft_dir) / "mtp.safetensors")))
++    head.load_weights(list(weights.items()), strict=True)
++    if quantize_bits:
++        nn.quantize(
++            head, group_size=64, bits=quantize_bits,
++            class_predicate=lambda path, m: hasattr(m, "to_quantized")
++            and not path.endswith("mlp.gate") and m.weight.shape[-1] % 64 == 0,
++        )
++    mx.eval(head.parameters())
++    return Qwen4MtpDraft(head, target)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_step.py b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+new file mode 100644
+index 0000000000..3537c5aa91
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_step.py
+@@ -0,0 +1,337 @@
++"""Fewer launches per Qwen4 decode step: hyper-connection kernels.
++
++Qwen4 (mlx-lm ``qwen4_exp``) carries ``hc_count`` residual streams, a state
++``hc_count`` times the hidden size wide. Every layer runs two ``GatedResidual``
++modules over it, one before the mixer and one before the MoE block: normalise
++the streams, mix them down to one hidden vector through two small matmuls, and
++gate the block's output back into each stream. The weights are about 2 MB a
++module, but the arithmetic around the two matmuls is some twenty primitives,
++each its own Metal launch, 80 times a step: 3.7 ms of a 16.7 ms step that
++reads 7.8 ms of weights (``benchmarks/perf/2026-12-15/qwen4-step``).
++
++Three kernels take the arithmetic:
++
++    mix_pre    silu(down[:lowrank] / hc) and the inject gates 2 * sigmoid(down[lowrank:] / hc)
++    mix_post   mean over the streams of sigmoid(up) * normed
++    inject     hyper + x * inject, for every stream
++
++The group RMSNorm and the two quantized matmuls stay MLX's own. Each kernel
++computes in float32 and rounds once to the model dtype; the stock chain rounds
++after every primitive, so the two are not bit-identical and the kernels are
++the closer to a float32 forward.
++
++A second fold needs no new arithmetic. Three places project one input through
++several quantized linears, each its own launch: GatedDeltaNet's ``in_proj_qkv``
++/ ``z`` / ``b`` / ``a``, the attention's ``q`` / ``k`` / ``v`` projections,
++and the shared expert's two input projections next to its gate. On a decode
++row ``patch_qwen4_linear_groups`` runs each set as one quantized matmul over
++the concatenated weights (``fused_linears.fused_decode_linears``): every
++output column depends on its own weight row only, so the outputs are
++bit-identical to the separate calls. It rides ``SGLANG_MLX_FUSE_DECODE_LINEARS``.
++
++The kernel swap is opt-in (``SGLANG_MLX_FUSE_QWEN4_STEP=1``) and covers mlx-lm's
++``GatedResidual`` (with its inject gates) and ``DecoderLayer``. Both forwards
++are restated here, so the swap checks each stock forward's source against the
++text it was written from and leaves a class alone when mlx-lm has changed it.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import inspect
++import logging
++import math
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from sglang.srt.hardware_backend.mlx import fused_linears
++
++logger = logging.getLogger(__name__)
++
++_MODULE_PREFIX = "mlx_lm.models.qwen4"
++# sha256 of the stock forwards' source in the mlx-lm revisions restated below
++# (ml-explore/mlx-lm#2141 at 9e1accb).
++_STOCK_CALL_SHA = {
++    "DecoderLayer": frozenset({"68e1ad4e9f7cab871783218f4b11907e5526c8ed072ef2f5e745991be5580e2a"}),
++    "GatedResidual": frozenset({"d5fcdb783a22f32ce8cef9f4851ce8f43edd2e61e874889b0469471a1656c680"}),
++}
++
++_MIX_PRE_SRC = """
++    uint j = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    float v = float(down[row * (L_SIZE + HC_SIZE) + j]) / float(HC_SIZE);
++    float s = 1.0f / (1.0f + exp(-v));
++    if (j < L_SIZE) {
++        w[row * L_SIZE + j] = static_cast<T>(v * s);
++    } else {
++        inject[row * HC_SIZE + (j - L_SIZE)] = static_cast<T>(2.0f * s);
++    }
++"""
++
++_MIX_POST_SRC = """
++    uint d = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    uint base = row * HC_SIZE * D_SIZE + d;
++    float acc = 0;
++    for (uint c = 0; c < HC_SIZE; c++) {
++        uint i = base + c * D_SIZE;
++        acc += float(normed[i]) / (1.0f + exp(-float(up[i])));
++    }
++    mixed[row * D_SIZE + d] = static_cast<T>(acc / float(HC_SIZE));
++"""
++
++_INJECT_SRC = """
++    uint i = thread_position_in_grid.x;
++    uint row = thread_position_in_grid.y;
++    uint c = i / D_SIZE;
++    uint d = i - c * D_SIZE;
++    out[row * HC_SIZE * D_SIZE + i] = static_cast<T>(
++        float(hyper[row * HC_SIZE * D_SIZE + i])
++        + float(x[row * D_SIZE + d]) * float(gate[row * HC_SIZE + c]));
++"""
++
++# Inputs are indexed directly, never through a typed pointer: MLX binds an
++# input of fewer than eight elements in the ``constant`` address space and the
++# rest in ``device``, and a row of inject gates can be either.
++_kernels: dict = {}
++
++
++def _kernel(name: str, input_names, output_names, source: str):
++    if name not in _kernels:
++        _kernels[name] = mx.fast.metal_kernel(
++            name=name, input_names=input_names, output_names=output_names, source=source
++        )
++    return _kernels[name]
++
++
++def mix_pre(down: mx.array, lowrank: int, hc: int):
++    """``(silu(down[..., :lowrank] / hc), 2 * sigmoid(down[..., lowrank:] / hc))``."""
++    rows = math.prod(down.shape[:-1])
++    kernel = _kernel("sglang_qwen4_mix_pre", ["down"], ["w", "inject"], _MIX_PRE_SRC)
++    w, inject = kernel(
++        inputs=[down],
++        template=[("T", down.dtype), ("L_SIZE", lowrank), ("HC_SIZE", hc)],
++        grid=(lowrank + hc, rows, 1),
++        threadgroup=(min(lowrank + hc, 256), 1, 1),
++        output_shapes=[(rows, lowrank), (rows, hc)],
++        output_dtypes=[down.dtype, down.dtype],
++    )
++    lead = tuple(down.shape[:-1])
++    return w.reshape(lead + (lowrank,)), inject.reshape(lead + (hc,))
++
++
++def mix_post(up: mx.array, normed: mx.array, hc: int, d: int) -> mx.array:
++    """``(sigmoid(up) * normed)`` averaged over the ``hc`` streams."""
++    rows = math.prod(up.shape[:-1])
++    kernel = _kernel("sglang_qwen4_mix_post", ["up", "normed"], ["mixed"], _MIX_POST_SRC)
++    (mixed,) = kernel(
++        inputs=[up, normed],
++        template=[("T", normed.dtype), ("HC_SIZE", hc), ("D_SIZE", d)],
++        grid=(d, rows, 1),
++        threadgroup=(min(d, 256), 1, 1),
++        output_shapes=[(rows, d)],
++        output_dtypes=[normed.dtype],
++    )
++    return mixed.reshape(tuple(up.shape[:-1]) + (d,))
++
++
++def inject_streams(hyper: mx.array, x: mx.array, gate: mx.array) -> mx.array:
++    """``hyper + x * gate`` for every stream: mlx-lm's ``_inject``."""
++    hc, d = gate.shape[-1], x.shape[-1]
++    rows = math.prod(x.shape[:-1])
++    kernel = _kernel("sglang_qwen4_inject", ["hyper", "x", "gate"], ["out"], _INJECT_SRC)
++    (out,) = kernel(
++        inputs=[hyper, x, gate],
++        template=[("T", hyper.dtype), ("HC_SIZE", hc), ("D_SIZE", d)],
++        grid=(hc * d, rows, 1),
++        threadgroup=(min(hc * d, 256), 1, 1),
++        output_shapes=[(rows, hc * d)],
++        output_dtypes=[hyper.dtype],
++    )
++    return out.reshape(hyper.shape)
++
++
++def _residual_call(self, hyper: mx.array):
++    # mlx-lm GatedResidual with use_combine: (mixed, inject).
++    if self.training:
++        return self._sglang_stock_call(hyper)
++    normed = self.hc_norm(hyper)
++    w, inject = mix_pre(self.input_mix_weight_down(normed), self.lowrank, self.hc)
++    return mix_post(self.input_mix_weight_up(w), normed, self.hc, self.d), inject
++
++
++def _layer_call(self, h, *, mask, conv_mask, cache, ids, positions=None):
++    # mlx-lm DecoderLayer.__call__ with _inject as one launch.
++    if self.ple is not None:
++        h = h + self.ple(h, ids, cache, mask=conv_mask)
++
++    x, inject = self.attn_hyper_connection(h)
++    if self.layer_type == "linear_attention":
++        x = self.linear_attn(x, conv_mask, cache)
++    else:
++        x = self.self_attn(x, mask, cache, positions)
++    h = inject_streams(h, x, inject)
++
++    x, inject = self.mlp_hyper_connection(h)
++    return inject_streams(h, self.mlp(x), inject)
++
++
++_fused_classes: dict = {}
++
++
++def _fused_class(base: type, call) -> type:
++    if base not in _fused_classes:
++        _fused_classes[base] = type(
++            f"Fused{base.__name__}", (base,), {"__call__": call, "_sglang_stock_call": base.__call__}
++        )
++    return _fused_classes[base]
++
++
++def stock_call_sha(cls: type) -> str:
++    return hashlib.sha256(inspect.getsource(cls.__call__).encode()).hexdigest()
++
++
++def _is_qwen4(module) -> bool:
++    # Through the bases: a class swapped in by another fold lives in that fold's module.
++    return any(cls.__module__.startswith(_MODULE_PREFIX) for cls in type(module).__mro__)
++
++
++def _stock_name(module) -> str:
++    for cls in type(module).__mro__:
++        if cls.__module__.startswith(_MODULE_PREFIX):
++            return cls.__name__
++    return type(module).__name__
++
++
++def patch_qwen4_step(model) -> tuple[int, int]:
++    """Swap Qwen4's gated residuals and decoder layers for the kernel versions.
++
++    Returns ``(residuals, layers)`` swapped. Idempotent; a model that is not
++    mlx-lm's Qwen4 is left alone, and so are the layers when their stock
++    forward is not the one restated above.
++    """
++    residuals = layers = 0
++    restated: dict = {}
++
++    def is_restated(cls: type) -> bool:
++        if cls not in restated:
++            sha = stock_call_sha(cls)
++            restated[cls] = sha in _STOCK_CALL_SHA[cls.__name__]
++            if not restated[cls]:
++                logger.warning(
++                    "Qwen4 %s.__call__ is not the forward the fused version restates "
++                    "(sha256 %s): it keeps mlx-lm's",
++                    cls.__name__,
++                    sha,
++                )
++        return restated[cls]
++
++    for _, module in model.named_modules():
++        cls = type(module)
++        if cls in _fused_classes.values():
++            if cls.__name__ == "FusedGatedResidual":
++                residuals += 1
++            else:
++                layers += 1
++            continue
++        if not _is_qwen4(module):
++            continue
++        if cls.__name__ == "GatedResidual" and getattr(module, "use_combine", False):
++            if is_restated(cls):
++                module.__class__ = _fused_class(cls, _residual_call)
++                residuals += 1
++        elif cls.__name__ == "DecoderLayer" and is_restated(cls):
++            module.__class__ = _fused_class(cls, _layer_call)
++            layers += 1
++    return residuals, layers
++
++
++# --- linears that read one input, as one quantized matmul -------------------------
++
++# attribute paths, relative to the owning module, of each set
++_LINEAR_GROUPS = {
++    "GatedDeltaNet": (("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),),
++    "Attention": (("q_proj", "k_proj", "v_proj"),),
++    "SparseMoeBlock": (("shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"),),
++}
++
++
++class _Group:
++    """The members of one set and the outputs of the fold for the input in hand."""
++
++    __slots__ = ("linears", "x", "outs", "left")
++
++    def __init__(self, linears):
++        self.linears = linears
++        self.x = self.outs = None
++        self.left = 0
++
++
++def _grouped_call(self, x):
++    group, index = self._sglang_group
++    if group.x is not x:
++        # A new input: fold the whole set once. The fold calls a member it cannot
++        # fold, which lands back here with outs still None and takes the stock path.
++        group.x, group.outs, group.left = x, None, len(group.linears)
++        group.outs = fused_linears.fused_decode_linears(group.linears, x)
++    if group.outs is None:
++        return self._sglang_stock_call(x)
++    out = group.outs[index]
++    group.left -= 1
++    if group.left <= 0:
++        # Every member has been read: keep neither the input nor the outputs alive.
++        group.x = group.outs = None
++    return out
++
++
++_grouped_classes: dict = {}
++
++
++def _grouped_class(base: type) -> type:
++    if base not in _grouped_classes:
++        _grouped_classes[base] = type(
++            f"Grouped{base.__name__}", (base,),
++            {"__call__": _grouped_call, "_sglang_stock_call": base.__call__},
++        )
++    return _grouped_classes[base]
++
++
++def _resolve(owner, path: str):
++    for name in path.split("."):
++        owner = getattr(owner, name, None)
++        if owner is None:
++            return None
++    return owner
++
++
++def patch_qwen4_linear_groups(model) -> int:
++    """Fold Qwen4's same-input quantized linears on decode rows. Returns the
++    number of sets hooked. Idempotent; bit-identical to the separate calls.
++
++    A member returns its slice of the fold only for the very array the fold was
++    computed from, so a forward that hands the members different inputs still
++    gets each its own result.
++    """
++    hooked = 0
++    for _, module in model.named_modules():
++        if not _is_qwen4(module):
++            continue
++        sets = _LINEAR_GROUPS.get(_stock_name(module))
++        if sets is None:
++            continue
++        for paths in sets:
++            linears = [_resolve(module, p) for p in paths]
++            if any(lin is None for lin in linears):
++                continue
++            if all(type(lin) in _grouped_classes.values() for lin in linears):
++                hooked += 1
++                continue
++            if not all(type(lin) is nn.QuantizedLinear and "bias" not in lin for lin in linears):
++                continue
++            group = _Group(linears)
++            for index, lin in enumerate(linears):
++                lin.__class__ = _grouped_class(type(lin))
++                object.__setattr__(lin, "_sglang_group", (group, index))
++            hooked += 1
++    return hooked
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_vision.py b/python/sglang/srt/hardware_backend/mlx/qwen4_vision.py
+new file mode 100644
+index 0000000000..e19518a524
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_vision.py
+@@ -0,0 +1,186 @@
++"""Image prompts for mlx-lm's Qwen4 (qwen4_exp) in native cache mode.
++
++The model splices vision-tower rows into the token embeddings at the image-pad
++positions and numbers the tokens with (t, h, w) positions (``embed_inputs`` and the
++``deltas`` its trunk takes). The runner forwards a prompt in chunks, some served by
++the native prefix cache, so the image is bound to the request's cache list instead:
++the trunk's ``__call__`` reads the binding and gives each chunk its slice of the
++spliced embeddings and of the whole prompt's position deltas (absolute, so a chunk
++that starts after a prefix-cache hit numbers its tokens correctly; the restored
++cache carries the position state of the tokens before it).
++
++SGLang's processor hands over HF ``pixel_values``: one row per patch, in merge-block
++order, ``C * T * P * P`` wide, the image repeated over T. That is the layout the
++mlx-lm tower builds from a (C, H, W) image itself, so the rows enter the tower after
++its patchify step (``tower_rows``).
++
++The native prefix cache keys entries by token ids, and every image of a size has the
++same pad ids; ``prefix_key`` replaces each image's pad ids with a value derived from
++its pixels, so a cached prefix holding an image matches only that image.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import logging
++from typing import Any
++
++import mlx.core as mx
++import numpy as np
++
++logger = logging.getLogger(__name__)
++
++
++def supports(model: Any) -> bool:
++    """An mlx-lm qwen4_exp model built with its vision tower."""
++    inner = getattr(model, "model", None)
++    return (
++        type(model).__module__.startswith("mlx_lm.models.qwen4_exp")
++        and inner is not None
++        and "vision_tower" in inner
++    )
++
++
++def tower_rows(tower: Any, patches: mx.array, gh: int, gw: int) -> mx.array:
++    """The tower on one image's HF patch rows ([gh * gw, C*T*P*P]), as
++    ``VisionModel.__call__`` after its patchify step: one row per merged patch."""
++    M = tower.merge
++    h = tower.patch_embed(patches.astype(tower.patch_embed.proj.weight.dtype))
++    shape = (gh // M, gw // M, M, M)
++    rows = mx.broadcast_to(mx.arange(gh).reshape(gh // M, 1, M, 1), shape).reshape(-1)
++    cols = mx.broadcast_to(mx.arange(gw).reshape(1, gw // M, 1, M), shape).reshape(-1)
++    h = h + tower._position_embedding(rows, cols, gh, gw).astype(h.dtype)
++    freqs = mx.concatenate(
++        [rows[:, None] * tower._inv_freq, cols[:, None] * tower._inv_freq], axis=-1
++    )
++    freqs = mx.concatenate([freqs, freqs], axis=-1)[:, None]
++    cos, sin = mx.cos(freqs), mx.sin(freqs)
++    for block in tower.blocks:
++        h = block(h, cos, sin)
++    return tower.merger(h)
++
++
++def _image_grids(grid_thw: Any) -> list[tuple[int, int, int]]:
++    grids = np.asarray(grid_thw, dtype=np.int64).reshape(-1, 3)
++    return [tuple(int(v) for v in g) for g in grids]
++
++
++class ImagePrompt:
++    """One prompt's images: the pad positions, per-image patch rows and keys, and
++    the whole prompt's position deltas ([L, 3])."""
++
++    def __init__(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any,
++                 token_id: int, merge: int):
++        grids = _image_grids(grid_thw)
++        for t, _, _ in grids:
++            if t != 1:
++                raise ValueError("Qwen4 on MLX takes images; video frames are not supported.")
++        arr = np.asarray(ids, dtype=np.int64)
++        self.length = arr.size
++        self.positions = np.flatnonzero(arr == token_id)
++        counts = [(gh // merge) * (gw // merge) for _, gh, gw in grids]
++        if sum(counts) != self.positions.size:
++            raise ValueError(
++                f"The prompt has {self.positions.size} image tokens for images of "
++                f"{sum(counts)}."
++            )
++        # Patch rows per image, and the pad-token span each image fills.
++        self.patches, self.spans, self.keys = [], [], []
++        row = tok = 0
++        for (_, gh, gw), n in zip(grids, counts):
++            p = pixel_values[row : row + gh * gw]
++            self.patches.append((p, gh, gw))
++            self.spans.append((int(self.positions[tok]), int(self.positions[tok + n - 1]) + 1))
++            digest = hashlib.sha1(np.asarray(p.astype(mx.float32)).tobytes()).digest()
++            self.keys.append(-1 - int.from_bytes(digest[:4], "little") % (1 << 30))
++            row, tok = row + gh * gw, tok + n
++        from mlx_lm.models.qwen4_exp.model import _image_deltas
++
++        self.deltas = mx.array(
++            _image_deltas(arr, [(gh // merge, gw // merge) for _, gh, gw in grids], token_id)
++        )
++        self.rows: mx.array | None = None
++        self.row_base = 0
++
++    def prefix_key(self, ids: list[int]) -> list[int]:
++        """``ids`` with each image's pad ids replaced by that image's key."""
++        key = list(ids)
++        for (lo, hi), k in zip(self.spans, self.keys):
++            key[lo:hi] = [k] * (hi - lo)
++        return key
++
++    def embed_from(self, tower: Any, start: int) -> None:
++        """Run the tower on the images whose pad tokens reach past ``start`` (the
++        prefix cache serves the tokens before it)."""
++        first = next((i for i, (_, hi) in enumerate(self.spans) if hi > start), None)
++        if first is None:
++            self.rows, self.row_base = None, self.positions.size
++            return
++        self.row_base = sum(
++            (gh // tower.merge) * (gw // tower.merge) for _, gh, gw in self.patches[:first]
++        )
++        self.rows = mx.concatenate(
++            [tower_rows(tower, p, gh, gw) for p, gh, gw in self.patches[first:]]
++        )
++
++
++class Qwen4Vision:
++    """Binds image prompts to cache lists and feeds the trunk each chunk's inputs."""
++
++    def __init__(self, model: Any):
++        self._inner = model.model
++        self._tower = model.model.vision_tower
++        self._token_id = int(model.args.image_token_id)
++        self._first_attention = model.model.first_attention
++        self._bound: dict[int, ImagePrompt] = {}
++        inner_cls = type(self._inner)
++        vision = self
++
++        class _ImageTrunk(inner_cls):
++            def __call__(self, ids, cache=None, input_embeddings=None, deltas=None):
++                if input_embeddings is None and deltas is None and cache is not None:
++                    input_embeddings, deltas = vision._chunk_inputs(ids, cache)
++                return super().__call__(ids, cache, input_embeddings, deltas)
++
++        _ImageTrunk.__name__ = inner_cls.__name__
++        self._inner.__class__ = _ImageTrunk
++
++    def prepare(self, *, ids: list[int], pixel_values: mx.array, grid_thw: Any) -> ImagePrompt:
++        return ImagePrompt(
++            ids=ids, pixel_values=pixel_values, grid_thw=grid_thw,
++            token_id=self._token_id, merge=self._tower.merge,
++        )
++
++    def bind(self, cache: list[Any], prompt: ImagePrompt | None, *, start: int = 0) -> None:
++        """Bind ``prompt`` to ``cache`` (None clears it: every request that takes a
++        cache list rebinds it, so a reused list never carries an old image)."""
++        self._bound.pop(id(cache), None)
++        if prompt is None:
++            return
++        prompt.embed_from(self._tower, start)
++        self._bound[id(cache)] = prompt
++
++    def unbind(self, cache: list[Any] | None) -> None:
++        if cache is not None:
++            self._bound.pop(id(cache), None)
++
++    def _chunk_inputs(self, ids: mx.array, cache: list[Any]):
++        prompt = self._bound.get(id(cache))
++        if prompt is None:
++            return None, None
++        start = int(cache[self._first_attention][0].offset)
++        n = ids.shape[1]
++        if start >= prompt.length or start + n > prompt.length:
++            # Decode (or a row past the prompt): positions continue from the state.
++            self._bound.pop(id(cache), None)
++            return None, None
++        h = self._inner.embed_tokens(ids)
++        i0, i1 = np.searchsorted(prompt.positions, [start, start + n])
++        if i1 > i0:
++            if prompt.rows is None or i0 < prompt.row_base:
++                raise RuntimeError("image rows for a chunk the tower did not run on")
++            rows = prompt.rows[i0 - prompt.row_base : i1 - prompt.row_base]
++            from mlx_lm.layers.common import splice
++
++            h = splice(h, ids, rows=rows.astype(h.dtype), token_id=self._token_id)
++        return h, prompt.deltas[None, start : start + n]
+diff --git a/python/sglang/srt/hardware_backend/mlx/sampling.py b/python/sglang/srt/hardware_backend/mlx/sampling.py
+index 91bade80a4..52839a3c6b 100644
+--- a/python/sglang/srt/hardware_backend/mlx/sampling.py
++++ b/python/sglang/srt/hardware_backend/mlx/sampling.py
+@@ -31,8 +31,9 @@ Gaps against that backend:
+ from __future__ import annotations
+ 
+ import logging
++from collections import Counter
+ from dataclasses import dataclass
+-from typing import Any, Iterable, Optional, Sequence
++from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+ 
+ import mlx.core as mx
+ import numpy as np
+@@ -205,6 +206,77 @@ def penalty_rows(
+     return add, scale
+ 
+ 
++class DraftPenalty(NamedTuple):
++    """What a verify row needs beyond the request's rows: the penalties and the
++    output's token counts. A request with a min_new_tokens ban in force gets
++    none (its ban lifts at a length a draft may cross)."""
++
++    frequency: float
++    presence: float
++    repetition: float
++    counts: Mapping[int, int]
++
++
++def draft_penalty(
++    *,
++    output_ids: Sequence[int],
++    frequency: float,
++    presence: float,
++    repetition: float,
++    min_new_tokens: int,
++) -> Optional[DraftPenalty]:
++    if min_new_tokens > len(output_ids):
++        return None
++    return DraftPenalty(frequency, presence, repetition, Counter(output_ids))
++
++
++def draft_penalty_rows(
++    *,
++    add: Optional[mx.array],
++    scale: Optional[mx.array],
++    spec: DraftPenalty,
++    drafts: Sequence[int],
++    rows: int,
++    vocab_size: int,
++) -> tuple[Optional[mx.array], Optional[mx.array]]:
++    """[rows, vocab] (additive, scaling) rows for a verify forward.
++
++    Row i is the distribution after the first i drafts: the request's rows with
++    every token those drafts touch rewritten to penalty_rows' value for the
++    output plus them (same float32 arithmetic, so the rows are bit-equal).
++    """
++    freq, pres = np.float32(spec.frequency), np.float32(spec.presence)
++    additive = spec.frequency != 0.0 or spec.presence != 0.0
++    add_r, add_t, add_v, rep_r, rep_t = [], [], [], [], []
++    extra: dict[int, int] = {}
++    for i in range(1, rows):
++        t = int(drafts[i - 1])
++        if 0 <= t < vocab_size:
++            extra[t] = extra.get(t, 0) + 1
++        for tok, c in extra.items():
++            n = np.float32(spec.counts.get(tok, 0) + c)
++            if additive:
++                add_r.append(i)
++                add_t.append(tok)
++                add_v.append(-(freq * n + pres * np.float32(1.0)))
++            if spec.repetition != 1.0:
++                rep_r.append(i)
++                rep_t.append(tok)
++    adds = None
++    if add is not None or add_r:
++        base = add if add is not None else mx.zeros((vocab_size,), dtype=mx.float32)
++        adds = mx.repeat(base[None], rows, axis=0)
++        if add_r:
++            adds[mx.array(add_r), mx.array(add_t)] = mx.array(np.array(add_v, dtype=np.float32))
++    scales = None
++    if scale is not None or rep_r:
++        base = scale if scale is not None else mx.ones((vocab_size,), dtype=mx.float32)
++        scales = mx.repeat(base[None], rows, axis=0)
++        if rep_r:
++            scales[mx.array(rep_r), mx.array(rep_t)] = mx.array(spec.repetition, dtype=mx.float32)
++    return adds, scales
++
++
+ def apply_penalties(
+     logits32: mx.array, add: Optional[mx.array], scale: Optional[mx.array]
+ ) -> mx.array:
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index ea14f7677f..0e2fbe46f2 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     MlxLogprobSpec,
+     MlxStepLogprobs,
+     lazy_logprob_arrays,
++    draft_penalty,
+     penalty_rows,
+     request_penalized,
+     request_stop_ids,
+@@ -426,6 +427,7 @@ class MlxTpModelWorker(TpModelWorker):
+ 
+         Built from the request's output at launch, which is current because
+         penalized batches never chain (scheduler_mixin._mlx_batch_chain_safe).
++        The third part lets lookup decode penalize its verify rows (patch 083).
+         """
+         if not self._sampling_active(batch):
+             return
+@@ -448,6 +450,13 @@ class MlxTpModelWorker(TpModelWorker):
+                     row = (
+                         None if add is None else mx.array(add),
+                         None if scale is None else mx.array(scale),
++                        draft_penalty(
++                            output_ids=req.output_ids,
++                            frequency=sp.frequency_penalty,
++                            presence=sp.presence_penalty,
++                            repetition=sp.repetition_penalty,
++                            min_new_tokens=sp.min_new_tokens,
++                        ),
+                     )
+             rows[req.rid] = row
+         self._mlx_runner.set_request_penalties(rows)
+diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
+index a0b4113a98..8807d3145b 100644
+--- a/python/sglang/srt/hf_transformers/common.py
++++ b/python/sglang/srt/hf_transformers/common.py
+@@ -311,6 +311,20 @@ try:
+ except ImportError:
+     pass
+ 
++
++# The Qwen4 release names no processor_class, so AutoProcessor returns only the tokenizer;
++# its image (Qwen2-VL) and video processors are the ones Qwen3VLProcessor assembles.
++try:
++    from transformers import Qwen3VLProcessor
++
++    from sglang.srt.multimodal.customized_mm_processor_utils import (
++        _CUSTOMIZED_MM_PROCESSOR,
++    )
++
++    _CUSTOMIZED_MM_PROCESSOR["qwen4_moe"] = Qwen3VLProcessor
++except ImportError:
++    pass
++
+ # Bare register: `get_config` re-parses every registry entry through its own
+ # class, so AutoConfig need not resolve to it.
+ #
+diff --git a/python/sglang/srt/hf_transformers/processor.py b/python/sglang/srt/hf_transformers/processor.py
+index 4349e63d27..8f9e006302 100644
+--- a/python/sglang/srt/hf_transformers/processor.py
++++ b/python/sglang/srt/hf_transformers/processor.py
+@@ -481,6 +481,18 @@ def _get_processor(
+             tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
+         )
+     if config.model_type in ("inkling2", "inkling2_loop"):
++        from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++        if use_mlx():
++            # The MLX runner takes image blocks from its own processor (the tokenizer
++            # plus NumPy image steps), not the CUDA model's.
++            from sglang.srt.multimodal.processors.inkling2_mlx import (
++                Inkling2Processor as MlxInkling2Processor,
++            )
++
++            return MlxInkling2Processor.from_pretrained(
++                tokenizer_name, revision=revision, trust_remote_code=trust_remote_code
++            )
+         from sglang.srt.multimodal.inkling2.processor import Inkling2Processor
+ 
+         return Inkling2Processor.from_pretrained(
+diff --git a/python/sglang/srt/multimodal/processors/inkling2.py b/python/sglang/srt/multimodal/processors/inkling2.py
+index d6b7567097..ad6f767028 100644
+--- a/python/sglang/srt/multimodal/processors/inkling2.py
++++ b/python/sglang/srt/multimodal/processors/inkling2.py
+@@ -1,3 +1,4 @@
++from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+ from sglang.srt.models.inkling2 import (
+     Inkling2ForConditionalGeneration,
+     Inkling2LoopForConditionalGeneration,
+@@ -8,4 +9,9 @@ from sglang.srt.multimodal.inkling2.processor import (
+ 
+ 
+ class Inkling2MultimodalProcessor(_Inkling2Processor):
+-    models = [Inkling2ForConditionalGeneration, Inkling2LoopForConditionalGeneration]
++    # On the MLX backend ``processors/inkling2_mlx.py`` serves these architectures.
++    models = (
++        []
++        if use_mlx()
++        else [Inkling2ForConditionalGeneration, Inkling2LoopForConditionalGeneration]
++    )
+diff --git a/python/sglang/srt/multimodal/processors/inkling2_mlx.py b/python/sglang/srt/multimodal/processors/inkling2_mlx.py
+new file mode 100644
+index 0000000000..fa4375be90
+--- /dev/null
++++ b/python/sglang/srt/multimodal/processors/inkling2_mlx.py
+@@ -0,0 +1,215 @@
++"""SGLang multimodal processor for Inkling 2 on the MLX backend (patch 085).
++
++Inkling 2's processor (mlx-lm ``models/inkling2/processor.py``, the reference the MLX
++vision tower was checked against) does no resizing: an image is put on a canvas of
++whole 40 x 40 pixel blocks (``native_patch_size`` x ``adapter_merge_size``), the
++padding at -1 on the 0..255 scale, scaled to mean 0.5 / std 0.5, and takes one image
++token per block. Transparent pixels go on a gray checkerboard first. This module
++repeats those steps in NumPy, so the tokenizer process needs no MLX.
++
++The chat template writes one image token per image; ``assemble`` repeats it once per
++block and attaches each image's blocks as the item's feature: a float32 row per block,
++the block's (40, 40, 3) pixels flattened, with ``image_grid_thw`` = (1, rows, cols).
++The MLX runner rebuilds the image from the rows (``hardware_backend/mlx/
++inkling2_vision.py``).
++
++The tower attends over four native patches per block in one sequence, so a large
++photo costs both prompt tokens and tower memory: an image over
++``SGLANG_INKLING2_IMAGE_MAX_TOKENS`` blocks (default 1024, a 1280 x 1280 image) is
++scaled down, keeping its aspect ratio, until it fits.
++"""
++
++from __future__ import annotations
++
++import io
++import logging
++import math
++import os
++from typing import Any, Dict, List, Optional, Union
++
++import numpy as np
++import torch
++
++from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
++from sglang.srt.multimodal.modality import Modality
++from sglang.srt.multimodal.processors.base_processor import (
++    BaseMultimodalProcessor as SGLangBaseProcessor,
++)
++
++logger = logging.getLogger(__name__)
++
++IMAGE_TOKEN = "<|unused_200054|>"
++IMAGE_TOKEN_ID = 200054
++DEFAULT_MAX_TOKENS = 1024
++
++
++class Inkling2ForConditionalGeneration:
++    """Architecture name only: the processor registry matches by class name, and the
++    model itself is mlx-lm's."""
++
++
++class Inkling2LoopForConditionalGeneration:
++    """The looped checkpoints' architecture name (see above)."""
++
++
++class Inkling2Processor:
++    """What ``get_processor`` returns for inkling2 checkpoints (``hf_transformers/processor.py``
++    returns it on the MLX backend; transformers has no processor class for them): the tokenizer. The
++    image steps are this module's functions."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++
++    @classmethod
++    def from_pretrained(cls, path, *, revision=None, trust_remote_code=False, **kwargs):
++        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
++
++        return cls(get_tokenizer(path, revision=revision, trust_remote_code=trust_remote_code))
++
++
++def _cfg(obj: Any, name: str, default: Any = None) -> Any:
++    if obj is None:
++        return default
++    if isinstance(obj, dict):
++        return obj.get(name, default)
++    return getattr(obj, name, default)
++
++
++def composite_alpha(rgba: np.ndarray) -> np.ndarray:
++    """Transparent pixels on the reference's gray checkerboard (8-pixel squares)."""
++    height, width, _ = rgba.shape
++    y, x = np.ogrid[:height, :width]
++    background = np.where((x // 8 + y // 8) % 2 == 0, 204, 153)[..., None]
++    rgb, alpha = rgba[..., :3].astype(np.int32), rgba[..., 3:].astype(np.int32)
++    return ((rgb * alpha + background * (255 - alpha) + 127) // 255).astype(np.uint8)
++
++
++def load_image(data: Any, *, block: int, max_tokens: int) -> np.ndarray:
++    """A uint8 (H, W, 3) image from bytes, a path or a PIL image, scaled down when it
++    would take more than ``max_tokens`` blocks."""
++    from PIL import Image
++
++    if isinstance(data, Image.Image):
++        image = data
++    else:
++        if isinstance(data, str):
++            from sglang.srt.multimodal.media_io import read_local_media_file
++
++            path = data[len("file://") :] if data.startswith("file://") else data
++            data = read_local_media_file(path)
++        image = Image.open(io.BytesIO(bytes(data)))
++    image.load()
++    width, height = image.size
++    tokens = math.ceil(height / block) * math.ceil(width / block)
++    while tokens > max_tokens:
++        scale = math.sqrt(max_tokens / tokens) * 0.999
++        width, height = max(1, int(width * scale)), max(1, int(height * scale))
++        tokens = math.ceil(height / block) * math.ceil(width / block)
++    if (width, height) != image.size:
++        image = image.resize((width, height), resample=Image.Resampling.LANCZOS)
++    if not image.has_transparency_data:
++        return np.asarray(image.convert("RGB"))
++    return composite_alpha(np.asarray(image.convert("RGBA")))
++
++
++def image_blocks(image: np.ndarray, block: int) -> tuple[np.ndarray, int, int]:
++    """(rows * cols, block * block * 3) float32 blocks in raster order, rows, cols."""
++    if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
++        raise ValueError("Inkling 2 images must be uint8 (H, W, 3)")
++    height, width, _ = image.shape
++    rows, cols = math.ceil(height / block), math.ceil(width / block)
++    x = np.full((rows * block, cols * block, 3), -1.0, np.float32)
++    x[:height, :width] = image
++    x = (x * np.float32(1 / 255) - np.float32(0.5)) / np.float32(0.5)
++    x = x.reshape(rows, block, cols, block, 3).transpose(0, 2, 1, 3, 4)
++    return np.ascontiguousarray(x.reshape(rows * cols, block * block * 3)), rows, cols
++
++
++def _resolve(item: Any) -> Any:
++    """Request media (ImageData, data: / http(s) URLs) as bytes; paths, bytes and PIL
++    images pass through."""
++    from sglang.srt.multimodal.processors.inkling import _resolve_media_item
++
++    return _resolve_media_item(item)
++
++
++class Inkling2MultimodalProcessor(SGLangBaseProcessor):
++    # Registered on the MLX backend only; the CUDA model's processor
++    # (``processors/inkling2.py``) holds the names otherwise.
++    models = (
++        [Inkling2ForConditionalGeneration, Inkling2LoopForConditionalGeneration]
++        if use_mlx()
++        else []
++    )
++    # The tokenizer manager's own ids of the rendered chat prompt are the input.
++    prefer_tokenized_input = True
++
++    def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
++        super().__init__(hf_config, server_args, _processor, *args, **kwargs)
++        vision = _cfg(hf_config, "vision_config")
++        self.enabled = bool(vision)
++        self.block = int(_cfg(vision, "native_patch_size", 20)) * int(
++            _cfg(vision, "adapter_merge_size", 2)
++        )
++        self.IMAGE_TOKEN_ID = int(_cfg(hf_config, "image_token_id") or IMAGE_TOKEN_ID)
++        self.max_tokens = int(
++            os.environ.get("SGLANG_INKLING2_IMAGE_MAX_TOKENS", DEFAULT_MAX_TOKENS)
++        )
++
++    def assemble(self, input_ids: List[int], images: List[np.ndarray]) -> MultimodalProcessorOutput:
++        """Repeat each image token once per block of its image and attach the blocks."""
++        placeholders = sum(1 for t in input_ids if t == self.IMAGE_TOKEN_ID)
++        if placeholders != len(images):
++            raise ValueError(
++                f"Inkling 2: {placeholders} image token(s) in the prompt for "
++                f"{len(images)} image(s)"
++            )
++        out_ids: List[int] = []
++        mm_items: List[MultimodalDataItem] = []
++        pending = iter(images)
++        for tok in input_ids:
++            if tok != self.IMAGE_TOKEN_ID:
++                out_ids.append(tok)
++                continue
++            blocks, rows, cols = image_blocks(next(pending), self.block)
++            start = len(out_ids)
++            out_ids.extend([self.IMAGE_TOKEN_ID] * (rows * cols))
++            mm_items.append(
++                MultimodalDataItem(
++                    modality=Modality.IMAGE,
++                    feature=torch.from_numpy(blocks),
++                    offsets=[(start, start + rows * cols - 1)],
++                    model_specific_data={
++                        "image_grid_thw": torch.tensor([[1, rows, cols]], dtype=torch.long)
++                    },
++                )
++            )
++        return MultimodalProcessorOutput(
++            input_ids=out_ids, mm_items=mm_items, im_token_id=self.IMAGE_TOKEN_ID
++        )
++
++    async def process_mm_data_async(
++        self,
++        image_data: Optional[List[Union[str, bytes, Dict]]] = None,
++        audio_data: Optional[List[Union[str, bytes, Dict]]] = None,
++        input_text: Any = "",
++        request_obj: Any = None,
++        *args,
++        **kwargs,
++    ) -> Optional[MultimodalProcessorOutput]:
++        if audio_data:
++            raise ValueError("Inkling 2 on MLX takes text and images; audio is not supported.")
++        if not self.enabled:
++            raise ValueError("this Inkling 2 checkpoint has no vision_config")
++        if isinstance(input_text, str):
++            input_ids = self._tokenizer(input_text).input_ids
++        else:
++            input_ids = input_text
++        if isinstance(input_ids, torch.Tensor):
++            input_ids = input_ids.flatten().tolist()
++        images = [
++            load_image(_resolve(item), block=self.block, max_tokens=self.max_tokens)
++            for item in (image_data or [])
++        ]
++        return self.assemble(list(input_ids), images)
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 3efae45dd2..d61d1fb1ca 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -31,6 +31,11 @@ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneratio
+ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+ from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
+ from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
++
++
++class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
++    """The Qwen4 release's architecture name for the Qwen4-Exp schema (model_type
++    qwen4_moe); the processor registry matches processors by class name."""
+ from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+     with_exact_gpu_image_preprocess,
+@@ -243,6 +248,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+         Qwen3OmniMoeForConditionalGeneration,
+         Cosmos3ForConditionalGeneration,
+         Qwen4ExpForConditionalGeneration,
++        Qwen4MoeForConditionalGeneration,
+     ]
+ 
+     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+@@ -259,6 +265,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             "qwen3_5",
+             "qwen3_5_moe",
+             "qwen4_exp",
++            "qwen4_moe",
+             "intern_s2_preview",
+             "interns2_mobius",
+         ):
+@@ -485,6 +492,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             "qwen3_5",
+             "qwen3_5_moe",
+             "qwen4_exp",
++            "qwen4_moe",
+             "intern_s2_preview",
+             "interns2_mobius",
+             "cosmos3_omni",
+@@ -616,6 +624,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                 "qwen3_5",
+                 "qwen3_5_moe",
+                 "qwen4_exp",
++            "qwen4_moe",
+                 "intern_s2_preview",
+                 "cosmos3_omni",
+             ]
+@@ -1116,6 +1125,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             "qwen3_5",
+             "qwen3_5_moe",
+             "qwen4_exp",
++            "qwen4_moe",
+             "intern_s2_preview",
+             "interns2_mobius",
+             "cosmos3_omni",

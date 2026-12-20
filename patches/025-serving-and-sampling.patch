@@ -1,0 +1,1102 @@
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index f06f727ce6..9ab6313ca8 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -151,6 +151,8 @@ POSITIONAL_FIELD_ORDER = (
+     "tool_call_parser",
+     "tool_server",
+     "sampling_defaults",
++    "sampling_defaults_fallback",
++    "sampling_defaults_no_thinking",
+     "asr_max_buffer_seconds",
+     "asr_max_concurrent_sessions",
+     "preferred_sampling_params",
+diff --git a/python/sglang/srt/arg_groups/fields/serving.py b/python/sglang/srt/arg_groups/fields/serving.py
+index 5aabd2b94b..96dfdbf82b 100644
+--- a/python/sglang/srt/arg_groups/fields/serving.py
++++ b/python/sglang/srt/arg_groups/fields/serving.py
+@@ -254,6 +254,20 @@ class Serving(msgspec.Struct):
+             choices=["openai", "model"],
+         ),
+     ] = "model"
++    sampling_defaults_fallback: A[
++        Optional[str],
++        Arg(
++            help="json-formatted sampling parameters used as the model defaults when the checkpoint ships no generation_config.json. Only applies with '--sampling-defaults model'. Supported keys: temperature, top_p, top_k, min_p, repetition_penalty.",
++            type_parser=json.loads,
++        ),
++    ] = None
++    sampling_defaults_no_thinking: A[
++        Optional[str],
++        Arg(
++            help="json-formatted sampling parameters for chat requests that turn thinking off (chat_template_kwargs enable_thinking false, or reasoning_effort none) and send no sampling field: they replace the model's generation config for such a request; a request that sends any sampling field keeps the generation config. For a model card whose non-thinking profile differs from the generation config. Supported keys: temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty.",
++            type_parser=json.loads,
++        ),
++    ] = None
+     asr_max_buffer_seconds: A[
+         int,
+         "Maximum seconds of PCM audio the streaming ASR WebSocket handler will accumulate before closing the session with a buffer_overflow error. Guards against OOM when a client streams audio faster than inference can consume it. Default 60s.",
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 17e1c7e254..a248ebab31 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -787,6 +787,31 @@ def get_num_indexer_layers(config) -> int:
+     return getattr(config, "num_indexer_layers", 0)
+ 
+ 
++# The keys get_default_sampling_params reads from a generation config.
++_SAMPLING_DEFAULT_KEYS = (
++    "repetition_penalty",
++    "temperature",
++    "top_k",
++    "top_p",
++    "min_p",
++)
++
++
++def _parse_sampling_defaults_fallback(
++    fallback: Union[str, dict[str, Any], None],
++) -> dict[str, Any]:
++    if not fallback:
++        return {}
++    params = json.loads(fallback) if isinstance(fallback, str) else dict(fallback)
++    unknown = sorted(set(params) - set(_SAMPLING_DEFAULT_KEYS))
++    if unknown:
++        raise ValueError(
++            f"--sampling-defaults-fallback: unsupported keys {unknown}, "
++            f"expected a subset of {list(_SAMPLING_DEFAULT_KEYS)}"
++        )
++    return params
++
++
+ class ModelConfig:
+     def __init__(
+         self,
+@@ -816,6 +841,7 @@ class ModelConfig:
+         inkling2_loop_num_passes: Optional[int] = None,
+         inkling2_loop_share_cache: bool = False,
+         load_format: Optional[str] = None,
++        sampling_defaults_fallback: Union[str, dict[str, Any], None] = None,
+     ) -> None:
+         # Parse args
+         self.model_path = model_path
+@@ -827,6 +853,9 @@ class ModelConfig:
+         self.uocr_v2_default_context_len = uocr_v2_default_context_len
+         self.model_impl = model_impl
+         self.sampling_defaults = sampling_defaults
++        self.sampling_defaults_fallback = _parse_sampling_defaults_fallback(
++            sampling_defaults_fallback
++        )
+         self.quantize_and_serve = quantize_and_serve
+         self.is_multi_layer_eagle = is_multi_layer_eagle
+         self.disable_hybrid_swa_memory = disable_hybrid_swa_memory
+@@ -1283,6 +1312,7 @@ class ModelConfig:
+             quantization=quantization,
+             model_impl=cfg.model_impl,
+             sampling_defaults=cfg.sampling_defaults,
++            sampling_defaults_fallback=cfg.sampling_defaults_fallback,
+             quantize_and_serve=cfg.quantize_and_serve,
+             override_config_file=override_config_file,
+             is_multi_layer_eagle=cfg.enable_multi_layer_eagle,
+@@ -2769,7 +2799,15 @@ class ModelConfig:
+             return {}
+ 
+         if self.hf_generation_config is None:
+-            return {}
++            # A converted checkpoint can ship without generation_config.json;
++            # every request field left unset would then take the OpenAI default.
++            if self.sampling_defaults_fallback:
++                logger.info(
++                    "No generation_config.json in the checkpoint; default "
++                    "sampling params fall back to %s",
++                    self.sampling_defaults_fallback,
++                )
++            return dict(self.sampling_defaults_fallback)
+ 
+         config = self.hf_generation_config.to_dict()
+ 
+diff --git a/python/sglang/srt/dllm/algorithm/base.py b/python/sglang/srt/dllm/algorithm/base.py
+index 6d6420e905..d720b61318 100644
+--- a/python/sglang/srt/dllm/algorithm/base.py
++++ b/python/sglang/srt/dllm/algorithm/base.py
+@@ -144,7 +144,19 @@ class DllmAlgorithm:
+         next_token_ids_list = [
+             next_token_ids[i, start_list[i] :] for i in range(batch_size)
+         ]
+-        return out.logits_output, next_token_ids_list, None, None, out.can_run_graph
++        # Structured reads carry their per-position logprobs in the state.
++        read_states = (
++            states
++            if any(isinstance(s, dict) and s.get("read_only") for s in states)
++            else None
++        )
++        return (
++            out.logits_output,
++            next_token_ids_list,
++            None,
++            read_states,
++            out.can_run_graph,
++        )
+ 
+     def _run_fdfo(
+         self,
+diff --git a/python/sglang/srt/dllm/algorithm/gemma4_renoise.py b/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
+index 90257c623c..fad9bdd1b3 100644
+--- a/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
++++ b/python/sglang/srt/dllm/algorithm/gemma4_renoise.py
+@@ -59,6 +59,43 @@ def _denoiser_statistics_cuda(logits, temperatures, *, write_soft=False):
+     return *result, soft_probabilities
+ 
+ 
++def _diffusion_options(req) -> Optional[dict]:
++    custom = req.sampling_params.custom_params
++    opts = custom.get("diffusion") if isinstance(custom, dict) else None
++    return opts if isinstance(opts, dict) else None
++
++
++def _validate_diffusion_options(opts: dict, req) -> Optional[str]:
++    """Structured-read options: shapes against the served canvas."""
++    block_size = req.dllm_config.block_size
++    if req.dllm_config.first_done_first_out_mode:
++        return "diffusion options need the synchronous loop (no --dllm-fdfo)"
++    unknown = set(opts) - {"seed_canvas", "pinned", "max_steps", "read_only", "constrained"}
++    if unknown:
++        return f"unknown diffusion options {sorted(unknown)}"
++    canvas = opts.get("seed_canvas")
++    if canvas is not None and (
++        not isinstance(canvas, list)
++        or len(canvas) != block_size
++        or any(type(t) is not int or t < 0 for t in canvas)
++    ):
++        return f"diffusion.seed_canvas must be {block_size} non-negative token ids"
++    pinned = opts.get("pinned")
++    if pinned is not None and (
++        not isinstance(pinned, list)
++        or any(type(p) is not int or not 0 <= p < block_size for p in pinned)
++    ):
++        return f"diffusion.pinned must be canvas positions in [0, {block_size})"
++    if pinned and canvas is None:
++        return "diffusion.pinned needs diffusion.seed_canvas"
++    steps = opts.get("max_steps")
++    if steps is not None and (type(steps) is not int or steps < 1):
++        return "diffusion.max_steps must be a positive integer"
++    if opts.get("constrained") and not (req.return_logprob and req.logprob.token_ids_logprob):
++        return "diffusion.constrained needs return_logprob with token_ids_logprob"
++    return None
++
++
+ def _sample_denoiser(probabilities: torch.Tensor, generator: torch.Generator):
+     # The exponential-race formulation samples the same categorical distribution
+     # as multinomial. Probabilities come from softmax, so multinomial's repeated
+@@ -125,6 +162,13 @@ class Gemma4Renoise(DllmAlgorithm):
+     @classmethod
+     def validate_request(cls, req: Req) -> Optional[str]:
+         sp = req.sampling_params
++        opts = _diffusion_options(req)
++        if opts is not None:
++            error = _validate_diffusion_options(opts, req)
++            if error:
++                return error
++        # A read-only request reports the final canvas's logprobs.
++        read_only = bool(opts and opts.get("read_only"))
+         unsupported = [
+             name
+             for name, value, default in (
+@@ -147,9 +191,9 @@ class Gemma4Renoise(DllmAlgorithm):
+         unsupported.extend(
+             name
+             for name, value in (
+-                ("return_logprob", req.return_logprob),
++                ("return_logprob", req.return_logprob and not read_only),
+                 ("top_logprobs_num", req.logprob.top_logprobs_num),
+-                ("token_ids_logprob", req.logprob.token_ids_logprob),
++                ("token_ids_logprob", req.logprob.token_ids_logprob and not read_only),
+                 (
+                     "return_flat_raw_top_logprobs",
+                     req.return_flat_raw_top_logprobs,
+@@ -258,6 +302,7 @@ class Gemma4Renoise(DllmAlgorithm):
+ 
+     def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
+         device = forward_batch.input_ids.device
++        options = forward_batch.dllm_options or [None] * forward_batch.batch_size
+         states = []
+         for index in range(forward_batch.batch_size):
+             generator = torch.Generator(device=device)
+@@ -279,8 +324,54 @@ class Gemma4Renoise(DllmAlgorithm):
+                     "finished": False,
+                 }
+             )
++            self._apply_read_options(states[-1], options[index], device)
+         return states
+ 
++    def _apply_read_options(self, state: dict, opts: Optional[dict], device) -> None:
++        """Structured reads: seed the canvas, pin template positions, cap
++        the steps, restrict the vocabulary, and mark the read-only finish."""
++        state.update(
++            seed=None, pinned=None, allowed=None, constrained=False,
++            read_only=False, token_ids=[], read_logprobs=None,
++        )
++        if not opts:
++            return
++        canvas = opts.get("seed_canvas")
++        if canvas is not None:
++            seed = torch.tensor(canvas, dtype=state["current"].dtype, device=device)
++            state["current"] = seed
++            state["argmax"] = seed
++            state["seed"] = seed
++            positions = opts.get("pinned") or []
++            if positions:
++                pinned = torch.zeros(self.block_size, dtype=torch.bool, device=device)
++                pinned[torch.tensor(positions, dtype=torch.int64, device=device)] = True
++                state["pinned"] = pinned
++        steps = opts.get("max_steps")
++        if steps:
++            state["step"] = min(int(steps), self.max_denoising_steps)
++        ids = list(opts.get("_token_ids") or [])
++        state["token_ids"] = ids
++        if ids:
++            state["allowed"] = torch.tensor(ids, dtype=torch.int64, device=device)
++        state["constrained"] = bool(opts.get("constrained")) and bool(ids)
++        state["read_only"] = bool(opts.get("read_only"))
++
++    def _pin(self, state: dict, tokens: torch.Tensor) -> torch.Tensor:
++        pinned = state.get("pinned")
++        if pinned is None:
++            return tokens
++        return torch.where(pinned, state["seed"], tokens)
++
++    def _read_logprobs(self, state: dict, logits: torch.Tensor) -> None:
++        """Temperature-1 logprobs of the final canvas for the requested ids
++        (renormalized over them when constrained: the mask already did)."""
++        log_probabilities = torch.log_softmax(logits.float(), dim=-1)
++        chosen = log_probabilities.gather(1, state["current"][:, None].long())[:, 0]
++        allowed = state.get("allowed")
++        selected = log_probabilities[:, allowed] if allowed is not None else chosen[:, None]
++        state["read_logprobs"] = (selected.cpu().tolist(), chosen.cpu().tolist())
++
+     @torch.no_grad()
+     def prepare_inputs(
+         self,
+@@ -387,6 +478,12 @@ class Gemma4Renoise(DllmAlgorithm):
+             self._write_input_ids(forward_batch, states)
+             return [True] * len(states)
+ 
++        for index, state in enumerate(states):
++            if state.get("constrained") and not state["finished"]:
++                keep = torch.zeros(self.vocab_size, dtype=torch.bool, device=logits.device)
++                keep[state["allowed"]] = True
++                logits[index].masked_fill_(~keep, float("-inf"))
++
+         temperatures = self._temperatures(logits, states)
+         soft_probabilities = None
+         if logits.is_cuda:
+@@ -425,8 +522,10 @@ class Gemma4Renoise(DllmAlgorithm):
+                 device=logits.device,
+                 generator=generator,
+             )
+-            state["current"] = torch.where(selected[index], denoiser, random_canvas)
+-            argmax = argmax_tokens[index]
++            state["current"] = self._pin(
++                state, torch.where(selected[index], denoiser, random_canvas)
++            )
++            argmax = self._pin(state, argmax_tokens[index])
+             history = state["history"]
+             if self.stability_threshold == 0:
+                 stable = torch.ones((), dtype=torch.bool, device=logits.device)
+@@ -463,6 +562,8 @@ class Gemma4Renoise(DllmAlgorithm):
+             if state["finished"]:
+                 state["current"] = state["argmax"]
+                 state["self_conditioning"] = None
++                if state.get("read_only"):
++                    self._read_logprobs(state, logits[index])
+             else:
+                 state["self_conditioning"] = soft_embeds[index]
+         self._write_input_ids(forward_batch, states)
+diff --git a/python/sglang/srt/dllm/mixin/scheduler.py b/python/sglang/srt/dllm/mixin/scheduler.py
+index 1381a7c6ff..dde5ece858 100644
+--- a/python/sglang/srt/dllm/mixin/scheduler.py
++++ b/python/sglang/srt/dllm/mixin/scheduler.py
+@@ -166,6 +166,7 @@ class SchedulerDllmMixin:
+                     req.output_ids.extend(next_token_ids)
+                     req.update_finish_state(new_accepted_len=new_tokens)
+                     self._finish_dllm_request_if_needed(req, release_ops)
++                    self._finish_dllm_read(req, algo_states, idx, new_tokens)
+                     continue
+ 
+                 next_token_ids = result.next_token_ids[idx]
+@@ -221,6 +222,34 @@ class SchedulerDllmMixin:
+             dp_cooperation_info=batch.dp_cooperation_info,
+         )
+ 
++    def _finish_dllm_read(
++        self: Scheduler, req: Req, algo_states, idx: int, new_tokens: int
++    ) -> None:
++        """Structured read: attach the final canvas's per-position logprobs
++        and finish after this one block."""
++        state = (
++            algo_states[idx]
++            if isinstance(algo_states, list) and idx < len(algo_states)
++            else None
++        )
++        if not isinstance(state, dict) or not state.get("read_only"):
++            return
++        read = state.get("read_logprobs")
++        if (
++            read is not None
++            and req.return_logprob
++            and req.logprob.output_token_ids_logprobs_val is not None
++        ):
++            selected, chosen = read
++            ids = list(state.get("token_ids") or [])
++            emitted = req.output_ids[-new_tokens:]
++            for pos in range(new_tokens):
++                req.logprob.output_token_logprobs_val.append(chosen[pos])
++                req.logprob.output_token_logprobs_idx.append(emitted[pos])
++                req.logprob.output_token_ids_logprobs_val.append(selected[pos])
++                req.logprob.output_token_ids_logprobs_idx.append(ids)
++        req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
++
+     def _finish_dllm_request_if_needed(
+         self: Scheduler, req: Req, release_ops: List[Callable[[], None]]
+     ) -> None:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 14ba705f5b..390ef354fe 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import copy
+ import json
+ import logging
++import os
+ import time
+ import uuid
+ from collections import OrderedDict
+@@ -177,6 +178,38 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+ _QWEN4_THINK_START_TOKEN = "<think>"
+ _QWEN4_THINK_END_TOKEN = "</think>"
++# Agents compact under tool_choice "none" (oh-my-pi's handoff); dropping the tools
++# from the prompt there misses the cached conversation. =0 restores the drop.
++_TOOL_CHOICE_NONE_KEEPS_TOOLS = (
++    os.environ.get("SGLANG_TOOL_CHOICE_NONE_KEEPS_TOOLS", "1") != "0"
++)
++# Additive logit; far below any logit gap, so the opener is never sampled.
++_TOOL_CALL_OPENER_BIAS = -10000.0
++
++
++def _tool_call_opener_ids(detector, tokenizer) -> list[int]:
++    """Added-token ids that open a call in this detector's format.
++
++    Empty when an opener starts with ordinary text: a ban on that token would
++    also take it from prose, so those formats keep dropping the tools.
++    """
++    openers = {
++        detector.bot_token.strip(),
++        vars(detector).get("tool_call_start_token", "").strip(),
++    } - {""}
++    added = tokenizer.added_tokens_decoder
++    if not isinstance(added, dict):
++        # MistralCommonBackend: a method that raises; control tokens never encode from text.
++        return []
++    ids = set()
++    for opener in openers:
++        first = tokenizer.encode(opener, add_special_tokens=False)[:1]
++        if not first or first[0] not in added:
++            return []
++        if not opener.startswith(tokenizer.decode(first)):
++            return []
++        ids.add(first[0])
++    return sorted(ids)
+ 
+ 
+ class _ClosingStreamingResponse(StreamingResponse):
+@@ -630,16 +663,99 @@ class _InlineThinkSplitter:
+         return text, ""
+ 
+ 
++def _think_markers_special(tokenizer: Any, detector: Any) -> bool:
++    """Whether the tokenizer counts a reasoning detector's think delimiters as
++    special tokens, which skip_special_tokens removes before parsing."""
++    if tokenizer is None or detector is None:
++        return False
++    special = getattr(tokenizer, "all_special_tokens", None)
++    if not isinstance(special, (list, tuple, set, frozenset)):
++        return False
++    special = set(special)
++    markers = (
++        getattr(detector, "think_start_token", None),
++        getattr(detector, "think_end_token", None),
++    )
++    return any(m in special for m in markers if m)
++
++
++_NO_THINKING_SAMPLING_KEYS = (
++    "temperature",
++    "top_p",
++    "top_k",
++    "min_p",
++    "repetition_penalty",
++    "presence_penalty",
++    "frequency_penalty",
++)
++_NO_THINKING_PENALTY_KEYS = ("presence_penalty", "frequency_penalty")
++
++
++def parse_no_thinking_sampling_defaults(value) -> dict:
++    """``--sampling-defaults-no-thinking``: a dict of supported keys, {} when unset."""
++    if value is None:
++        return {}
++    if isinstance(value, str):
++        value = json.loads(value)
++    if not isinstance(value, dict):
++        raise ValueError("--sampling-defaults-no-thinking must be a JSON object")
++    unknown = sorted(set(value) - set(_NO_THINKING_SAMPLING_KEYS))
++    if unknown:
++        raise ValueError(
++            f"--sampling-defaults-no-thinking: unsupported keys {unknown}; "
++            f"supported: {', '.join(_NO_THINKING_SAMPLING_KEYS)}"
++        )
++    return dict(value)
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+     _default_sampling_params_logged = False
++    _no_thinking_logged = False
++    no_thinking_sampling_params: dict = {}
+ 
+     async def handle_request(self, request, raw_request):
+         if self._doc_splitter is not None:
+             return await self._doc_splitter.handle_request(request, raw_request)
+         return await super().handle_request(request, raw_request)
+ 
++    def _no_thinking_defaults(self, request: ChatCompletionRequest) -> dict:
++        """The non-thinking defaults when ``request`` turns thinking off and sends
++        no sampling field, else {}: a request that picks any of them (a gate's
++        temperature 0) keeps the model defaults for the rest."""
++        if not self.no_thinking_sampling_params:
++            return {}
++        if request.model_fields_set & set(_NO_THINKING_SAMPLING_KEYS):
++            return {}
++        kwargs = {
++            **self.default_chat_template_kwargs,
++            **(request.chat_template_kwargs or {}),
++        }
++        if kwargs.get("enable_thinking") is False:
++            return self.no_thinking_sampling_params
++        return {}
++
++    def _request_sampling_params(
++        self, request: ChatCompletionRequest, **kwargs
++    ) -> dict:
++        """request.to_sampling_params over the model defaults, with the
++        non-thinking defaults first when the request turns thinking off."""
++        no_thinking = self._no_thinking_defaults(request)
++        params = request.to_sampling_params(
++            model_generation_config=(
++                {**self.default_sampling_params, **no_thinking}
++                if no_thinking
++                else self.default_sampling_params
++            ),
++            **kwargs,
++        )
++        for key in _NO_THINKING_PENALTY_KEYS:
++            # Penalties default to 0 on the request, not None; none was sent.
++            if key in no_thinking:
++                params[key] = no_thinking[key]
++        return params
++
+     def __init__(
+         self,
+         tokenizer_manager: TokenizerManager,
+@@ -648,6 +764,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         super().__init__(tokenizer_manager)
+         self.template_manager = template_manager
+         self.tool_call_parser = self.tokenizer_manager.config_value("tool_call_parser")
++        # Per parser: the call-opener ids banned when tool_choice "none" keeps the tools.
++        self._tool_call_opener_cache: dict[str, list[int]] = {}
+         self.reasoning_parser = self.tokenizer_manager.config_value("reasoning_parser")
+         self.default_chat_template_kwargs = (
+             get_serving().default_chat_template_kwargs or {}
+@@ -667,6 +785,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                     self.reasoning_parser,
+                     e,
+                 )
++        # A tokenizer that marks the parser's think delimiters special (Qwen4)
++        # would have them stripped from the decoded text.
++        self._reasoning_markers_special = _think_markers_special(
++            self.tokenizer_manager.tokenizer, self._reasoning_detector
++        )
+ 
+         # Get default sampling parameters from model's generation config
+         self.default_sampling_params = (
+@@ -680,6 +803,16 @@ class OpenAIServingChat(OpenAIServingBase):
+                 f"Using default chat sampling params from model generation config: {self.default_sampling_params}",
+             )
+             OpenAIServingChat._default_sampling_params_logged = True
++        # Defaults for requests that turn thinking off (patch 084).
++        self.no_thinking_sampling_params = parse_no_thinking_sampling_defaults(
++            getattr(get_serving(), "sampling_defaults_no_thinking", None)
++        )
++        if self.no_thinking_sampling_params and not OpenAIServingChat._no_thinking_logged:
++            logger.info(
++                "Chat requests with thinking off take default sampling params %s",
++                self.no_thinking_sampling_params,
++            )
++            OpenAIServingChat._no_thinking_logged = True
+ 
+         # Check if the model is a GPT-OSS model
+         self.is_gpt_oss = (
+@@ -937,11 +1070,19 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+         Override in subclass to add custom encoding specs.
+         """
+-        return chat_encoding.resolve_chat_encoding_spec(
++        spec = chat_encoding.resolve_chat_encoding_spec(
+             hf_config=self.tokenizer_manager.model_config.hf_config,
+             tokenizer=self.tokenizer_manager.tokenizer,
+             tool_call_parser=self.tool_call_parser,
+         )
++        # The MLX backend serves Inkling 2 from the checkpoint's chat template: its
++        # processor expands the template's image token, which the renderer omits.
++        if spec == "inkling2":
++            from sglang.srt.hardware_backend.mlx.runtime import use_mlx
++
++            if use_mlx():
++                return None
++        return spec
+ 
+     @property
+     def encoding_adapter(self) -> Optional[chat_encoding_adapters.ChatEncodingAdapter]:
+@@ -1654,11 +1795,34 @@ class OpenAIServingChat(OpenAIServingBase):
+             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
+             and not prefers_prompt_ids
+         ):
+-            return "text", processed_messages.prompt
++            prompt = processed_messages.prompt
++            if prompt is None and isinstance(processed_messages.prompt_ids, list):
++                prompt = self.tokenizer_manager.tokenizer.decode(processed_messages.prompt_ids)
++            return "text", self._strip_template_bos(prompt)
+         if isinstance(processed_messages.prompt_ids, str):
+             return "text", processed_messages.prompt_ids
+         return "input_ids", processed_messages.prompt_ids
+ 
++    def _strip_template_bos(self, prompt: Any) -> Any:
++        """The rendered prompt without the template's leading BOS when the engine
++        encodes the text with a tokenizer that adds BOS itself (Gemma's, whose
++        add_bos_token SGLang restores), so the request starts with one BOS."""
++        tokenizer = self.tokenizer_manager.tokenizer
++        bos = getattr(tokenizer, "bos_token", None)
++        if (
++            not isinstance(prompt, str)
++            or not isinstance(bos, str)
++            or not bos
++            or not self._tokenizer_auto_adds_specials
++            or not prompt.startswith(bos)
++        ):
++            return prompt
++        try:
++            adds_bos = tokenizer.encode("")[:1] == [tokenizer.bos_token_id]
++        except Exception:
++            return prompt
++        return prompt[len(bos):] if adds_bos else prompt
++
+     def _can_reuse_text_only_prompt_ids(
+         self, processed_messages: MessageProcessingResult, is_multimodal: bool
+     ) -> bool:
+@@ -1757,9 +1921,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         # Process messages and apply chat template
+         processed_messages = self._process_messages(request, is_multimodal)
+         # Build sampling parameters
+-        sampling_params = request.to_sampling_params(
++        sampling_params = self._request_sampling_params(
++            request,
+             stop=processed_messages.stop,
+-            model_generation_config=self.default_sampling_params,
+             tool_call_constraint=processed_messages.tool_call_constraint,
+             renderer_handles_response_format=(
+                 self._encoding_adapter is not None
+@@ -2219,6 +2383,45 @@ class OpenAIServingChat(OpenAIServingBase):
+             and self.tokenizer_manager.config_value("grammar_backend") == "xgrammar"
+         )
+ 
++    def _tools_kept_under_tool_choice_none(
++        self, request: ChatCompletionRequest
++    ) -> tuple[Optional[list[dict]], Optional[tuple]]:
++        """The tools to render for a tool_choice "none" request (None drops them)
++        and the constraint to sample under (None for none).
++
++        Kept tools hold the prompt on the cached conversation's prefix. A format
++        whose call is decided at a message header (Inkling) gives a structural tag
++        that rules calls out; otherwise the call opener is banned through
++        logit_bias. Tool-call parsing stays off, as upstream does for "none".
++        """
++        if not (_TOOL_CHOICE_NONE_KEEPS_TOOLS and self.tool_call_parser):
++            return None, None
++        detector_class = FunctionCallParser.ToolCallParserEnum.get(
++            self.tool_call_parser
++        )
++        if detector_class is None or issubclass(
++            detector_class, ResponseTemplateToolDetector
++        ):
++            return None, None
++        none_tag = detector_class.tool_choice_none_structural_tag()
++        if none_tag is not None:
++            return [item.model_dump() for item in request.tools], ("structural_tag", none_tag)
++        if self.tool_call_parser not in self._tool_call_opener_cache:
++            detector = FunctionCallParser(
++                [], self.tool_call_parser, tokenizer=self.tokenizer_manager.tokenizer
++            ).detector
++            self._tool_call_opener_cache[self.tool_call_parser] = (
++                _tool_call_opener_ids(detector, self.tokenizer_manager.tokenizer)
++            )
++        opener_ids = self._tool_call_opener_cache[self.tool_call_parser]
++        if not opener_ids:
++            return None, None
++        bias = dict(request.logit_bias or {})
++        for token_id in opener_ids:
++            bias[str(token_id)] = _TOOL_CALL_OPENER_BIAS
++        request.logit_bias = bias
++        return [item.model_dump() for item in request.tools], None
++
+     def _requires_response_template_detokenization(
+         self, request: ChatCompletionRequest
+     ) -> bool:
+@@ -2253,6 +2456,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         effective_tools = self._effective_tools(request)
+ 
+         tools = None
++        none_constraint = None
+         if effective_tools and request.tool_choice != "none":
+             request.skip_special_tokens = False
+             if not isinstance(request.tool_choice, str):
+@@ -2265,6 +2469,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 tools = [item.model_dump() for item in request.tools]
+                 if self.tool_call_parser == "muse" and request._template_tools:
+                     tools = request._template_tools
++        elif effective_tools and request.tools:
++            tools, none_constraint = self._tools_kept_under_tool_choice_none(request)
+ 
+         # When input_ids are provided, skip template tokenization entirely;
+         # only stop tokens and tool_call_constraint are needed.
+@@ -2332,6 +2538,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         kimi_k3_tool_grammar = (
+             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
+         )
++        if none_constraint is not None:
++            tool_call_constraint = none_constraint
+         if effective_tools and request.tool_choice != "none":
+             if self.tool_call_parser and not glm_constraint:
+                 parser = FunctionCallParser(
+@@ -2821,11 +3029,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                 decoded_prompt = None
+ 
+             if is_multimodal:
+-                prompt = (
+-                    decoded_prompt
+-                    if decoded_prompt is not None
+-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+-                )
++                # [3090 072] decode lazily: _engine_prompt decodes only when the engine
++                # actually takes the text form (media attached, or ids not reusable). The
++                # eager decode of a 229K-token prompt was 8 % of a text-only agentic turn.
++                prompt = decoded_prompt
+ 
+         stop = request.stop
+         image_data = image_data if image_data else None
+@@ -2914,14 +3121,23 @@ class OpenAIServingChat(OpenAIServingBase):
+                     return_dict=False,
+                     **template_kwargs,
+                 )
+-                prompt_ids = parallel_prompt_encode(
+-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+-                )
+-        decoded_prompt = (
+-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
+-            if cache_key is not None
+-            else None
+-        )
++                inc = getattr(self.tokenizer_manager, "incremental_tokenizer", None)
++                if (
++                    inc is not None
++                    and inc.enabled
++                    and not (set(encode_kwargs or {}) - {"add_special_tokens"})
++                ):
++                    # [3090 072] reuse the previous turns' ids up to the last special-token boundary of
++                    # the shared prefix; only the tail is encoded (exact: HF splits on added tokens first).
++                    prompt_ids = inc.encode(
++                        rendered_prompt,
++                        add_special_tokens=(encode_kwargs or {}).get("add_special_tokens", True),
++                    )
++                else:
++                    prompt_ids = parallel_prompt_encode(
++                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
++                    )
++        decoded_prompt = None  # [3090 072] decoded on demand by _engine_prompt
+ 
+         if cache_key is not None:
+             self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+@@ -4157,6 +4373,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         Some reasoning parsers rely on special-token delimiters that would be
+         removed during detokenization when ``skip_special_tokens=True``.
+         """
++        if self._reasoning_markers_special:
++            request.skip_special_tokens = False
+         parser = self.reasoning_parser
+         if (
+             parser in ("apertus2509", "kimi_k3", "xing4_0", "inkling", "muse", "qwen4")
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+index 5f17cc3fa6..0b6293e55d 100644
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -417,6 +417,13 @@ class BaseFormatDetector(ABC):
+         constraints and parse the model's native output format instead."""
+         return False
+ 
++    @classmethod
++    def tool_choice_none_structural_tag(cls) -> Optional[StructuralTag]:
++        """A constraint that rules out tool calls. When set, a
++        ``tool_choice="none"`` request keeps its tools in the prompt (the same
++        prefix as its tool turns) and samples under this tag instead."""
++        return None
++
+     @classmethod
+     def parses_without_tools(cls) -> bool:
+         """Return True if tool-call markup is parsed even when a request
+diff --git a/python/sglang/srt/function_call/inkling_detector.py b/python/sglang/srt/function_call/inkling_detector.py
+index b453ca06c5..e44ee2d5bd 100644
+--- a/python/sglang/srt/function_call/inkling_detector.py
++++ b/python/sglang/srt/function_call/inkling_detector.py
+@@ -16,6 +16,8 @@ from sglang.srt.function_call.core_types import (
+ from sglang.srt.parser.inkling_tokenizer import (
+     CONTENT_INVOKE_TOOL_JSON,
+     CONTENT_INVOKE_TOOL_TEXT,
++    CONTENT_TEXT,
++    CONTENT_THINKING,
+     END_MESSAGE,
+     INKLING_CONTROL_TOKENS,
+     INKLING_SPECIAL_TOKEN_IDS,
+@@ -47,6 +49,52 @@ class InklingDetector(BaseFormatDetector):
+         self._stream_call_index = 0
+         self._raw_passthrough = False
+ 
++    @classmethod
++    def tool_choice_none_structural_tag(cls) -> StructuralTag:
++        """Every model message must open with a thinking or text kind.
++
++        A call is decided at the header: ``<|message_model|>`` followed by a
++        tool name. A tool-heavy context with its tools stripped still draws
++        calls, which reach the client as raw markup, and banning only the
++        invoke kinds leaves a headed message the parser drops.
++        """
++        ids = INKLING_SPECIAL_TOKEN_IDS
++        invoke = [ids[CONTENT_INVOKE_TOOL_JSON], ids[CONTENT_INVOKE_TOOL_TEXT]]
++        return StructuralTag.model_validate(
++            {
++                "type": "structural_tag",
++                "format": {
++                    "type": "token_triggered_tags",
++                    "trigger_tokens": [ids[MESSAGE_MODEL]],
++                    "exclude_tokens": invoke,
++                    "tags": [
++                        {
++                            "type": "tag",
++                            "begin": {"type": "token", "token": ids[MESSAGE_MODEL]},
++                            "content": {
++                                "type": "sequence",
++                                "elements": [
++                                    {
++                                        "type": "or",
++                                        "elements": [
++                                            {"type": "token", "token": ids[CONTENT_THINKING]},
++                                            {"type": "token", "token": ids[CONTENT_TEXT]},
++                                        ],
++                                    },
++                                    {
++                                        "type": "any_tokens",
++                                        "exclude_tokens": [ids[END_MESSAGE], ids[MESSAGE_MODEL]]
++                                        + invoke,
++                                    },
++                                ],
++                            },
++                            "end": {"type": "token", "token": ids[END_MESSAGE]},
++                        }
++                    ],
++                },
++            }
++        )
++
+     def has_tool_call(self, text: str) -> bool:
+         return self.bot_token in text or CONTENT_INVOKE_TOOL_TEXT in text
+ 
+diff --git a/python/sglang/srt/managers/incremental_tokenizer.py b/python/sglang/srt/managers/incremental_tokenizer.py
+new file mode 100644
+index 0000000000..26e04c348a
+--- /dev/null
++++ b/python/sglang/srt/managers/incremental_tokenizer.py
+@@ -0,0 +1,179 @@
++"""[3090 072] Incremental tokenization for append-only prompts (the agentic follow-up turn at depth).
++
++Every chat turn re-sends the whole conversation and the server re-tokenizes it from scratch: Flint's fast
++tokenizer runs at ~1.7 us/token, so a 253K-token turn pays ~420 ms of the 466 ms it costs after the split-KV
++route (qwen38 ~0.6 us/token). HF tokenizers split the text on added/special tokens *before* pre-tokenization and
++BPE and encode each segment independently, so for two texts that share a prefix the tokens up to the last added
++token inside the common prefix are identical. This cache keeps the last few (text, ids, added-token boundaries)
++and encodes only the tail after that boundary.
++
++Exactness conditions (checked once; the cache stays disabled otherwise): fast tokenizer; no added token with
++lstrip / rstrip / normalized / single_word (any of these lets a match reach outside its segment); for the
++add_special_tokens=True mode the post-processor must add only a prefix (BOS), never a suffix.
++Env: SGLANG_INCREMENTAL_TOKENIZE=1 enables, SGLANG_INCREMENTAL_TOKENIZE_VERIFY=1 also runs the full encode on
++every call and logs + returns it on any mismatch (gate runs).
++"""
++from __future__ import annotations
++
++import bisect
++import logging
++import os
++import threading
++import time
++from typing import List, Optional, Tuple
++
++logger = logging.getLogger(__name__)
++
++ENABLED = os.environ.get("SGLANG_INCREMENTAL_TOKENIZE", "0") not in ("", "0", "false", "False")
++VERIFY = os.environ.get("SGLANG_INCREMENTAL_TOKENIZE_VERIFY", "0") not in ("", "0", "false", "False")
++MAX_ENTRIES = int(os.environ.get("SGLANG_INCREMENTAL_TOKENIZE_ENTRIES", "8") or 8)
++MIN_CHARS = 4096  # below this a full encode is cheaper than the bookkeeping
++
++
++_BLOCK = 1 << 16
++
++
++def _common_prefix_len(a: str, b: str) -> int:
++    """Length of the common prefix: scan 64 K-char blocks forward (one C compare each, no copies of the
++    whole string), then binary-search inside the first differing block. Linear in the shared prefix,
++    not O(n log n) slice copies — this was 5 % of a 229K-token turn as a plain binary search."""
++    n = min(len(a), len(b))
++    if n == 0 or a[0] != b[0]:
++        return 0
++    lo = 0
++    while lo < n:
++        hi = min(lo + _BLOCK, n)
++        if a[lo:hi] != b[lo:hi]:
++            break
++        lo = hi
++    else:
++        return n
++    # a[lo:hi] differs: binary search the first mismatch inside the block
++    while hi - lo > 1:
++        mid = (lo + hi) // 2
++        if a[lo:mid] == b[lo:mid]:
++            lo = mid
++        else:
++            hi = mid
++    return lo
++
++
++class _Entry:
++    __slots__ = ("text", "ids", "ends", "ntoks", "mode")
++
++    def __init__(self, text, ids, ends, ntoks, mode):
++        self.text, self.ids, self.ends, self.ntoks, self.mode = text, ids, ends, ntoks, mode
++
++
++class IncrementalTokenizer:
++    def __init__(self, tokenizer, max_entries: int = MAX_ENTRIES, verify: bool = VERIFY):
++        self.tok = tokenizer
++        self.max_entries = max_entries
++        self.verify = verify
++        self._entries: List[_Entry] = []
++        self._lock = threading.Lock()
++        self.stats = {"calls": 0, "hits": 0, "reused_tokens": 0, "encoded_tokens": 0, "mismatches": 0, "saved_s": 0.0}
++        self.enabled, self.special_prefix_ok, why = self._check(tokenizer)
++        self._added = set(tokenizer.added_tokens_decoder.keys()) if self.enabled else set()
++        self._added_id = {str(t): i for i, t in tokenizer.added_tokens_decoder.items()} if self.enabled else {}
++        self._split_re = None
++        self._special_prefix = ()
++        if self.enabled:
++            import re
++
++            # leftmost-longest match of any added token = the tokenizer's own pre-split (no lstrip/rstrip/normalized)
++            self._split_re = re.compile("(" + "|".join(re.escape(t) for t in sorted(self._added_id, key=len, reverse=True)) + ")")
++            self._special_prefix = tuple(tokenizer("", add_special_tokens=True)["input_ids"])
++        if self.enabled:
++            logger.info("[072] incremental tokenizer on (%d added tokens, add_special_tokens mode %s)",
++                        len(self._added), "ok" if self.special_prefix_ok else "off")
++        else:
++            logger.info("[072] incremental tokenizer disabled: %s", why)
++
++    @staticmethod
++    def _check(tok) -> Tuple[bool, bool, str]:
++        if not getattr(tok, "is_fast", False):
++            return False, False, "not a fast tokenizer"
++        dec = getattr(tok, "added_tokens_decoder", None)
++        if not dec:
++            return False, False, "no added tokens"
++        for t in dec.values():
++            if t.lstrip or t.rstrip or t.normalized or t.single_word:
++                return False, False, f"added token {t.content!r} has lstrip/rstrip/normalized/single_word"
++        try:
++            probe = "a b"
++            with_sp = tok(probe, add_special_tokens=True)["input_ids"]
++            without = tok(probe, add_special_tokens=False)["input_ids"]
++            prefix_ok = len(with_sp) >= len(without) and with_sp[len(with_sp) - len(without):] == without
++        except Exception as e:  # noqa: BLE001
++            return False, False, f"probe failed: {e}"
++        return True, prefix_ok, ""
++
++    def _encode_full(self, text: str, add_special_tokens: bool):
++        """Encode ``text`` the way the tokenizer does — split on added tokens first (leftmost-longest, the
++        tokenizer's own pre-split), encode the plain segments as a batch, splice the added ids back in — and
++        return the added-token boundaries for free. No offset mapping (that made a full encode ~20 % slower)."""
++        parts = self._split_re.split(text) if self._split_re is not None else [text]
++        segs = parts[0::2]  # plain text between added tokens (may be empty)
++        toks = parts[1::2]  # the added tokens themselves, in order
++        if add_special_tokens and self._special_prefix:
++            ids = list(self._special_prefix)
++        else:
++            ids = []
++        enc = self.tok(segs, add_special_tokens=False)["input_ids"] if any(segs) else [[] for _ in segs]
++        ends, ntoks, pos = [], [], 0
++        for i, seg_ids in enumerate(enc):
++            ids.extend(seg_ids)
++            pos += len(segs[i])
++            if i < len(toks):
++                ids.append(self._added_id[toks[i]])
++                pos += len(toks[i])
++                ends.append(pos)
++                ntoks.append(len(ids))
++        return ids, ends, ntoks
++
++    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
++        if not self.enabled or (add_special_tokens and not self.special_prefix_ok) or len(text) < MIN_CHARS:
++            return self.tok(text, add_special_tokens=add_special_tokens)["input_ids"]
++        mode = bool(add_special_tokens)
++        t0 = time.perf_counter()
++        best = None  # (char_end, ntok, entry)
++        with self._lock:
++            self.stats["calls"] += 1
++            for e in self._entries:
++                if e.mode != mode or not e.ends:
++                    continue
++                lcp = len(e.text) if text.startswith(e.text) else _common_prefix_len(e.text, text)
++                j = bisect.bisect_right(e.ends, lcp) - 1
++                if j >= 0 and (best is None or e.ends[j] > best[0]):
++                    best = (e.ends[j], e.ntoks[j], e, j)
++        if best is None:
++            ids, ends, ntoks = self._encode_full(text, add_special_tokens)
++            self.stats["encoded_tokens"] += len(ids)
++            self._store(_Entry(text, ids, ends, ntoks, mode))
++            return ids
++        char_end, ntok, e, j = best
++        tail_ids, tail_ends, tail_ntoks = self._encode_full(text[char_end:], False)
++        ids = e.ids[:ntok] + tail_ids
++        ends = e.ends[: j + 1] + [char_end + c for c in tail_ends]
++        ntoks = e.ntoks[: j + 1] + [ntok + n for n in tail_ntoks]
++        self.stats["hits"] += 1
++        self.stats["reused_tokens"] += ntok
++        self.stats["encoded_tokens"] += len(tail_ids)
++        if self.verify:
++            full = self.tok(text, add_special_tokens=add_special_tokens)["input_ids"]
++            if full != ids:
++                self.stats["mismatches"] += 1
++                logger.error("[072] incremental tokenization MISMATCH (reused %d tokens, %d vs %d ids) — full encode returned",
++                             ntok, len(ids), len(full))
++                ids, ends, ntoks = self._encode_full(text, add_special_tokens)
++        self._store(_Entry(text, ids, ends, ntoks, mode))
++        self.stats["saved_s"] += max(0.0, ntok * 1e-6 - (time.perf_counter() - t0))  # rough: ~1 us/token full encode
++        return ids
++
++    def _store(self, entry: _Entry):
++        with self._lock:
++            # drop an older entry this one extends (same mode, prefix of the new text)
++            self._entries = [e for e in self._entries if not (e.mode == entry.mode and entry.text.startswith(e.text))]
++            self._entries.insert(0, entry)
++            del self._entries[self.max_entries:]
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index c0eed33d84..09dc7eb113 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -953,6 +953,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             )
+         else:
+             self.async_dynamic_batch_tokenizer = None
++        # [3090 072] exact incremental tokenization for append-only prompts (env-gated).
++        self.incremental_tokenizer = None
++        if self.tokenizer is not None:
++            from sglang.srt.managers.incremental_tokenizer import ENABLED as _INC_ON
++            from sglang.srt.managers.incremental_tokenizer import IncrementalTokenizer
++
++            if _INC_ON:
++                self.incremental_tokenizer = IncrementalTokenizer(self.tokenizer)
+ 
+         self._embedding_preserve_last_token_id = get_preserve_last_token_id(
+             tokenizer=self.tokenizer, is_generation=self.is_generation
+@@ -1549,7 +1557,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             and input_format == InputFormat.SINGLE_STRING
+         )
+ 
+-        if use_async_tokenizer:
++        inc = getattr(self, "incremental_tokenizer", None)
++        if (
++            inc is not None
++            and inc.enabled
++            and input_format == InputFormat.SINGLE_STRING
++            and not is_cross_encoder
++        ):
++            # [3090 072] same tokenizer call as the plain path, encoded against the previous prompts
++            input_ids = [inc.encode(tokenizer_input[0], add_special_tokens=True)]
++            token_type_ids = None
++        elif use_async_tokenizer:
+             logger.debug("Using async dynamic batch tokenizer for single text")
+             result = await self.async_dynamic_batch_tokenizer.encode(
+                 tokenizer_input[0], **tokenizer_kwargs
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index a240e4f274..f04b3d1bb8 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -508,6 +508,22 @@ def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
+     return (track_seqlen - prefix_len) // chunk_size * chunk_size
+ 
+ 
++def _dllm_request_options(reqs) -> Optional[List[Optional[dict]]]:
++    """Structured-read options per request, or None when no request sets them."""
++    options: List[Optional[dict]] = []
++    for req in reqs:
++        custom = req.sampling_params.custom_params
++        opts = custom.get("diffusion") if isinstance(custom, dict) else None
++        if isinstance(opts, dict):
++            opts = dict(opts)
++            ids = req.logprob.token_ids_logprob if req.return_logprob else None
++            opts["_token_ids"] = list(ids or [])
++            options.append(opts)
++        else:
++            options.append(None)
++    return options if any(o is not None for o in options) else None
++
++
+ @dataclass
+ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+     """Store all inputs of a forward pass."""
+@@ -695,6 +711,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+     # dLLM committed positions are immutable, including literal mask-token IDs.
+     # None when no request in the batch has a literal mask ID.
+     dllm_prompt_mask: Optional[torch.Tensor] = None
++    # Per-request structured-read options (sampling_params.custom_params
++    # ["diffusion"]: seed_canvas, pinned, max_steps, read_only, constrained)
++    # with the request's token_ids_logprob under "_token_ids"; None when no
++    # request in the batch sets them.
++    dllm_options: Optional[List[Optional[dict]]] = None
+ 
+     # For extend
+     extend_num_tokens: Optional[int] = None
+@@ -1288,6 +1309,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+         # encoding uses the ordinary EXTEND position path below.
+         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
+             block_size = batch.dllm_config.block_size
++            ret.dllm_options = _dllm_request_options(batch.reqs)
+             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32
+             positions = [
+                 i

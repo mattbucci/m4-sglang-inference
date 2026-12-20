@@ -26,7 +26,7 @@ import mlx.core as mx  # noqa: E402
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.inkling2") is None:
-    print("SKIP: this env's mlx-lm has no inkling2 (run in sglang-100-inkling)")
+    print("SKIP: this env's mlx-lm has no inkling2 (run in sglang-101-inkling)")
     raise SystemExit(0)
 
 from mlx_lm.models import inkling2  # noqa: E402

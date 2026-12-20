@@ -21,7 +21,7 @@ server.
      separate calls, several rows keep the separate calls, a member handed another
      input answers for it, and the sets are found under the other folds' classes.
 
-  python scripts/eval/test_qwen4_step_fold_unit.py   (sglang-100-qwen4 env)
+  python scripts/eval/test_qwen4_step_fold_unit.py   (sglang-101-qwen4 env)
 """
 import copy
 import os
@@ -43,7 +43,7 @@ from qwen4_tiny_config import CFG  # noqa: E402
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402

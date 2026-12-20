@@ -14,7 +14,7 @@ instance set is checked before a cell spends hours on it.
 Per instance: the spec's Python, whether the install succeeded, whether the
 package under test imports from the checkout, what `commit_setup` committed
 and ignored, and the seconds it took. Exit status 1 when an environment fails.
-Needs the `sglang-100` env (swebench, datasets) and network access.
+Needs the `sglang-101` env (swebench, datasets) and network access.
 """
 from __future__ import annotations
 

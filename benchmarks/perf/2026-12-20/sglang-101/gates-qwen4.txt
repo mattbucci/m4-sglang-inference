@@ -1,0 +1,24 @@
+# 2026-12-20 13:05 qwen4 on SGLang v1.0.1: gates
+  MLX decode submission in parts enabled: 4 of 40 layers submit early
+  MLX fused MoE router enabled: patched 40 blocks
+  MLX fused Qwen4 step enabled: patched 80 gated residuals and 40 decoder layers; hyper-connection reads in two launches on decode rows
+  MLX grouped decode linears enabled: hooked 80 modules
+  MLX lazy drafts enabled: the head's proposals run on the GPU with the verify forward
+  MLX lookup chain enabled: undrafted steps run chained on the ordinary decode path
+  MLX Qwen4 GatedDeltaNet decode kernel enabled: patched 30 layers
+  MLX Qwen4 MoE decode kernels enabled: patched 40 blocks; router logits from the bf16 weight
+  MLX Qwen4 MTP adaptive draft count: 0 to 3 per step (Qwen4 step costs)
+  MLX Qwen4 MTP head enabled: /Users/letsrtfm/AI/models/mtp-drafts/Qwen4-35B-A3B-mtp, 3 drafts per step, 8-bit head, wrong drafts cut at the last kept row
+  MLX Qwen4 sparse-attention decode kernels enabled: patched 10 layers
+  MLX Qwen4 vision enabled: image prompts in native cache mode
+  validate       rc=0    6s  --- 3/3 passed in 3.6s ---
+  thinking       rc=0    2s  THINKING VERIFIED
+  codegen        rc=0    2s  VERDICT: STRONG
+  defaults       rc=0    2s  VERDICT: STRONG
+  sessions       rc=0   42s  VERDICT: STRONG (4 conversations, worst follow-up 3.1 s, opening 21.43 s, code words ok)
+  vision         rc=0    2s  VERDICT: STRONG
+  tool_edit      rc=0    8s  VERDICT: STRONG
+  penalties      rc=0    5s  RESULT PASS
+  interleaved    rc=0   40s   "code_words_ok": true
+  failures: 0, tracebacks: 0
+GATES-DONE 13:07

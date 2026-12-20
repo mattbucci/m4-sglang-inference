@@ -14,7 +14,7 @@ random Qwen4 built from mlx-lm's own classes; no download, no server.
      fusion matches the upstream formula, a chain of drafts runs on its own cache, and
      MixerCapture taps the four streams before the final mixer.
 
-  python scripts/eval/test_qwen4_mtp_unit.py   (sglang-100-qwen4 env)
+  python scripts/eval/test_qwen4_mtp_unit.py   (sglang-101-qwen4 env)
 """
 import copy
 import sys
@@ -50,7 +50,7 @@ from qwen4_tiny_config import CFG  # noqa: E402
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402

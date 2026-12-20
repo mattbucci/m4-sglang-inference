@@ -9,7 +9,7 @@ a matching random loop adapter; the published bundles are parsed when on disk. N
   3. make_cache appends (T - 1) * core entries after the layers' own.
   4. The published mlx/default_t2 and default_t3 bundles load (~/AI/models/looped-qwen4).
 
-  python scripts/eval/test_qwen4_loop_unit.py   (sglang-100-qwen4 env)
+  python scripts/eval/test_qwen4_loop_unit.py   (sglang-101-qwen4 env)
 """
 import os
 import sys
@@ -42,7 +42,7 @@ from qwen4_tiny_config import CFG  # noqa: E402
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402

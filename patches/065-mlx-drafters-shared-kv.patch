@@ -1,0 +1,2094 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/decode_submit.py b/python/sglang/srt/hardware_backend/mlx/decode_submit.py
+index cbe777f059..311aaf3c51 100644
+--- a/python/sglang/srt/hardware_backend/mlx/decode_submit.py
++++ b/python/sglang/srt/hardware_backend/mlx/decode_submit.py
+@@ -10,8 +10,10 @@ final one. A marked layer submits its output as soon as the graph reaches it,
+ so the GPU runs the front of a step while the host builds the rest. The graph
+ and the order of its operations stay the same: results are bit-identical.
+ 
+-Opt-in (``SGLANG_MLX_DECODE_SUBMIT_PARTS=N``, N > 1). Only a step of one
+-token per request submits early; a prefill chunk keeps its one submission.
++Opt-in (``SGLANG_MLX_DECODE_SUBMIT_PARTS=N``, N > 1). A forward of up to
++``MAX_SUBMIT_TOKENS`` tokens per request submits early: a decode step and the
++verify forward of a drafted step, whose graph the host also builds while the
++GPU would otherwise idle. A prefill chunk keeps its one submission.
+ """
+ 
+ from __future__ import annotations
+@@ -19,14 +21,20 @@ from __future__ import annotations
+ from typing import Any, Sequence
+ 
+ import mlx.core as mx
++import mlx.nn as nn
+ 
+ _submit_classes: dict[type, type] = {}
+ 
++# A forward of at most this many tokens per request submits early: a decode
++# step (one token) and a drafter's verify forward (the anchor plus its drafts).
++# A prefill chunk is longer and keeps its one submission.
++MAX_SUBMIT_TOKENS = 16
++
+ 
+ def _call_and_submit(self, *args, **kwargs):
+     out = self._sglang_stock_call(*args, **kwargs)
+     hidden = out[0] if isinstance(out, tuple) and out else out
+-    if isinstance(hidden, mx.array) and hidden.ndim == 3 and hidden.shape[1] == 1:
++    if isinstance(hidden, mx.array) and hidden.ndim == 3 and 0 < hidden.shape[1] <= MAX_SUBMIT_TOKENS:
+         mx.async_eval(hidden)
+     return out
+ 
+@@ -50,13 +58,16 @@ def submit_layer_indices(*, num_layers: int, parts: int) -> list[int]:
+ def patch_decode_submit_layers(*, layers: Sequence[Any], parts: int) -> int:
+     """Make the boundary layers of ``parts`` even parts submit their output.
+ 
+-    Returns the number of layers that submit early. Idempotent.
++    Returns the number of layers that submit early: none when the entries are
++    not modules. Idempotent.
+     """
+     marked = tuple(_submit_classes.values())
+     done = sum(isinstance(layer, marked) for layer in layers)
+     if done:
+         return done
+     indices = submit_layer_indices(num_layers=len(layers), parts=parts)
++    if not all(isinstance(layers[index], nn.Module) for index in indices):
++        return 0
+     for index in indices:
+         layer = layers[index]
+         layer.__class__ = _submit_class(type(layer))
+diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+index 3cd5d1da97..221e7e7929 100644
+--- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
++++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
+@@ -42,6 +42,37 @@ INKLING2_FORWARD_MS = {
+ INKLING2_DRAFT_MS_PER_TOKEN = 1.2
+ 
+ 
++# Qwen3.8-27B-4bit (dense, DeltaNet hybrid) with the speculators DSpark draft:
++# ms per drafting step by verify rows, proposal included, at a 1K prompt
++# (benchmarks/perf/2026-11-29/qwen38-dspark/k*.json: tokens / tok/s / forwards).
++# A row past the first costs 15 to 48 ms against 68 ms for a plain step, with a
++# step up past five rows. The 27.5K row has two measured points (one row, five
++# rows); the others add the 1K increments to them.
++QWEN27B_STEP_MS = {
++    1024: {1: 68.0, 2: 84.0, 3: 98.0, 4: 126.0, 5: 146.0, 6: 194.0, 7: 228.0, 9: 269.0},
++    27528: {1: 75.0, 2: 92.0, 3: 108.0, 4: 138.0, 5: 166.0, 6: 214.0, 7: 248.0, 9: 289.0},
++}
++# Greedy acceptance of that draft by position, as run lengths h_1..h_8, from
++# the tokens kept per forward at 1 to 8 drafts on the same receipts.
++QWEN27B_RUN_RATES = (0.85, 0.70, 0.50, 0.40, 0.30, 0.25, 0.18, 0.13)
++
++
++# gemma-4-26b-a4b-it-4bit (MoE) with Google's assistant draft, early
++# submission on: ms per drafting step by verify rows, proposal included
++# (benchmarks/perf/2026-12-01/moe-step/gemma4-rows-k*.json: decode time over
++# forwards). A verify row costs two thirds of a plain step, so a draft pays
++# only above that acceptance.
++GEMMA4_MOE_STEP_MS = {
++    957: {1: 14.9, 2: 24.8, 3: 34.6},
++    7599: {1: 15.8, 2: 26.0, 3: 36.1},
++    27840: {1: 18.5, 2: 32.0, 3: 44.9},
++}
++# The prior is the acceptance of text the assistant follows well (code, 0.8 and
++# up), so a request starts out drafting and stops when its own acceptance says
++# so: starting from a low prior costs 16 undrafted steps per probe to recover.
++GEMMA4_MOE_RUN_RATES = (0.80, 0.72)
++
++
+ def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
+     """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
+     rates, prev = [], 1.0
+@@ -190,3 +221,20 @@ def inkling2_policy(max_drafts: int) -> DraftPolicy:
+         max_drafts=max_drafts,
+         cost=CostTable(INKLING2_FORWARD_MS, INKLING2_DRAFT_MS_PER_TOKEN),
+     )
++
++
++def qwen27b_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(QWEN27B_STEP_MS, 0.0),
++        prior=conditional_rates(QWEN27B_RUN_RATES),
++    )
++
++
++def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
++    return DraftPolicy(
++        max_drafts=max_drafts,
++        cost=CostTable(GEMMA4_MOE_STEP_MS, 0.0),
++        prior=conditional_rates(GEMMA4_MOE_RUN_RATES),
++        probe_every=8,
++    )
+diff --git a/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
+new file mode 100644
+index 0000000000..371f57eee4
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gdn_rollback.py
+@@ -0,0 +1,149 @@
++"""Cut a GatedDeltaNet layer's state back to a row inside a drafting forward.
++
++A recurrent state cannot be shortened, so a drafting forward on a hybrid that
++got a draft wrong used to restart from the state it began with and feed the
++kept rows again with the next forward: every miss cost the next forward its
++draft room. mlx-vlm's Qwen3.5 ``GatedDeltaNet`` can hand out what a call fed
++its delta rule (``gdn_sink``, the path its own speculative decoders use), and
++the conv state after a row is a slice of the conv input, so the caches can be
++put at the last kept row: the delta rule runs again over the kept rows only,
++from the state the forward started with, without the rest of the layer stack.
++
++mlx-vlm's sink path also writes the state after every row (3 MB a row and
++layer on a 27B: 1.4 GB for nine rows, 40 ms a forward whether or not a draft
++was wrong), so while a capture is armed its per-row kernel is replaced by the
++ordinary one, which is also the kernel the same rows take as a prompt chunk.
++
++``GatedDeltaStateCapture`` swaps the class of each listed layer's
++``linear_attn`` for one that passes a sink while armed; ``accept`` sets each
++layer cache to the state after ``kept`` rows of the recorded forward.
++"""
++
++from __future__ import annotations
++
++import inspect
++import sys
++from typing import Any
++
++import mlx.core as mx
++
++# Positions in the tuple mlx-vlm's GatedDeltaNet appends to its sink:
++# q, k, v, a, b, A_log, dt_bias, the state the call started from, mask,
++# conv input, conv kernel size, per-row states.
++_RULE_INPUTS = slice(0, 8)
++_MASK, _CONV_INPUT, _KERNEL_SIZE = 8, 9, 10
++_VERIFY_UPDATE = "_gated_delta_update_verify_decode"
++
++
++class GatedDeltaStateCapture:
++    def __init__(self, layers: list[Any], layer_indices: tuple[int, ...]):
++        self.layer_indices = tuple(layer_indices)
++        self.armed = False
++        self.records: dict[int, tuple] = {}
++        self._update = None
++        capture = self
++        for idx in self.layer_indices:
++            module = layers[idx].linear_attn
++            base = type(module)
++
++            def call(self, *args, _base=base, _idx=idx, **kwargs):
++                if not capture.armed or kwargs.get("gdn_sink") is not None:
++                    return _base.__call__(self, *args, **kwargs)
++                sink: list = []
++                kwargs["gdn_sink"] = sink
++                out = _base.__call__(self, *args, **kwargs)
++                entry = sink[-1]
++                if entry[_MASK] is None:
++                    capture.records[_idx] = (
++                        entry[_CONV_INPUT],
++                        int(entry[_KERNEL_SIZE]),
++                        tuple(entry[_RULE_INPUTS]),
++                    )
++                return out
++
++            module.__class__ = type(base.__name__, (base,), {"__call__": call})
++            self._skip_row_states(base)
++
++    def _skip_row_states(self, base: type) -> None:
++        """While armed, the sink path runs the ordinary delta-rule kernel and
++        records no per-row states."""
++        for cls in base.__mro__:
++            module = sys.modules.get(cls.__module__)
++            original = getattr(module, _VERIFY_UPDATE, None)
++            if original is None or getattr(original, "_sglang_capture", None) is self:
++                continue
++            update = getattr(module, "gated_delta_update", None)
++            if update is None:
++                continue
++            capture = self
++
++            def verify_update(*args, _original=original, _update=update, **kwargs):
++                if not capture.armed:
++                    return _original(*args, **kwargs)
++                out, state = _update(*args, **kwargs)
++                return out, state, None
++
++            verify_update._sglang_capture = self
++            setattr(module, _VERIFY_UPDATE, verify_update)
++            self._update = update
++            return
++
++    @classmethod
++    def build(
++        cls, layers: list[Any], layer_indices: tuple[int, ...]
++    ) -> "GatedDeltaStateCapture | None":
++        """A capture over ``layer_indices``, or None when one of them is not a
++        GatedDeltaNet layer that takes a state sink."""
++        if not layer_indices:
++            return None
++        for idx in layer_indices:
++            module = getattr(layers[idx], "linear_attn", None)
++            if module is None:
++                return None
++            try:
++                params = inspect.signature(type(module).__call__).parameters
++            except (TypeError, ValueError):
++                return None
++            if "gdn_sink" not in params:
++                return None
++        return cls(layers, layer_indices)
++
++    def arm(self) -> None:
++        self.records = {}
++        self.armed = True
++
++    def take(self) -> dict[int, tuple]:
++        """The armed forward's records; disarms."""
++        self.armed = False
++        records, self.records = self.records, {}
++        return records
++
++    def accept(self, *, cache: list[Any], records: dict[int, tuple], kept: int, rows: int) -> bool:
++        """Put every recorded layer cache at the state after ``kept`` of the
++        forward's ``rows`` rows. False (caches untouched) when the records do
++        not cover the layers or hold no state for that row."""
++        if set(records) != set(self.layer_indices) or not 0 < kept <= rows:
++            return False
++        if self._update is None:
++            return False
++        for idx, (conv_input, kernel_size, rule) in records.items():
++            if rule[0].shape[0] != 1 or rule[0].shape[1] != rows:
++                return False
++            if conv_input.shape[1] != rows + kernel_size - 1:
++                return False
++            if getattr(cache[idx], "lengths", None) is not None:
++                return False
++        for idx, (conv_input, kernel_size, rule) in records.items():
++            entry = cache[idx]
++            q, k, v, a, b, a_log, dt_bias, start = rule
++            # conv_input is the kept conv state followed by the forward's rows:
++            # the state after row r is the kernel_size - 1 rows ending at it.
++            entry[0] = mx.contiguous(conv_input[:, kept : kept + kernel_size - 1, :])
++            _, entry[1] = self._update(
++                q[:, :kept], k[:, :kept], v[:, :kept], a[:, :kept], b[:, :kept],
++                a_log, dt_bias, start, None, use_kernel=True,
++            )
++            offset = getattr(entry, "offset", None)
++            if isinstance(offset, int):
++                entry.offset = offset - (rows - kept)
++        return True
+diff --git a/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+new file mode 100644
+index 0000000000..d4b23aada0
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gemma_mtp_draft.py
+@@ -0,0 +1,140 @@
++"""Google's Gemma 4 assistant draft (multi-token prediction) on the regular runner.
++
++Each Gemma 4 model has a small "assistant" checkpoint (four layers, hidden
++1024 for the 31B): it reads the target's own keys and values (the last
++sliding-window layer's and the last full-attention layer's, no cache of its
++own), takes the target's final hidden state at the newest cached position
++plus the embedding of the token that followed it, and predicts the next
++tokens one at a time, feeding its own hidden state and token back in.
++
++The model class is mlx-vlm's (``speculative/drafters/gemma4_assistant``);
++this module gives it the draft-context interface the runner's lookup decode
++drives (``commit`` / ``propose``, as the DSpark drafts):
++
++* ``NormCapture`` records the output of the target's final norm on every
++  forward, the hidden state the assistant was trained on.
++* ``GemmaMtpContext`` keeps the hidden state of the newest committed position
++  and, to propose, reads the request's keys and values where the runner keeps
++  them.
++
++The target then checks the proposals in one forward, so the tokens are the
++target's own whatever the assistant proposed.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any, Callable
++
++import mlx.core as mx
++
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import draft_query
++
++ASSISTANT_MODEL_TYPES = ("gemma4_assistant", "gemma4_unified_assistant")
++
++
++def is_gemma_assistant(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("model_type") in ASSISTANT_MODEL_TYPES
++
++
++def load_gemma_assistant(draft_dir: str | Path, language_model: Any) -> Any:
++    """Load the assistant and bind the target's input embedding to it."""
++    from mlx_vlm.speculative.drafters import load_drafter
++
++    draft, kind = load_drafter(str(draft_dir), kind="mtp")
++    if kind != "mtp":
++        raise ValueError(f"{draft_dir} is not a multi-token-prediction draft ({kind})")
++    target_hidden = language_model.config.hidden_size
++    if draft.config.backbone_hidden_size != target_hidden:
++        raise ValueError(
++            f"assistant expects a target hidden size of "
++            f"{draft.config.backbone_hidden_size}, the target has {target_hidden}"
++        )
++    draft.bind(language_model)
++    mx.eval(draft.parameters())
++    return draft
++
++
++class NormCapture:
++    """Record the output of the target's final norm on every forward.
++
++    The norm instance gets a subclass whose ``__call__`` keeps its output
++    ``[B, rows, hidden]``. The runner's draft hooks read ``records_windows``
++    (no conv windows here).
++    """
++
++    records_windows = False
++    windows = None
++
++    def __init__(self, text_model: Any):
++        self.out: mx.array | None = None
++        capture = self
++        norm = text_model.norm
++        base = type(norm)
++
++        def call(self, *args, _base=base, **kwargs):
++            out = _base.__call__(self, *args, **kwargs)
++            capture.out = out
++            return out
++
++        norm.__class__ = type(base.__name__, (base,), {"__call__": call})
++
++    def taps(self) -> mx.array:
++        return self.out
++
++
++def _argmax(logits: mx.array) -> mx.array:
++    return mx.argmax(logits, axis=-1)
++
++
++class GemmaMtpContext:
++    """One request's draft context: the target's final hidden state at the
++    newest committed position, and the count of positions committed."""
++
++    # Only the newest position is read: a new context may start anywhere.
++    restartable = True
++
++    def __init__(self, draft: Any):
++        self.draft = draft
++        self.fed = 0
++        self.hidden: mx.array | None = None
++        self._read_kv: Callable[[], dict | None] | None = None
++
++    def bind_request(self, read_kv: Callable[[], dict | None]) -> None:
++        """``read_kv`` returns the request's shared keys and values by layer
++        type, holding exactly the committed positions."""
++        self._read_kv = read_kv
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add final hidden states ``[1, n, hidden]`` of positions ``start..``.
++        Only the newest is kept, so a context may start anywhere (a
++        prefix-cache hit has no hidden states for the cached prefix)."""
++        if self.hidden is None and start > self.fed:
++            self.fed = start
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        self.hidden = taps[:, -1:]
++        self.fed = start + taps.shape[1]
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        """Up to ``count`` greedy proposals after ``anchor``, the token that
++        follows position ``fed - 1`` and is not in the caches yet."""
++        tokens: list[int] = []
++        shared = self._read_kv() if self._read_kv is not None and count > 0 else None
++        if self.hidden is not None and shared is not None and self.fed > 0:
++            self.draft.set_shared_kv(shared, kv_offset=self.fed, position=self.fed - 1)
++            # Every key is visible to the draft's query: its full-attention
++            # layer takes the shared-load kernel where the target's does.
++            with draft_query():
++                block = self.draft.draft_block(
++                    anchor, self.hidden, None, count + 1, _argmax, greedy=True
++                )
++            tokens = [int(t) for t in block[0].tolist()]
++        return (tokens, None) if confidence else tokens
+diff --git a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+new file mode 100644
+index 0000000000..e2cc1b5489
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
+@@ -0,0 +1,192 @@
++"""Decode attention that loads each key once for two query heads of its group.
++
++MLX's vector SDPA kernel gives every query head its own simdgroup, and each
++one loads the keys and values of its KV head from memory. With grouped-query
++attention that is ``Hq / Hkv`` loads of the same bytes: on Gemma 4 31B's
++full-attention layers (32 query heads on 4 KV heads of width 512) a one-row
++visit over 29K keys moves 1.9 GB to use 241 MB, 9.5 ms at the bus rate.
++
++The split-KV kernels written for Inkling's verify rows
++(``inkling2_verify_attention``) already let one simdgroup carry several rows
++over a single load of each key. A query head of a group is such a row: this
++module hands the kernel ``[1, Hkv, rows * Hq / Hkv, D]`` queries with a
++grouping factor of 1, two per simdgroup (more per simdgroup measured slower:
++the registers of a 512-wide head run out). Per row the arithmetic is MLX's
++two-pass kernel step for step, so with MLX's own block count the output has
++the same bits; the visit above takes 1.7 ms.
++
++A one-row decode step reaches it from the attention wrapper. The several rows
++of a draft-verify forward go through the model's own attention call, so
++``install`` swaps the ``scaled_dot_product_attention`` a model module calls
++for one that takes this kernel while ``verify_rows()`` is open and the layer's
++cache holds the full context; each row then reads the keys up to its own
++position, which is the causal mask of that call. The Gemma 4 assistant draft
++reads the same keys with one query row per drafted token and no cache of its
++own; ``draft_query()`` covers that call.
++
++``SGLANG_MLX_GQA_SHARED_ATTENTION=0`` keeps MLX's kernel.
++"""
++
++from __future__ import annotations
++
++import os
++from contextlib import contextmanager
++from functools import cache
++from typing import Any
++
++import mlx.core as mx
++
++from sglang.srt.hardware_backend.mlx import inkling2_verify_attention as split_kv
++
++# Query heads one simdgroup carries over a shared key load.
++HEADS_PER_GROUP = 2
++# Below this many keys the launch is not worth it.
++MIN_KEYS = 1024
++# Where MLX's kernel falls away from the bus rate: wide heads in large groups.
++# A 2-way group of 256-wide heads over a 1,024-key window is 3.5x slower on
++# this kernel, and an 8-way group of 256-wide heads (Qwen3.6-35B-A3B) is even.
++MIN_GROUP = 4
++MIN_HEAD_WIDTH = 512
++# Verify rows times grouped heads the kernel is asked to carry.
++MAX_KERNEL_ROWS = 96
++
++
++@cache
++def enabled() -> bool:
++    return os.environ.get("SGLANG_MLX_GQA_SHARED_ATTENTION", "1") != "0"
++
++
++def shared_rows_attention(q: mx.array, k: mx.array, v: mx.array, *, scale: float):
++    """Attention of ``L`` consecutive query rows over a full-attention cache.
++
++    ``q`` is ``[1, Hq, L, D]``; ``k`` and ``v`` are ``[1, Hkv, S, D]`` holding
++    the rows' own keys last, so row ``r`` reads the first ``S - L + 1 + r``.
++    Returns ``[1, Hq, L, D]``, or None for shapes the kernel does not take
++    (the caller keeps MLX's path).
++    """
++    b, hq, length, d = q.shape
++    hkv, s = k.shape[1], k.shape[2]
++    gqa = hq // hkv if hkv else 0
++    rows = length * gqa
++    if (
++        not enabled()
++        or mx.default_device() != mx.gpu
++        or b != 1
++        or gqa < MIN_GROUP
++        or gqa % HEADS_PER_GROUP
++        or d < MIN_HEAD_WIDTH
++        or hq != gqa * hkv
++        or d % 32
++        or v.shape[-1] != d
++        or s - length + 1 < MIN_KEYS
++        or rows > MAX_KERNEL_ROWS
++        or q.dtype not in (mx.float16, mx.bfloat16)
++        or k.dtype != q.dtype
++        or v.dtype != q.dtype
++    ):
++        return None
++    dt = q.dtype
++    # MLX's block count for a one-row call of this grouping, so a one-row
++    # visit reduces its partial sums in MLX's order.
++    blocks = split_kv._blocks(s, gqa)
++    # Kernel rows are (query row, head of the group), query row outermost: a
++    # simdgroup's heads then share one key count and counts never decrease.
++    grouped = mx.contiguous(
++        q.reshape(1, hkv, gqa, length, d).transpose(0, 1, 3, 2, 4).reshape(1, hkv, rows, d)
++    )
++    n_keys = [s - length + 1 + r for r in range(length) for _ in range(gqa)]
++    groups = (rows + HEADS_PER_GROUP - 1) // HEADS_PER_GROUP
++    partials, sums, maxs = split_kv._pass1_shared()(
++        inputs=[
++            grouped,
++            k,
++            v,
++            _zero_bias(rows, hkv, dt),
++            _no_sink(rows, hkv, dt),
++            mx.array(n_keys, dtype=mx.int32),
++            mx.array([scale], dtype=mx.float32),
++        ],
++        template=[
++            ("T", dt), ("D", d), ("V", d), ("L", rows), ("HQ", hkv), ("GQA", 1),
++            ("R", 1), ("BLOCKS", blocks), ("RPS", HEADS_PER_GROUP),
++        ],
++        grid=(32 * hkv, 1, groups * blocks),
++        threadgroup=(32, 1, 1),
++        output_shapes=[(hkv * rows * blocks * d,), (hkv * rows * blocks,), (hkv * rows * blocks,)],
++        output_dtypes=[dt, mx.float32, mx.float32],
++    )
++    out = split_kv._pass2()(
++        inputs=[partials, sums, maxs, mx.array([blocks], dtype=mx.int32)],
++        template=[("T", dt), ("D", d), ("L", rows), ("HQ", hkv)],
++        grid=(1024 * hkv, rows, 1),
++        threadgroup=(1024, 1, 1),
++        output_shapes=[(1, rows, hkv, d)],
++        output_dtypes=[dt],
++    )[0]
++    # [1, L, gqa, Hkv, D] -> [1, Hkv, gqa, L, D] -> [1, Hq, L, D]
++    return out.reshape(1, length, gqa, hkv, d).transpose(0, 3, 2, 1, 4).reshape(1, hq, length, d)
++
++
++@cache
++def _zero_bias(rows: int, hkv: int, dt) -> mx.array:
++    # The kernel adds a relative bias band; one zero wide here.
++    return mx.zeros((1, rows, hkv, 1), dtype=dt)
++
++
++@cache
++def _no_sink(rows: int, hkv: int, dt) -> mx.array:
++    # The kernel's attention sink, at a score that adds nothing.
++    return mx.full((1, rows, hkv), float("-inf"), dtype=dt)
++
++
++_verify_rows = False
++
++
++@contextmanager
++def verify_rows():
++    """Open while a draft-verify forward is built: its rows are consecutive
++    text positions under a plain causal mask."""
++    global _verify_rows
++    _verify_rows, before = True, _verify_rows
++    try:
++        yield
++    finally:
++        _verify_rows = before
++
++
++_draft_query = False
++
++
++@contextmanager
++def draft_query():
++    """Open while a cache-less draft reads a target's keys with one query row
++    and every key visible (the Gemma 4 assistant's full-attention layer)."""
++    global _draft_query
++    _draft_query, before = True, _draft_query
++    try:
++        yield
++    finally:
++        _draft_query = before
++
++
++def install(module: Any, full_cache_type: type) -> bool:
++    """Route ``module.scaled_dot_product_attention`` through the kernel for
++    verify rows on caches of ``full_cache_type``. Returns whether it was
++    installed (once per module)."""
++    stock = getattr(module, "scaled_dot_product_attention", None)
++    if not enabled() or stock is None or getattr(stock, "_sglang_gqa_shared", False):
++        return False
++
++    def scaled_dot_product_attention(queries, keys, values, cache, scale, mask, **kwargs):
++        if not kwargs and (
++            (_verify_rows and type(cache) is full_cache_type and queries.shape[2] > 1)
++            or (_draft_query and cache is None and queries.shape[2] == 1)
++        ):
++            out = shared_rows_attention(queries, keys, values, scale=scale)
++            if out is not None:
++                return out
++        return stock(queries, keys, values, cache=cache, scale=scale, mask=mask, **kwargs)
++
++    scaled_dot_product_attention._sglang_gqa_shared = True
++    module.scaled_dot_product_attention = scaled_dot_product_attention
++    return True
+diff --git a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+index 32b8da5947..f7f39504da 100644
+--- a/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
++++ b/python/sglang/srt/hardware_backend/mlx/inkling2_loopcd.py
+@@ -23,11 +23,30 @@ thinking block skips its reference visits and keeps the first pass's state
+ instead; the next forward that needs a guided row runs the reference visits
+ over the kept rows and its own in one block, so a thinking token costs what it
+ costs without LoopCD.
++
++Options of the logit mode: a fixed strength (``adaptive=False``: ``w = w_max``
++on every guided row) and a plausibility cutoff (Yu et al., arXiv:2609.24196,
++after Li et al. 2023: a token under ``alpha`` times the final pass's largest
++probability is masked out of a guided row).
++
++LoopCD-Hidden (``patch_inkling2_loopcd_hidden``) contrasts ahead of the coda,
++
++    h' = h_R + w (h_R - h_1),    w = strength (0.25 by default),
++
++on the hidden state and on the block states the loop core wrote (the coda and
++the readout attend over them), in float32. The coda, the readout and the LM
++head run once: no reference visits and no cache entries for them. The weight
++is fixed (there is no unguided distribution to read a margin from) and per
++row: rows in a thinking block keep ``w = 0``, which leaves them bit for bit
++the stock model's. Every row of every forward is contrasted, prompt rows
++included, so a position's coda cache is the same whether it was prefilled or
++decoded. The design follows the R9700 rig's port (its patch 153).
+ """
+ 
+ from __future__ import annotations
+ 
+ import logging
++import math
+ from types import SimpleNamespace
+ from typing import Any
+ 
+@@ -37,6 +56,8 @@ logger = logging.getLogger(__name__)
+ 
+ # oMLX's setting for Inkling 2 Mini, from the paper's author.
+ MAX_STRENGTH = 0.5
++# LoopCD-Hidden's fixed strength (the R9700 port's default).
++HIDDEN_STRENGTH = 0.25
+ # Inkling's control alphabet starts here; <|content_thinking|> opens a thinking block.
+ FIRST_CONTROL_TOKEN = 199_998
+ THINKING_TOKEN = 200_008
+@@ -123,26 +144,183 @@ def guide(
+     thinking: mx.array | None,
+     *,
+     strength: float = MAX_STRENGTH,
++    adaptive: bool = True,
++    alpha: float = 0.0,
+     first_control: int = FIRST_CONTROL_TOKEN,
+ ) -> mx.array:
+-    """LoopCD-Logits with the adaptive rule. ``final`` and ``reference`` are float32
+-    logits ``[..., vocab]``. ``thinking`` (``[...]`` bool, or None to guide every
+-    position and token) switches the guide off inside thinking blocks and keeps
+-    control-token probabilities."""
+-    weight = strength * (1.0 - _top_two_margin(final))
++    """LoopCD-Logits. ``final`` and ``reference`` are float32 logits ``[..., vocab]``.
++    ``thinking`` (``[...]`` bool, or None to guide every position and token)
++    switches the guide off inside thinking blocks and keeps control-token
++    probabilities. ``adaptive`` scales the strength by one minus the final pass's
++    top-two probability margin; ``alpha`` masks the tokens of a guided row whose
++    final-pass probability is under alpha times the row's largest."""
++    weight = strength * (1.0 - _top_two_margin(final)) if adaptive else strength
++    implausible = None
++    if alpha > 0:
++        implausible = final < mx.max(final, axis=-1, keepdims=True) + math.log(alpha)
+     if thinking is None:
+-        return final + weight * (final - reference)
+-    weight = mx.where(thinking[..., None], 0.0, weight)
++        guided = final + weight * (final - reference)
++        return guided if implausible is None else mx.where(implausible, -mx.inf, guided)
++    thinking = thinking[..., None]
++    if implausible is not None:
++        # A row whose plausible tokens are all control tokens has nothing to guide.
++        thinking = thinking | mx.all(implausible[..., :first_control], axis=-1, keepdims=True)
++    weight = mx.where(thinking, 0.0, weight)
+     guided = final + weight * (final - reference)
++    if implausible is not None:
++        guided = mx.where(implausible & ~thinking, -mx.inf, guided)
+     return _keep_control_probabilities(final, guided, first_control)
+ 
+ 
++def contrast_hidden(
++    hidden: mx.array, blocks: mx.array, first_hidden: mx.array, first_blocks: mx.array, weight: mx.array
++) -> tuple[mx.array, mx.array]:
++    """LoopCD-Hidden: the final pass's hidden state ``[B, T, D]`` and block states
++    ``[N, B, T, D]`` pushed away from the first pass's, ``x' = x_R + w (x_R - x_1)``
++    in float32 with one weight per row (``[B, T]``). Block states both passes
++    share (the prelude's) come out as they went in, and so does a row of weight 0."""
++    weight = weight.astype(mx.float32)[..., None]
++
++    def push(final, first, w):
++        x = final.astype(mx.float32)
++        return (x + w * (x - first.astype(mx.float32))).astype(final.dtype)
++
++    return push(hidden, first_hidden, weight), push(blocks, first_blocks, weight[None])
++
++
++def _check_loop(language_model: Any, lm_base: type, attrs: dict) -> None:
++    """Swap the language model's class for one with ``attrs``; the patched loop must
++    reproduce mlx-lm's hidden states bit for bit, or the swap is undone and this raises."""
++    probe = mx.array([[1, 2, 3]], dtype=mx.int32)
++    stock = language_model(probe)
++    mx.eval(stock)
++    language_model.__class__ = type(lm_base.__name__, (lm_base,), attrs)
++    patched = language_model(probe)
++    mx.eval(patched)
++    if not bool(mx.array_equal(stock, patched).item()):
++        language_model.__class__ = lm_base
++        raise RuntimeError(
++            "LoopCD: the patched loop does not reproduce mlx-lm's hidden states; "
++            "TextModel._run_loop has changed, update inkling2_loopcd.py"
++        )
++
++
++def patch_inkling2_loopcd_hidden(
++    model: Any,
++    *,
++    guide_thinking: bool = False,
++    strength: float = HIDDEN_STRENGTH,
++    first_control: int = FIRST_CONTROL_TOKEN,
++    thinking_token: int = THINKING_TOKEN,
++) -> bool:
++    """Install LoopCD-Hidden on an mlx-lm Inkling 2 model. Returns False for a model
++    with fewer than two passes or no coda. With thinking excluded a request's cache
++    list ends with a :class:`ThinkingEntry` (flags only); otherwise the list is the
++    stock one."""
++    from mlx_lm.models.inkling2.layers import unweighted_rms_norm
++
++    language_model = model.model.language_model
++    args = language_model.args
++    if getattr(type(model), "_sglang_loopcd", False):
++        return True
++    if args.loop_config is None or args.loop_config["num_passes"] < 2:
++        return False
++    core = args.loop_core
++    if len(language_model.layers) - core.stop < 1:
++        return False
++    lm_base, model_base = type(language_model), type(model)
++    # The forward in progress: each row's contrast weight ([B, T]), None for the stock loop.
++    newest: dict[str, Any] = {"weight": None}
++
++    def _run_loop(self, hidden_states, cache, conv_mask):
++        caches = iter(cache)
++
++        def run(layers, hidden_states, block_states, bank=None):
++            for i, layer in enumerate(layers):
++                messages = None if bank is None else self.message_input(bank, i)
++                hidden_states, block_states = layer(
++                    hidden_states,
++                    block_states,
++                    cache=next(caches),
++                    conv_mask=conv_mask,
++                    messages=messages,
++                )
++            return hidden_states, block_states
++
++        prelude = run(self.layers[: core.start], hidden_states, None)
++        hidden_states, block_states = prelude
++        first_pass = None
++        for loop_pass in range(self.args.loop_config["num_passes"]):
++            bank = None
++            if loop_pass > 0:
++                bank = (
++                    block_states[prelude[1].shape[0] + 1 :],
++                    unweighted_rms_norm(hidden_states.astype(mx.float32)),
++                )
++                hidden_states, block_states = prelude
++            hidden_states, block_states = run(
++                self.layers[core.start : core.stop], hidden_states, block_states, bank
++            )
++            if loop_pass == 0:
++                first_pass = (hidden_states, block_states)
++        if newest["weight"] is not None:
++            hidden_states, block_states = contrast_hidden(
++                hidden_states, block_states, *first_pass, newest["weight"]
++            )
++        return run(self.layers[core.stop :], hidden_states, block_states)
++
++    def call(self, inputs, cache=None, **kwargs):
++        """The stock call with the loop's state contrasted ahead of the coda."""
++        if self.sharding_group is not None:
++            raise RuntimeError("LoopCD does not support a sharded LM head")
++        entry = cache[-1] if cache is not None and isinstance(cache[-1], ThinkingEntry) else None
++        if guide_thinking:
++            weight = mx.full(inputs.shape, strength, dtype=mx.float32)
++        else:
++            # Token values decide the weights, so they are read here: a chained
++            # step's input is evaluated before its graph is built.
++            token_rows = inputs.tolist()
++            held = entry.slots[0] if entry is not None else None
++            before = [f[-1] for f in held] if held else [False] * len(token_rows)
++            flags = tuple(
++                scan_thinking(r, b, first_control=first_control, thinking_token=thinking_token)
++                for r, b in zip(token_rows, before)
++            )
++            if entry is not None:
++                entry.slots[0] = flags
++            # Rows that all lie in a thinking block take the stock loop.
++            weight = None
++            if not all(all(f) for f in flags):
++                weight = mx.array([[0.0 if t else strength for t in f] for f in flags], dtype=mx.float32)
++        newest["weight"] = weight if strength else None
++        try:
++            return model_base.__call__(self, inputs, cache=cache[:-1] if entry is not None else cache, **kwargs)
++        finally:
++            newest["weight"] = None
++
++    def make_cache(self):
++        caches = model_base.make_cache(self)
++        if not guide_thinking:
++            caches.append(ThinkingEntry())
++        return caches
++
++    _check_loop(language_model, lm_base, {"_run_loop": _run_loop})
++    model.__class__ = type(
++        model_base.__name__,
++        (model_base,),
++        {"__call__": call, "make_cache": make_cache, "_sglang_loopcd": True},
++    )
++    return True
++
++
+ def patch_inkling2_loopcd(
+     model: Any,
+     *,
+     guide_thinking: bool = False,
+     lazy: bool = True,
+     strength: float = MAX_STRENGTH,
++    adaptive: bool = True,
++    alpha: float = 0.0,
+     first_control: int = FIRST_CONTROL_TOKEN,
+     thinking_token: int = THINKING_TOKEN,
+ ) -> bool:
+@@ -284,7 +462,10 @@ def patch_inkling2_loopcd(
+         thinking = None
+         if flags is not None:
+             thinking = mx.array([f[-1:] if last_only else f for f in flags])
+-        return guide(final, reference_logits, thinking, strength=strength, first_control=first_control)
++        return guide(
++            final, reference_logits, thinking,
++            strength=strength, adaptive=adaptive, alpha=alpha, first_control=first_control,
++        )
+ 
+     def make_cache(self):
+         window = self.args.text.sliding_window_size
+@@ -304,26 +485,14 @@ def patch_inkling2_loopcd(
+             caches.append(ThinkingEntry())
+         return caches
+ 
+-    probe = mx.array([[1, 2, 3]], dtype=mx.int32)
+-    stock = language_model(probe)
+-    mx.eval(stock)
+-    language_model.__class__ = type(
+-        lm_base.__name__,
+-        (lm_base,),
+-        {
+-            "_run_loop": _run_loop,
+-            "loopcd_num_visits": len(language_model.layer_visits) + num_reference,
+-        },
+-    )
+-    patched = language_model(probe)
+-    mx.eval(patched)
+-    newest["reference"] = None
+-    if not bool(mx.array_equal(stock, patched).item()):
+-        language_model.__class__ = lm_base
+-        raise RuntimeError(
+-            "LoopCD: the patched loop does not reproduce mlx-lm's hidden states; "
+-            "TextModel._run_loop has changed, update inkling2_loopcd.py"
++    try:
++        _check_loop(
++            language_model,
++            lm_base,
++            {"_run_loop": _run_loop, "loopcd_num_visits": len(language_model.layer_visits) + num_reference},
+         )
++    finally:
++        newest["reference"] = None
+     model.__class__ = type(
+         model_base.__name__,
+         (model_base,),
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+index f2c3d01159..2f755f07e2 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+@@ -315,6 +315,19 @@ class WindowedAttentionKVCache:
+         self.offset += S
+         return start, end
+ 
++    def trim(self, rows: int) -> None:
++        """Drop the newest ``rows`` tokens of the chunk just appended.
++
++        An append keeps the full trailing window in front of its chunk, so
++        after cutting rows of that chunk the buffer still holds the window
++        the remaining tokens need. Rows past the chunk cannot be cut: the
++        tokens before the kept window are gone.
++        """
++        if not 0 <= rows <= self._local:
++            raise ValueError(f"cannot trim {rows} of {self._local} buffered tokens")
++        self._local -= rows
++        self.offset -= rows
++
+     def update_and_fetch(
+         self, keys: mx.array, values: mx.array
+     ) -> tuple[mx.array, mx.array]:
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index d1da15cba5..36264eaaec 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -21,6 +21,7 @@ from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+     get_num_kv_heads,
+     shares_key_value_projection,
+ )
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import shared_rows_attention
+ from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_cache import (
+     ContiguousAttentionKVCache,
+     WindowedAttentionKVCache,
+@@ -379,30 +380,39 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         for i in range(B):
+             layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+-
+             k_all, v_all = layer_caches[i].get_kv(window)
+-
+-            pad = pad_sizes[i]
+-            if pad > 0:
+-                k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
+-                v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
+-                k_all = mx.concatenate([k_all, k_pad], axis=2)
+-                v_all = mx.concatenate([v_all, v_pad], axis=2)
+-
+             all_k.append(k_all)
+             all_v.append(v_all)
+ 
+-        keys_b = mx.concatenate(all_k, axis=0)
+-        values_b = mx.concatenate(all_v, axis=0)
+-
+-        output = mx.fast.scaled_dot_product_attention(
+-            queries,
+-            keys_b,
+-            values_b,
+-            scale=self._scale,
+-            mask=attn_mask,
+-            **self._sink_kwargs,
+-        )
++        output = None
++        if window is None and not self._sink_kwargs:
++            # Grouped-query heads share each key load (gqa_shared_attention.py),
++            # one launch per request over its own keys, so nothing is padded.
++            rows = [
++                shared_rows_attention(
++                    queries[i : i + 1], all_k[i], all_v[i], scale=self._scale
++                )
++                for i in range(B)
++            ]
++            if all(row is not None for row in rows):
++                output = rows[0] if B == 1 else mx.concatenate(rows, axis=0)
++        if output is None:
++            for i in range(B):
++                pad = pad_sizes[i]
++                if pad > 0:
++                    k_all, v_all = all_k[i], all_v[i]
++                    k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
++                    v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
++                    all_k[i] = mx.concatenate([k_all, k_pad], axis=2)
++                    all_v[i] = mx.concatenate([v_all, v_pad], axis=2)
++            output = mx.fast.scaled_dot_product_attention(
++                queries,
++                mx.concatenate(all_k, axis=0),
++                mx.concatenate(all_v, axis=0),
++                scale=self._scale,
++                mask=attn_mask,
++                **self._sink_kwargs,
++            )
+ 
+         output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
+         if gate is not None:
+diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+index f34c1d532c..5caa0be087 100644
+--- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
++++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
+@@ -154,6 +154,8 @@ class LookupStream:
+         "proposed_draft_ct",
+         "correct_draft_ct",
+         "replay_row_ct",
++        "draft_s",
++        "verify_s",
+     )
+ 
+     def __init__(self, *, tokens: list[int], stop_ids: frozenset[int], limit: int):
+@@ -172,6 +174,9 @@ class LookupStream:
+         self.correct_draft_ct = 0
+         # Rows a forward ran again after a hybrid's rollback.
+         self.replay_row_ct = 0
++        # Wall time proposing drafts, and waiting on drafting forwards.
++        self.draft_s = 0.0
++        self.verify_s = 0.0
+ 
+     def propose(self, max_rows: int) -> list[int]:
+         """The guess for the tokens after the stream's end; may be empty."""
+@@ -226,6 +231,12 @@ class LookupStream:
+             f"ordinary forwards, {self.correct_draft_ct} of "
+             f"{self.proposed_draft_ct} drafted tokens kept, "
+             f"{self.replay_row_ct} rows replayed"
++            + (
++                f"; per drafting forward {1e3 * self.draft_s / self.draft_forward_ct:.1f} ms "
++                f"proposing, {1e3 * self.verify_s / self.draft_forward_ct:.1f} ms waiting on it"
++                if self.draft_forward_ct and self.draft_s
++                else ""
++            )
+         )
+ 
+ 
+@@ -247,3 +258,5 @@ class LookupStep(msgspec.Struct):
+     # a rejected draft suffix is cut in place instead of replayed.
+     windows: Any = None
+     rows: int = 0
++    # Hybrids: GatedDeltaNet states per row of the forward (gdn_rollback.py).
++    gdn: Any = None
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index f1f9d62fb9..fed797a786 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -78,6 +78,8 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+     ensure_remote_code_allowed,
+     resolve_model_directory,
+ )
++from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
++from sglang.srt.hardware_backend.mlx import sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx.inkling2_loopcd import trim_thinking
+@@ -110,12 +112,15 @@ from sglang.srt.runtime_context import (
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def _recurrent_state_elements(module: Any) -> int | None:
+-    """Elements of one request's state for a known recurrent mixer, or None.
++def _recurrent_state_elements(module: Any) -> tuple[int, int] | None:
++    """Elements of one request's state for a known recurrent mixer, as
++    ``(conv, matrix)``, or None.
+ 
+     Gated DeltaNet (Qwen3-Next / 3.5 / 3.6): conv ``(kernel - 1, conv_dim)``
+     and a ``(v_heads, v_dim, k_dim)`` matrix. Mamba2 (NemotronH): conv
+     ``(kernel - 1, conv_dim)`` and a ``(heads, head_dim, state)`` matrix.
++    The conv rows are at the activation dtype; both libraries keep the
++    matrix in float32 whatever the weights are.
+     """
+     kernel = getattr(module, "conv_kernel_size", None)
+     conv_dim = getattr(module, "conv_dim", None)
+@@ -125,11 +130,11 @@ def _recurrent_state_elements(module: Any) -> int | None:
+     names = ("num_v_heads", "head_v_dim", "head_k_dim")
+     if all(isinstance(getattr(module, n, None), int) for n in names):
+         heads, v_dim, k_dim = (getattr(module, n) for n in names)
+-        return conv + heads * v_dim * k_dim
++        return conv, heads * v_dim * k_dim
+     names = ("num_heads", "head_dim", "ssm_state_size")
+     if all(isinstance(getattr(module, n, None), int) for n in names):
+         heads, head_dim, state = (getattr(module, n) for n in names)
+-        return conv + heads * head_dim * state
++        return conv, heads * head_dim * state
+     return None
+ 
+ 
+@@ -269,6 +274,18 @@ class MlxModelRunner:
+     # DSpark draft and its tap capture (SGLANG_MLX_DSPARK_DRAFT), None when off.
+     _dspark = None
+     _dspark_capture = None
++    # Hybrid drafting: GatedDeltaNet states per row of a drafting forward
++    # (gdn_rollback.py), None when a wrong draft restarts from the forward's start.
++    _gdn_capture = None
++    # Prompt forwards whose next-token row held NaN (lazy flags by request,
++    # then the requests found broken): see _note_prompt_row.
++    _prompt_nan_guard = False
++    _prompt_nan_inject = 0
++    # Lookup decode on sliding-window layers: a wrong draft's rows are cut from
++    # the windowed caches (set by the Gemma 4 assistant draft).
++    _lookup_trims_windows = False
++    # Gemma 4 assistant draft: the layers whose keys and values it reads.
++    _mtp_kv_layers: tuple[int, int, int] | None = None
+     _dspark_context_cls = None
+     # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
+     _dspark_policy = None
+@@ -444,21 +461,39 @@ class MlxModelRunner:
+         )
+         self._has_snapshot_state = bool(self._snapshot_layer_indices)
+         # One process-wide block count per decode step: only for models whose
+-        # attention layers all read the full context.
++        # attention layers read the full context or a window the one-row
++        # kernel takes in a single pass (no blocks to set).
+         self._sdpa_block_ladder = SdpaBlockLadder(
+             envs.SGLANG_MLX_SDPA_BLOCK_LADDER.get()
+-            and not self._cache_layout.has_sliding_window_layers
++            and all(
++                (self._cache_layout.window_size(idx) or 0)
++                < sdpa_blocks.TWO_PASS_MIN_KEYS
++                for idx in self._cache_layout.swa_attention_layer_indices
++            ),
++            narrow=self._full_attention_is_narrow(),
+         )
+         # Optional: a decode step reaches the GPU in parts
+         # (SGLANG_MLX_DECODE_SUBMIT_PARTS, decode_submit.py).
+         submit_parts = envs.SGLANG_MLX_DECODE_SUBMIT_PARTS.get()
+         if submit_parts > 1:
++            # Native cache mode lays out cache entries, not layers: the
++            # language model's own layer list is the one to mark.
++            submit_layers = (
++                getattr(
++                    getattr(getattr(self.model, "model", None), "language_model", None),
++                    "layers",
++                    None,
++                )
++                or ()
++                if self._native_cache_only
++                else self._cache_layout.layers
++            )
+             n_patched = patch_decode_submit_layers(
+-                layers=self._cache_layout.layers, parts=submit_parts
++                layers=submit_layers, parts=submit_parts
+             )
+             logger.info(
+                 f"MLX decode submission in parts enabled: {n_patched} of "
+-                f"{self._cache_layout.num_layers} layers submit early"
++                f"{len(submit_layers)} layers submit early"
+             )
+         if self._cache_layout.has_auxiliary_state and not self._native_cache_only:
+             self._maybe_adapt_compact_cache_model()
+@@ -543,6 +578,15 @@ class MlxModelRunner:
+         self._dspark_capture = None
+         self._dspark_ctx: dict[str, Any] = {}
+         self._maybe_load_dspark()
++        self._maybe_capture_gdn_states()
++        # A prompt whose next-token row holds NaN is aborted and kept out of
++        # the prefix caches (SGLANG_MLX_PREFILL_NAN_GUARD=0 serves it as
++        # before; SGLANG_MLX_PREFILL_NAN_INJECT=N reports the Nth prompt
++        # broken, for the gate).
++        self._prompt_nan_guard = os.environ.get("SGLANG_MLX_PREFILL_NAN_GUARD", "1") != "0"
++        self._prompt_nan_inject = int(os.environ.get("SGLANG_MLX_PREFILL_NAN_INJECT", "0"))
++        self._prompt_nan_flags: dict[str, Any] = {}
++        self._prompt_nan_found: set[str] = set()
+         # Native cache mode's prefix cache (SGLANG_MLX_NATIVE_PREFIX_CACHE): saved
+         # cache lists by token prefix, see native_prefix_cache.py.
+         self._native_prefixes = self._new_native_prefix_cache()
+@@ -608,14 +652,19 @@ class MlxModelRunner:
+         return False
+ 
+     def _maybe_patch_inkling2_loopcd(self) -> None:
+-        """LoopCD-Logits (arXiv:2610.02185) for a looped Inkling 2, off by default.
++        """LoopCD (arXiv:2610.02185) for a looped Inkling 2, off by default.
+ 
+         SGLANG_MLX_INKLING_LOOPCD=1 contrasts the last loop pass with the first when
+         choosing each token (hardware_backend/mlx/inkling2_loopcd.py);
+         SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING=1 guides thinking blocks and control
+         tokens too; SGLANG_MLX_INKLING_LOOPCD_STRENGTH sets the maximum strength;
+         SGLANG_MLX_INKLING_LOOPCD_LAZY=0 runs the reference visits on every token
+-        of a thinking block instead of once when it closes.
++        of a thinking block instead of once when it closes;
++        SGLANG_MLX_INKLING_LOOPCD_ADAPTIVE=0 holds the strength fixed;
++        SGLANG_MLX_INKLING_LOOPCD_ALPHA sets a plausibility cutoff.
++        SGLANG_MLX_INKLING_LOOPCD_MODE=hidden contrasts the loop's state ahead of
++        the coda instead of the logits: no reference visits, fixed strength
++        (default 0.25).
+         """
+         if os.environ.get("SGLANG_MLX_INKLING_LOOPCD", "0") != "1":
+             return
+@@ -625,24 +674,50 @@ class MlxModelRunner:
+             logger.warning("SGLANG_MLX_INKLING_LOOPCD needs a looped Inkling 2 model; ignored")
+             return
+         from sglang.srt.hardware_backend.mlx.inkling2_loopcd import (
++            HIDDEN_STRENGTH,
+             MAX_STRENGTH,
+             patch_inkling2_loopcd,
++            patch_inkling2_loopcd_hidden,
+         )
+ 
++        mode = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_MODE", "logits")
++        if mode not in ("logits", "hidden"):
++            raise ValueError(f"SGLANG_MLX_INKLING_LOOPCD_MODE: unknown mode {mode!r}")
+         guide_thinking = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_GUIDE_THINKING", "0") == "1"
++        if mode == "hidden":
++            strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", HIDDEN_STRENGTH))
++            if not patch_inkling2_loopcd_hidden(
++                self.model, guide_thinking=guide_thinking, strength=strength
++            ):
++                logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
++                return
++            self._loopcd_thinking = not guide_thinking
++            logger.info(
++                "MLX Inkling 2 LoopCD enabled: hidden mode, fixed strength %.2f, thinking %s, no reference visits",
++                strength,
++                "guided" if guide_thinking else "excluded",
++            )
++            return
+         strength = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_STRENGTH", MAX_STRENGTH))
+         lazy = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_LAZY", "1") != "0"
++        adaptive = os.environ.get("SGLANG_MLX_INKLING_LOOPCD_ADAPTIVE", "1") != "0"
++        alpha = float(os.environ.get("SGLANG_MLX_INKLING_LOOPCD_ALPHA", "0"))
++        if not 0.0 <= alpha < 1.0:
++            raise ValueError(f"SGLANG_MLX_INKLING_LOOPCD_ALPHA: {alpha} is outside [0, 1)")
+         if not patch_inkling2_loopcd(
+-            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength
++            self.model, guide_thinking=guide_thinking, lazy=lazy, strength=strength,
++            adaptive=adaptive, alpha=alpha,
+         ):
+             logger.warning("LoopCD needs two or more loop passes and a coda; not enabled")
+             return
+         self._model_last_kw = {"last_only": True}
+         self._loopcd_thinking = not guide_thinking
+         logger.info(
+-            "MLX Inkling 2 LoopCD enabled: %d reference visits, maximum strength %.2f, thinking %s",
++            "MLX Inkling 2 LoopCD enabled: %d reference visits, %s strength %.2f%s, thinking %s",
+             language_model.loopcd_num_visits - len(language_model.layer_visits),
++            "maximum" if adaptive else "fixed",
+             strength,
++            f", plausibility cutoff {alpha}" if alpha > 0 else "",
+             "guided"
+             if guide_thinking
+             else "excluded" + (" (reference visits put off to the block's end)" if lazy else ""),
+@@ -1386,8 +1461,8 @@ class MlxModelRunner:
+     def _recurrent_bytes_per_request(self) -> int | None:
+         """Bytes of one request's recurrent layer state (DeltaNet, Mamba2), read
+         off each auxiliary layer's mixer: a conv state of ``kernel - 1`` rows
+-        of ``conv_dim`` and the recurrent matrix, at the module's float dtype.
+-        None when a layer's mixer is not one of the known shapes."""
++        of ``conv_dim`` at the module's float dtype and the recurrent matrix
++        in float32. None when a layer's mixer is not one of the known shapes."""
+         total = 0
+         for layer_idx in self._cache_layout.auxiliary_layer_indices:
+             layer = self._cache_layout.layers[layer_idx]
+@@ -1399,7 +1474,7 @@ class MlxModelRunner:
+                 size = _recurrent_state_elements(module)
+                 if size is not None:
+                     dtype = self._module_float_dtype(module) or mx.float32
+-                    size *= dtype.size
++                    size = size[0] * dtype.size + size[1] * mx.float32.size
+                     break
+             if size is None:
+                 return None
+@@ -1863,7 +1938,7 @@ class MlxModelRunner:
+                 else GREEDY_PARAMS
+             )
+         if self._lookup_rows:
+-            self._lookup_forget(req_id)
++            self._lookup_forget(req_id, keep_prompt_draft=True)
+             if req is not None:
+                 self._lookup_limits[req_id] = request_limits(req)
+ 
+@@ -2066,6 +2141,7 @@ class MlxModelRunner:
+         self._req_pool_idx[pending.req_id] = pending.req_pool_idx
+         self._req_synced_offset[pending.req_id] = pending.synced_offset
+         self._store_auxiliary_state(pending.req_pool_idx, pending.cache)
++        self._settle_prompt_row(pending.req_id)
+         return next_token
+ 
+     def extend_start(
+@@ -2173,6 +2249,7 @@ class MlxModelRunner:
+             self._req_pool_idx[pending.req_id],
+             self._req_caches[pending.req_id],
+         )
++        self._settle_prompt_row(pending.req_id)
+         return next_token
+ 
+     def _trunk_forward(self, input_ids: mx.array, cache: list[Any]) -> mx.array | None:
+@@ -2249,6 +2326,9 @@ class MlxModelRunner:
+         self._keep_position_delta(req_id)
+         if self._dspark is not None:
+             self._dspark_commit(req_id, start)
++            ctx = self._dspark_ctx.get(req_id)
++            if getattr(ctx, "keeps_prompt", False):
++                ctx.feed_prompt(input_ids[0].tolist(), start)
+         return out
+ 
+     def _forward_prompt_chunk(
+@@ -2274,6 +2354,7 @@ class MlxModelRunner:
+             if not needs_logits:
+                 return mx.argmax(logits[:, -1, :], axis=-1), None
+             edits = logit_edit_row[None, :] if logit_edit_row is not None else None
++            self._note_prompt_row(req_id, logits[:, -1, :])
+             return self._select_tokens_with_logprobs(
+                 logits[:, -1, :], [req_id], [cache], edits, logprob_spec
+             )
+@@ -2289,10 +2370,48 @@ class MlxModelRunner:
+             return mx.argmax(logits[:, -1, :], axis=-1), None
+         logits = self._last_position_logits(input_ids, cache)
+         edits = logit_edit_row[None, :] if logit_edit_row is not None else None
++        self._note_prompt_row(req_id, logits[:, -1, :])
+         return self._select_tokens_with_logprobs(
+             logits[:, -1, :], [req_id], [cache], edits, logprob_spec
+         )
+ 
++    def _note_prompt_row(self, req_id: str, row: mx.array) -> None:
++        """Keep a lazy "this prompt's next-token row holds NaN" flag; the
++        finalize reads it with the token. NaN reaches the last row from any
++        earlier position it attends to, and selection would turn it into an
++        ordinary-looking token whose state the prefix caches then serve."""
++        if not self._prompt_nan_guard:
++            return
++        flag = mx.any(mx.isnan(row))
++        if self._prompt_nan_inject > 0:
++            self._prompt_nan_inject -= 1
++            if self._prompt_nan_inject == 0:
++                flag = mx.array(True)
++        self._prompt_nan_flags[req_id] = flag
++
++    def _settle_prompt_row(self, req_id: str) -> None:
++        if not self._prompt_nan_guard:
++            return
++        flag = self._prompt_nan_flags.pop(req_id, None)
++        if flag is None or not bool(flag.item()):
++            return
++        self._prompt_nan_found.add(req_id)
++        if self._native_prefix_on:
++            # Native cache mode saved entries while the prompt ran: drop the
++            # ones this prompt would start from again.
++            tokens = self._req_token_ids.get(req_id, [])
++            prefixes = self._native_prefixes
++            prefixes.entries = [
++                e for e in prefixes.entries if tokens[: len(e.tokens)] != e.tokens
++            ]
++
++    def take_broken_prompt(self, req_id: str) -> bool:
++        """Whether the request's prompt returned NaN (reported once)."""
++        if self._prompt_nan_guard and req_id in self._prompt_nan_found:
++            self._prompt_nan_found.discard(req_id)
++            return True
++        return False
++
+     def _last_position_logits(self, input_ids: mx.array, cache: list[Any]) -> mx.array:
+         """Logits for the chunk's last position only.
+ 
+@@ -2715,6 +2834,20 @@ class MlxModelRunner:
+             f"Cannot copy {type(new_cache).__name__} state into {type(cache).__name__}"
+         )
+ 
++    def _full_attention_is_narrow(self) -> bool:
++        """Whether every full-attention layer has narrow heads in large groups
++        (sdpa_blocks.is_narrow): the block ladder then asks for fewer blocks."""
++        layout = self._cache_layout
++        shapes = set()
++        for idx in layout.full_attention_layer_indices:
++            attn = getattr(layout.layers[idx], layout.attention_attr(idx), None)
++            kv_heads, head_dim = get_num_kv_heads(attn), get_head_dim(attn)
++            weight = getattr(getattr(attn, "q_proj", None), "weight", None)
++            if not kv_heads or not head_dim or weight is None:
++                return False
++            shapes.add((head_dim, weight.shape[0] // head_dim, kv_heads))
++        return bool(shapes) and all(sdpa_blocks.is_narrow(*s) for s in shapes)
++
+     def _decode_with_native_cache(
+         self,
+         caches: list[list[Any]],
+@@ -2830,7 +2963,7 @@ class MlxModelRunner:
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_INKLING_BATCH needs native cache mode; ignored")
+             return
+-        if self._model_last_kw:
++        if self._model_last_kw or self._loopcd_thinking:
+             # LoopCD's last cache entry has no batched form.
+             logger.warning("SGLANG_MLX_INKLING_BATCH is off under LoopCD")
+             return
+@@ -2878,6 +3011,16 @@ class MlxModelRunner:
+         if is_speculators_dspark(draft_dir):
+             self._load_speculators_dspark(draft_dir)
+             return
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import is_gemma_assistant
++
++        if is_gemma_assistant(draft_dir):
++            self._load_gemma_assistant(draft_dir)
++            return
++        from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import is_qwen_mtp
++
++        if is_qwen_mtp(draft_dir):
++            self._load_qwen_mtp(draft_dir)
++            return
+         if not self._native_cache_only:
+             logger.warning("SGLANG_MLX_DSPARK_DRAFT needs native cache mode; ignored")
+             return
+@@ -2913,6 +3056,30 @@ class MlxModelRunner:
+                 self._dspark_drafts,
+             )
+ 
++    def _maybe_capture_gdn_states(self) -> None:
++        """Drafting on a hybrid whose recurrent layers are all mlx-vlm
++        GatedDeltaNet: record the state after every row of a drafting forward,
++        so a wrong draft cuts the caches at the last kept row instead of
++        restarting the forward (``SGLANG_MLX_LOOKUP_GDN_ROLLBACK=0`` restarts)."""
++        if (
++            not self._lookup_rows
++            or self._native_cache_only
++            or not self._has_snapshot_state
++            or os.environ.get("SGLANG_MLX_LOOKUP_GDN_ROLLBACK", "1") == "0"
++        ):
++            return
++        from sglang.srt.hardware_backend.mlx.gdn_rollback import GatedDeltaStateCapture
++
++        self._gdn_capture = GatedDeltaStateCapture.build(
++            list(self._cache_layout.layers), tuple(self._snapshot_layer_indices)
++        )
++        if self._gdn_capture is not None:
++            logger.info(
++                "MLX lookup decode: wrong drafts cut %d GatedDeltaNet states at "
++                "the last kept row (no replay)",
++                len(self._snapshot_layer_indices),
++            )
++
+     def _load_speculators_dspark(self, draft_dir: str) -> None:
+         """A speculators-format DSpark draft (qwen_dspark_draft.py) on the target's
+         own decoder layers: taps from the layers it names, the target's embedding
+@@ -2930,8 +3097,12 @@ class MlxModelRunner:
+         self._dspark_capture = LayerTapCapture(list(self._cache_layout.layers), capture_ids)
+         block = self._dspark.config.block_size
+         self._lookup_rows = block + 1
++        # A verify row costs a dense target a fifth to a half of a decode step,
++        # so the block's later drafts cost more than they return: two by
++        # default (fastest on prose, greedy and sampled; four is 8 % faster on
++        # greedy code and slower everywhere else).
+         self._dspark_drafts = min(
+-            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", block)), block
++            int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", min(2, block))), block
+         )
+         logger.info(
+             "MLX DSpark draft enabled (speculators format): %s, %d drafts per "
+@@ -2940,6 +3111,123 @@ class MlxModelRunner:
+             self._dspark_drafts,
+             capture_ids,
+         )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            from sglang.srt.hardware_backend.mlx.dspark_policy import qwen27b_policy
++
++            self._dspark_policy = qwen27b_policy(self._dspark_drafts)
++            logger.info(
++                "MLX DSpark adaptive draft count: 0 to %d per step (dense 27B step costs)",
++                self._dspark_drafts,
++            )
++
++    def _load_gemma_assistant(self, draft_dir: str) -> None:
++        """Google's Gemma 4 assistant draft (gemma_mtp_draft.py): it reads the
++        target's last sliding-window and last full-attention keys and values
++        and the final hidden state, so lookup decode runs on the windowed
++        caches, cutting a wrong draft's rows from them."""
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import (
++            GemmaMtpContext,
++            NormCapture,
++            load_gemma_assistant,
++        )
++
++        layout = self._cache_layout
++        language_model = getattr(getattr(self.model, "_vlm", None), "language_model", None)
++        text_model = getattr(language_model, "model", None)
++        reason = None
++        if text_model is None or not hasattr(text_model, "norm"):
++            reason = "the target is not an mlx-vlm language model"
++        elif layout.auxiliary_layer_indices:
++            reason = "the target has layers without their own keys and values"
++        elif not layout.full_attention_layer_indices or not layout.swa_attention_layer_indices:
++            reason = "the target needs sliding-window and full-attention layers"
++        if reason is not None:
++            logger.warning("SGLANG_MLX_DSPARK_DRAFT (Gemma assistant) ignored: %s", reason)
++            return
++        self._dspark = load_gemma_assistant(draft_dir, language_model)
++        self._dspark_context_cls = GemmaMtpContext
++        self._dspark_capture = NormCapture(text_model)
++        swa = layout.swa_attention_layer_indices[-1]
++        self._mtp_kv_layers = (
++            layout.full_attention_layer_indices[-1],
++            swa,
++            layout.layer_window_sizes[swa],
++        )
++        self._lookup_trims_windows = True
++        # Verify rows on the full-attention layers share key loads between
++        # grouped query heads, as one-row steps do (gqa_shared_attention.py).
++        import sys
++
++        from sglang.srt.hardware_backend.mlx import gqa_shared_attention
++
++        full = layout.full_attention_layer_indices[-1]
++        attention = getattr(layout.layers[full], layout.attention_attrs[full])
++        inner = getattr(attention, "_inner", attention)
++        gqa_shared_attention.install(
++            sys.modules[type(inner).__module__], ContiguousAttentionKVCache
++        )
++        # A verify row costs a dense target a fifth to a half of a decode
++        # step: two drafts per step unless told otherwise.
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Gemma assistant draft enabled: %s, %d drafts per step, keys "
++            "and values of layers %d (full) and %d (window %d)",
++            draft_dir,
++            self._dspark_drafts,
++            *self._mtp_kv_layers,
++        )
++        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
++            if getattr(language_model.config, "enable_moe_block", False):
++                from sglang.srt.hardware_backend.mlx.dspark_policy import gemma4_moe_policy
++
++                self._dspark_policy = gemma4_moe_policy(self._dspark_drafts)
++                logger.info(
++                    "MLX Gemma assistant adaptive draft count: 0 to %d per step "
++                    "(Gemma 4 MoE step costs)",
++                    self._dspark_drafts,
++                )
++            else:
++                logger.warning(
++                    "SGLANG_MLX_DSPARK_ADAPTIVE ignored: no step costs for this Gemma target"
++                )
++
++    def _load_qwen_mtp(self, draft_dir: str) -> None:
++        """The multi-token-prediction head of a Qwen3.5-family checkpoint
++        (qwen_mtp_draft.py), fed the target's final hidden states."""
++        from sglang.srt.hardware_backend.mlx.gemma_mtp_draft import NormCapture
++        from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import (
++            QwenMtpContext,
++            load_qwen_mtp,
++        )
++
++        language_model = getattr(getattr(self.model, "_vlm", None), "language_model", None)
++        text_model = getattr(language_model, "model", None)
++        if text_model is None or not hasattr(text_model, "norm"):
++            logger.warning(
++                "SGLANG_MLX_DSPARK_DRAFT (Qwen MTP head) ignored: the target is "
++                "not an mlx-vlm language model"
++            )
++            return
++        self._dspark = load_qwen_mtp(draft_dir, language_model)
++        self._dspark_context_cls = QwenMtpContext
++        self._dspark_capture = NormCapture(text_model)
++        self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
++        self._lookup_rows = self._dspark_drafts + 1
++        logger.info(
++            "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
++        )
++
++    def _mtp_shared_kv(self, req_id: str) -> dict | None:
++        """The request's keys and values for the assistant draft, by layer type."""
++        cache = self._req_caches.get(req_id)
++        if cache is None:
++            return None
++        full, swa, window = self._mtp_kv_layers
++        return {
++            "full_attention": cache[full].get_kv(),
++            "sliding_attention": cache[swa].get_kv(window),
++        }
+ 
+     def _dspark_propose(self, req_id: str, stream: list[int], room: int) -> list[int]:
+         """DSpark proposals after the stream's newest token, or none when its
+@@ -2951,20 +3239,31 @@ class MlxModelRunner:
+             count = self._dspark_policy.choose(
+                 req_id, depth=len(stream), inputs=self._lookup_rows - room, room=room
+             )
+-            return ctx.propose(stream[-1], count) if count else []
+-        return ctx.propose(stream[-1], min(self._dspark_drafts, room))
++            return self._dspark_ask(ctx, stream, count) if count else []
++        return self._dspark_ask(ctx, stream, min(self._dspark_drafts, room))
++
++    @staticmethod
++    def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
++        # A head that pairs hidden states with the tokens after them reads the stream.
++        if hasattr(ctx, "propose_stream"):
++            return ctx.propose_stream(stream, count)
++        return ctx.propose(stream[-1], count)
+ 
+     def _dspark_commit(self, req_id: str, start: int, taps: Any = None) -> None:
+         """Add a forward's taps (the newest forward's by default) to the request's draft context."""
+         if taps is None:
+             taps = self._dspark_capture.taps()
+         ctx = self._dspark_ctx.get(req_id)
+-        if ctx is None or start == 0:
+-            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
+-        elif start > ctx.fed:
++        if ctx is not None and start > ctx.fed and not getattr(ctx, "restartable", False):
+             # Positions were decoded without their taps: the request drafts no more.
+             self._dspark_ctx.pop(req_id)
+             return
++        if ctx is None or start == 0 or start > ctx.fed:
++            # A restartable context reads only the newest positions, so after a
++            # gap (steps shared with other requests) it starts again from here.
++            ctx = self._dspark_ctx[req_id] = self._dspark_context_cls(self._dspark)
++            if self._mtp_kv_layers is not None:
++                ctx.bind_request(lambda: self._mtp_shared_kv(req_id))
+         ctx.commit(taps, start)
+ 
+     def _dspark_commit_shared(self, starts: dict[str, int], order: list[str]) -> None:
+@@ -3195,13 +3494,17 @@ class MlxModelRunner:
+             for i, state in enumerate(conv_state):
+                 conv.cache[i] = state
+ 
+-    def _lookup_forget(self, req_id: str) -> None:
+-        """Drop every lookup record of a request without touching its caches."""
++    def _lookup_forget(self, req_id: str, *, keep_prompt_draft: bool = False) -> None:
++        """Drop every lookup record of a request without touching its caches;
++        ``keep_prompt_draft`` leaves a draft context that follows the prompt
++        chunk by chunk."""
+         self._lookup_close(req_id)
+         self._lookup_limits.pop(req_id, None)
+         self._lookup_off.discard(req_id)
+         if self._dspark is not None:
+-            self._dspark_ctx.pop(req_id, None)
++            ctx = self._dspark_ctx.get(req_id)
++            if not (keep_prompt_draft and getattr(ctx, "keeps_prompt", False)):
++                self._dspark_ctx.pop(req_id, None)
+             if self._dspark_policy is not None:
+                 self._dspark_policy.forget(req_id)
+ 
+@@ -3218,14 +3521,24 @@ class MlxModelRunner:
+         cache = self._req_caches.get(req_id)
+         if limits is None or tokens is None or cache is None:
+             return None
+-        if self.is_vlm and (
+-            self._req_rope_delta.get(req_id) is None
+-            or self._position_delta(req_id) != 0
++        if (
++            self.is_vlm
++            and self._mtp_kv_layers is None
++            and (
++                self._req_rope_delta.get(req_id) is None
++                or self._position_delta(req_id) != 0
++            )
+         ):
+-            # mlx_vlm: text prompts on a Qwen-family language model only.
++            # mlx_vlm: text prompts on a Qwen-family language model, or any
++            # prompt on Gemma 4 (plain positions).
+             return None
++        allowed = (
++            (ContiguousAttentionKVCache, WindowedAttentionKVCache)
++            if self._lookup_trims_windows
++            else (ContiguousAttentionKVCache,)
++        )
+         if any(
+-            type(cache[layer_idx]) is not ContiguousAttentionKVCache
++            type(cache[layer_idx]) not in allowed
+             for layer_idx in self._cache_layout.attention_layer_indices
+         ):
+             return None
+@@ -3237,7 +3550,12 @@ class MlxModelRunner:
+     def _lookup_set_offset(self, *, cache: list[Any], offset: int) -> None:
+         """Shorten the attention caches; rows past the offset are overwritten."""
+         for layer_idx in self._cache_layout.attention_layer_indices:
+-            cache[layer_idx].offset = offset
++            entry = cache[layer_idx]
++            if type(entry) is WindowedAttentionKVCache:
++                # Its buffer counts tokens too: cut the newest rows.
++                entry.trim(entry.offset - offset)
++            else:
++                entry.offset = offset
+ 
+     def _lookup_rewind(
+         self, *, cache: list[Any], mark: tuple[int, dict[int, Any]]
+@@ -3268,7 +3586,8 @@ class MlxModelRunner:
+         input_ids = mx.array([rows], dtype=mx.int32)
+         if not head and self._trunk_forward(input_ids, cache) is not None:
+             return None
+-        return self._extract_logits(self.model(input_ids, cache=cache))
++        with verify_rows():
++            return self._extract_logits(self.model(input_ids, cache=cache))
+ 
+     def _lookup_select(
+         self, *, req_id: str, rows: mx.array, position: int
+@@ -3345,9 +3664,11 @@ class MlxModelRunner:
+             self._lookup_leave(rid)
+             return None, None
+         if self._dspark is not None:
++            started = time.perf_counter()
+             drafts = state.clip(
+                 self._dspark_propose(rid, stream, room=self._lookup_rows - len(inputs))
+             )
++            state.draft_s += time.perf_counter() - started
+         else:
+             drafts = (
+                 state.propose(self._lookup_rows) if len(inputs) <= CARRY_LIMIT else []
+@@ -3362,7 +3683,7 @@ class MlxModelRunner:
+         if drafts and self._native_cache_only and not native_trim:
+             # Every native entry may hold rows a wrong draft wrote.
+             state.mark = (consumed, self._native_mark(cache))
+-        elif drafts and self._has_snapshot_state:
++        elif drafts and self._has_snapshot_state and not self._lookup_trims_windows:
+             # Recurrent layers cannot be shortened: keep the state this
+             # forward starts from, to restart from it if a draft is wrong.
+             state.mark = (
+@@ -3372,7 +3693,13 @@ class MlxModelRunner:
+                     for layer_idx in self._snapshot_layer_indices
+                 },
+             )
+-        logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++        capture = self._gdn_capture if drafts and state.mark is not None else None
++        if capture is not None:
++            capture.arm()
++        try:
++            logits = self._lookup_forward(req_id=rid, cache=cache, rows=inputs + drafts)
++        finally:
++            gdn = capture.take() if capture is not None else None
+         taps = self._dspark_capture.taps() if self._dspark is not None else None
+         windows = self._dspark_capture.windows if native_trim and drafts else None
+         base = len(inputs) - 1
+@@ -3395,6 +3722,7 @@ class MlxModelRunner:
+                     num_inputs=len(inputs),
+                     windows=windows,
+                     rows=len(inputs) + len(drafts),
++                    gdn=gdn,
+                 ),
+             ),
+             state,
+@@ -3403,7 +3731,10 @@ class MlxModelRunner:
+     def _lookup_finalize(self, *, req_id: str, step: LookupStep) -> list[int]:
+         """Check a drafting forward and roll back what it got wrong."""
+         state = step.state
++        started = time.perf_counter()
+         picks = [int(t) for t in step.lazy_rows.tolist()]
++        if step.drafts:
++            state.verify_s += time.perf_counter() - started
+         if self._lookup_state.get(req_id) is not state:
+             # The request left lookup decode with this forward in flight.
+             return picks[:1]
+@@ -3429,6 +3760,18 @@ class MlxModelRunner:
+                 rows=step.rows,
+                 rejected=num_wrong_drafts,
+             )
++        elif num_wrong_drafts and step.gdn and self._gdn_capture.accept(
++            cache=self._req_caches[req_id],
++            records=step.gdn,
++            kept=step.num_inputs + num_correct_drafts,
++            rows=step.rows,
++        ):
++            # The recurrent layers sit at the last kept row; the attention
++            # caches are shortened to it. The mark stays a valid older point.
++            self._lookup_set_offset(
++                cache=self._req_caches[req_id],
++                offset=step.start + step.num_inputs + num_correct_drafts,
++            )
+         elif num_wrong_drafts:
+             cache = self._req_caches[req_id]
+             mark, state.mark = state.mark, None
+@@ -3470,7 +3813,7 @@ class MlxModelRunner:
+         target = len(tokens) - 1
+         offset = self._first_attention_cache(cache).offset
+         if offset > target:
+-            if not self._has_snapshot_state:
++            if not self._has_snapshot_state or self._lookup_trims_windows:
+                 offset = target
+                 self._lookup_set_offset(cache=cache, offset=offset)
+             else:
+@@ -3698,6 +4041,9 @@ class MlxModelRunner:
+         only through release_request_row, while the request owns its row."""
+         self._req_token_ids.pop(req_id, None)
+         self._req_sampling.pop(req_id, None)
++        if self._prompt_nan_guard:
++            self._prompt_nan_flags.pop(req_id, None)
++            self._prompt_nan_found.discard(req_id)
+         if req_id in self._req_penalties:
+             self._req_penalties.pop(req_id)
+         if self._native_prefix_on:
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+index cb9662716b..6e3fa732c2 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_dspark_draft.py
+@@ -235,6 +235,10 @@ class QwenDSparkContext:
+     """One request's draft context: per-layer K/V of the newest committed
+     positions (at most ``W - 1``), and the count of positions committed."""
+ 
++    # The draft reads a window of the newest positions: a new context may
++    # start anywhere, with a shorter window until it fills.
++    restartable = True
++
+     def __init__(self, model: QwenDSparkDraft):
+         self.model = model
+         self.fed = 0
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+new file mode 100644
+index 0000000000..6556819a8c
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
+@@ -0,0 +1,176 @@
++"""The multi-token-prediction head Qwen3.5-family checkpoints ship, as a draft.
++
++The original Qwen3.5 / 3.6 checkpoints carry ``mtp.*`` weights: one decoder
++layer with its own keys and values behind a projection of ``[embedding of
++token i + 1, target's final hidden state at position i]``, whose output goes
++through the target's LM head to predict token ``i + 2``. Fed its own output
++and prediction, it predicts further tokens. MLX conversions drop the head;
++mlx-vlm's ``speculative/drafters/qwen3_5_mtp/split.py`` writes it to a
++standalone directory (``model_type: qwen3_5_mtp``) and its
++``Qwen3_5MTPDraftModel`` is the model class used here.
++
++That class keeps one stream's state on the model object. A server has
++several requests, so ``QwenMtpContext`` keeps each request's head cache and
++position itself and calls the model's layer directly. It follows the draft
++interface the runner's lookup decode drives (``commit`` / ``propose``):
++
++* ``commit`` receives the target's final hidden states for new positions and
++  holds them until the tokens that follow them are known;
++* ``feed_prompt`` feeds held positions during prefill, a chunk's tokens
++  being the next tokens of the positions before them, so the first proposal
++  does not stall on a long prompt;
++* ``propose_stream`` drops what the last round fed from the head's own
++  guesses, feeds every held position with its real next token, and drafts.
++
++The target then checks the proposals in one forward, so the tokens are the
++target's own whatever the head proposed.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++
++MTP_MODEL_TYPE = "qwen3_5_mtp"
++# Rows per feed of held positions: the head's layer attends over everything
++# it has been fed, so a long prompt goes in pieces.
++FEED_ROWS = 1024
++# The head keeps the whole prompt, fed chunk by chunk during prefill;
++# SGLANG_MLX_MTP_PROMPT_HISTORY=0 leaves held positions to the first proposal.
++PROMPT_HISTORY = os.environ.get("SGLANG_MLX_MTP_PROMPT_HISTORY", "1") != "0"
++
++
++def is_qwen_mtp(draft_dir: str | Path) -> bool:
++    path = Path(draft_dir) / "config.json"
++    if not path.exists():
++        return False
++    return json.loads(path.read_text()).get("model_type") == MTP_MODEL_TYPE
++
++
++def load_qwen_mtp(draft_dir: str | Path, language_model: Any, quantize_bits: int | None = 8) -> Any:
++    """Load the head and bind the target's embedding and LM head to it; its
++    projections are quantized to ``quantize_bits`` (None keeps bf16)."""
++    import mlx.nn as nn
++    from mlx_vlm.speculative.drafters import load_drafter
++
++    draft, kind = load_drafter(str(draft_dir), kind="mtp")
++    if kind != "mtp":
++        raise ValueError(f"{draft_dir} is not a multi-token-prediction draft ({kind})")
++    target_hidden = language_model.args.hidden_size
++    draft_hidden = draft.config.text_config.hidden_size
++    if draft_hidden != target_hidden:
++        raise ValueError(
++            f"the head has hidden size {draft_hidden}, the target {target_hidden}"
++        )
++    if quantize_bits:
++        nn.quantize(
++            draft,
++            group_size=64,
++            bits=quantize_bits,
++            class_predicate=lambda path, m: isinstance(m, nn.Linear)
++            and m.weight.shape[-1] % 64 == 0,
++        )
++    draft.bind(language_model)
++    mx.eval(draft.parameters())
++    return draft
++
++
++class QwenMtpContext:
++    """One request's head state: the head layer's cache through position
++    ``position - 1``, hidden states committed but not fed yet, and the count
++    of positions committed."""
++
++    # A head cache that starts mid-sequence attends over a shorter history.
++    restartable = True
++    # The runner keeps the context across a prompt's prefill chunks and feeds each.
++    keeps_prompt = PROMPT_HISTORY
++
++    def __init__(self, draft: Any):
++        self.draft = draft
++        self.fed = 0
++        self.cache = draft.make_cache()
++        # Next position the head cache takes (= positions fed since `start`).
++        self.position: int | None = None
++        self.held: list[mx.array] = []
++        # Entries of the head cache written from its own guesses last round.
++        self.guessed = 0
++        self.last_hidden: mx.array | None = None
++
++    def commit(self, taps: mx.array, start: int) -> None:
++        """Add final hidden states ``[1, n, hidden]`` of positions ``start..``."""
++        if self.position is None:
++            self.position = self.fed = start
++        skip = self.fed - start
++        if skip < 0:
++            raise ValueError(f"context gap: committed through {self.fed}, taps start at {start}")
++        if skip >= taps.shape[1]:
++            return
++        self.held.append(taps[:, skip:])
++        self.fed = start + taps.shape[1]
++
++    def _feed(self, tokens: list[int], hidden: mx.array) -> mx.array:
++        draft = self.draft
++        ids = mx.array([tokens], dtype=mx.int32)
++        embed = draft._input_embed(ids) * draft._input_embed_scale
++        n = len(tokens)
++        positions = (mx.arange(n, dtype=mx.int32) + self.position)[None, :]
++        out = draft._forward_hidden(embed, hidden, self.cache, positions)
++        self.position += n
++        return out
++
++    def _pick(self, hidden: mx.array) -> int:
++        return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
++
++    def _feed_held(self, tokens: list[int]) -> None:
++        """Feed the oldest held positions, ``tokens[j]`` following the j-th."""
++        hidden = self.held[0] if len(self.held) == 1 else mx.concatenate(self.held, axis=1)
++        count = min(len(tokens), hidden.shape[1])
++        self.held = [hidden[:, count:]] if count < hidden.shape[1] else []
++        for lo in range(0, count, FEED_ROWS):
++            rows = hidden[:, lo : min(lo + FEED_ROWS, count)]
++            self.last_hidden = self._feed(tokens[lo : lo + rows.shape[1]], rows)[:, -1:]
++            mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++
++    def feed_prompt(self, tokens: list[int], start: int) -> None:
++        """Feed held positions whose next token a prompt chunk (``tokens`` at
++        positions ``start..``) gives, so the first proposal does not pay for
++        the whole prompt."""
++        if self.position is None or self.guessed or not self.held:
++            return
++        first = self.position + 1 - start
++        if first < 0:
++            return
++        known = tokens[first:]
++        if known:
++            self._feed_held(known)
++
++    def propose_stream(self, stream: list[int], count: int) -> list[int]:
++        """Up to ``count`` greedy proposals after ``stream[-1]``, the token at
++        position ``fed``; ``stream[i]`` is the token at position ``i``."""
++        if self.position is None or count <= 0 or len(stream) != self.fed + 1:
++            return []
++        if self.guessed:
++            # Last round's guesses stood in for hidden states the target has
++            # since computed: feed those positions again from the real ones.
++            for entry in self.cache:
++                entry.trim(self.guessed)
++            self.position -= self.guessed
++            self.guessed = 0
++        if self.held:
++            self._feed_held(stream[self.position + 1 :])
++        if self.last_hidden is None:
++            return []
++        hidden = self.last_hidden
++        drafts = [self._pick(hidden)]
++        while len(drafts) < count:
++            hidden = self._feed([drafts[-1]], hidden)
++            self.guessed += 1
++            drafts.append(self._pick(hidden))
++        return drafts
++
++    def propose(self, anchor: int, count: int, *, confidence: bool = False):
++        raise NotImplementedError("the head pairs hidden states with tokens: use propose_stream")
+diff --git a/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py b/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
+index 7ab5589b64..fbddad6b0a 100644
+--- a/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
++++ b/python/sglang/srt/hardware_backend/mlx/sdpa_blocks.py
+@@ -18,8 +18,19 @@ crossover too early.
+ The variable is process-wide and applies to every two-pass call encoded while
+ it is set. A block count only changes the order partial sums are reduced in,
+ so any value is correct; it is still installed only for models whose attention
+-layers all read the full context, because a sliding-window layer would be cut
+-into slices of a few keys.
++layers all read the full context or keep a window under ``TWO_PASS_MIN_KEYS``
++(the one-row kernel for that many keys is single-pass and has no blocks); a
++longer window would be cut into slices of a few keys.
++
++Narrow heads in large groups are the other way round. On 8 query heads per KV
++head of width 128 (Flint's 13 full-attention layers) MLX asks for 512 blocks
++from 16,384 keys and 1,024 from 65,536, and served decode is fastest on
++slices of about 170 keys: 192 blocks at 33K keys, 384 at 65K, 768 at 130K
++(``NARROW_KEYS_PER_STEP`` keys for each 64 blocks, from ``NARROW_MIN_KEYS`` to
++``STOCK_MAX_KEYS``). A fixed 192 blocks, which a probe of the kernel alone
++preferred at every depth, serves 4 % slower than MLX's count at 130K. At 16
++heads on 2 of width 256 (Qwen3.6-35B-A3B) small counts are two to three times
++slower, so the rule is taken by shape.
+ """
+ 
+ from __future__ import annotations
+@@ -37,8 +48,35 @@ BLOCK_STEP = 512
+ KEYS_PER_STEP = 65_536
+ 
+ 
+-def blocks_for(n_keys: int) -> int:
++# Below this many keys MLX's one-row kernel is single-pass on this GPU class.
++TWO_PASS_MIN_KEYS = 1024
++# Narrow heads in large groups: fewer blocks than MLX's ladder from here.
++NARROW_MAX_HEAD_DIM = 128
++NARROW_MIN_GROUP = 8
++NARROW_MIN_KEYS = 32_768
++NARROW_BLOCK_STEP = 64
++NARROW_KEYS_PER_STEP = 10_880
++NARROW_MIN_BLOCKS = 192
++NARROW_MAX_BLOCKS = 1024  # MLX's own count at these depths: the rule meets it near 174K keys
++
++
++def is_narrow(head_dim: int, query_heads: int, kv_heads: int) -> bool:
++    """Whether a full-attention layer of this shape takes the narrow rule."""
++    return bool(
++        kv_heads
++        and head_dim <= NARROW_MAX_HEAD_DIM
++        and query_heads // kv_heads >= NARROW_MIN_GROUP
++    )
++
++
++def blocks_for(n_keys: int, narrow: bool = False) -> int:
+     """Block count to request for ``n_keys`` cached keys; 0 keeps MLX's ladder."""
++    if narrow:
++        # Past STOCK_MAX_KEYS nothing is measured on a served narrow model.
++        if n_keys < NARROW_MIN_KEYS or n_keys > STOCK_MAX_KEYS:
++            return 0
++        blocks = NARROW_BLOCK_STEP * round(n_keys / NARROW_KEYS_PER_STEP)
++        return min(NARROW_MAX_BLOCKS, max(NARROW_MIN_BLOCKS, blocks))
+     if n_keys <= STOCK_MAX_KEYS:
+         return 0
+     return BLOCK_STEP * math.ceil(n_keys / KEYS_PER_STEP)
+@@ -53,7 +91,8 @@ class SdpaBlockLadder:
+     set before launch is a pin and is left alone.
+     """
+ 
+-    def __init__(self, enabled: bool):
++    def __init__(self, enabled: bool, narrow: bool = False):
++        self._narrow = bool(narrow)
+         self._pinned = os.environ.get(ENV)
+         self._enabled = bool(enabled) and self._pinned is None
+         self._current = 0
+@@ -72,7 +111,7 @@ class SdpaBlockLadder:
+         """Set the variable for ``n_keys``; returns the count in force (0 = stock)."""
+         if not self._enabled:
+             return 0
+-        want = blocks_for(n_keys)
++        want = blocks_for(n_keys, self._narrow)
+         if want != self._current:
+             if want:
+                 os.environ[ENV] = str(want)
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index 85e46f332d..ea14f7677f 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -14,6 +14,7 @@ normal ``GenerationBatchResult``.
+ 
+ import logging
+ from dataclasses import dataclass
++from http import HTTPStatus
+ from typing import Optional
+ 
+ import mlx.core as mx
+@@ -33,7 +34,7 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+     request_penalized,
+     request_stop_ids,
+ )
+-from sglang.srt.managers.req import Req
++from sglang.srt.managers.req import FINISH_ABORT, Req
+ from sglang.srt.managers.schedule_batch import ScheduleBatch
+ from sglang.srt.managers.tp_worker import TpModelWorker
+ from sglang.srt.managers.utils import GenerationBatchResult
+@@ -857,6 +858,23 @@ class MlxTpModelWorker(TpModelWorker):
+                 else:
+                     next_tokens_list.append(prefill_map[req.rid])
+ 
++            took_broken = getattr(self._mlx_runner, "take_broken_prompt", None)
++            for req in reqs if took_broken is not None else ():
++                if took_broken(req.rid):
++                    # Do not sample from, or cache, a broken prompt forward.
++                    logger.error(
++                        "Prompt of request %s returned NaN logits (%d prompt "
++                        "tokens); aborted, not cached.",
++                        req.rid,
++                        len(req.origin_input_ids),
++                    )
++                    req.skip_radix_cache_insert = True
++                    if req.discard_output_reason is None:
++                        req.discard_output_reason = FINISH_ABORT(
++                            "Prompt forward returned non-finite logits; retry the request",
++                            HTTPStatus.INTERNAL_SERVER_ERROR,
++                        )
++
+         else:
+             raise ValueError(f"Unknown MLX async mode: {launch.mode}")
+ 

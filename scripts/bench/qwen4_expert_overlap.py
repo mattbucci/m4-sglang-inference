@@ -7,7 +7,7 @@ once. This runs real text through Qwen4 (repository docs and code), records ever
 block's top-k per token, and reports for windows of R consecutive tokens the distinct
 experts per layer against R * top_k.
 
-    python scripts/bench/qwen4_expert_overlap.py --out <json>   (sglang-100-qwen4 env)
+    python scripts/bench/qwen4_expert_overlap.py --out <json>   (sglang-101-qwen4 env)
 """
 import argparse
 import glob

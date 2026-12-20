@@ -9,7 +9,7 @@
   3. What drafting costs: the target's forward of 1..8 rows at two depths, and one
      head step.
 
-  python scripts/bench/qwen4_mtp_probe.py --out <json>     (sglang-100-qwen4 env)
+  python scripts/bench/qwen4_mtp_probe.py --out <json>     (sglang-101-qwen4 env)
 """
 import argparse
 import glob

@@ -19,7 +19,7 @@ no server, no download.
   7. Lazy drafts (patch 093): the same proposals as an array; decode returns the
      ordinary loop's tokens, a drafted stop token is cut when read.
 
-  python scripts/eval/test_qwen_mtp_draft_unit.py   (sglang-100 env)
+  python scripts/eval/test_qwen_mtp_draft_unit.py   (sglang-101 env)
 """
 import json
 import os

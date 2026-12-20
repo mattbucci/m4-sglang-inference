@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 PATCH_DIR="${PATCH_DIR:-$REPO/patches}"
 SGLANG_DIR="${SGLANG_DIR:-$REPO/components/sglang}"
-SGLANG_TAG="${SGLANG_TAG:-v1.0.0}"
+SGLANG_TAG="${SGLANG_TAG:-v1.0.1}"
 REPLAY_DIR="${REPLAY_DIR:-$HOME/.cache/m4-sglang/replay}"
 # The trees the patches touch (and gate (b) of test_patch_gates.sh compares).
 TREES=(python/sglang test/registered/unit/hardware_backend/mlx)

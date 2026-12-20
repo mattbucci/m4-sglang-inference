@@ -534,7 +534,7 @@ apply_preset() {
             # directory with mtp.safetensors + config.json also works.
             DSPARK_DRAFT="${DSPARK_DRAFT-intuit/Inkling-2-Mini-dspark}"
             export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
-            CONDA_ENV="${INKLING_CONDA_ENV:-sglang-100-inkling}"
+            CONDA_ENV="${INKLING_CONDA_ENV:-sglang-101-inkling}"
             MODEL="${MODEL:-mlx-community/Inkling-2-Mini-4bit}"
             # Four slots: requests decoding in the same step share one forward
             # (patches 056-058). One stream 54 tok/s, four 78 tok/s
@@ -564,7 +564,7 @@ apply_preset() {
             # tower runs on SGLang's patch rows; the prefix cache keys each image by its
             # pixels). reasoning_effort ("off", "low", "high", "xhigh") sets thinking;
             # enable_thinking=false is "off".
-            CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-100-qwen4}"
+            CONDA_ENV="${QWEN4_CONDA_ENV:-sglang-101-qwen4}"
             MODEL="${MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
             # Patches 038 and 077 (=1 restores the single submission): a decode step
             # reaches the GPU in five parts. Bit-identical; 60.0 against 52.9 tok/s

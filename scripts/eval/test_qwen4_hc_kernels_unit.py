@@ -15,7 +15,7 @@ qwen4_hc_kernels.py). Random weights, no download, no server.
      patch 086 path (prefill rows never reach the kernels), decodes within bf16 rounding
      of it, and patching again without hc_kernels restores the 086 logits bit for bit.
 
-  python scripts/eval/test_qwen4_hc_kernels_unit.py   (sglang-100-qwen4 env)
+  python scripts/eval/test_qwen4_hc_kernels_unit.py   (sglang-101-qwen4 env)
 """
 import copy
 import os
@@ -38,7 +38,7 @@ from qwen4_tiny_config import CFG  # noqa: E402
 import importlib.util  # noqa: E402
 
 if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-100-qwen4)")
+    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
     raise SystemExit(0)
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402
