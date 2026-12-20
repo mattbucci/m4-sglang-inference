@@ -376,6 +376,11 @@ apply_preset() {
             # prefill and wired memory unchanged
             # (benchmarks/perf/2026-11-10/flint/VERDICT.md).
             export SGLANG_MLX_DECODE_SUBMIT_PARTS="${SGLANG_MLX_DECODE_SUBMIT_PARTS:-5}"
+            # Patch 096 (on by default for this preset, =0 restores 030's block): a
+            # one-row step's experts run in patch 090's two kernels after the router,
+            # bit-identical. Without the MTP head 2.2 to 3.5 % faster to 30K, mix +3.3 %;
+            # with it within noise (benchmarks/perf/2026-12-20/qwen36-moe-kernels/).
+            export SGLANG_MLX_QWEN36_MOE_KERNELS="${SGLANG_MLX_QWEN36_MOE_KERNELS:-1}"
             # Patch 035 (on by default, =0 runs one forward per request): a step
             # of several requests decodes as one forward. 1 / 2 / 4 / 8 streams:
             # 94.6 / 124.5 / 163.9 / 187.7 tok/s aggregate against 93.3 / 92.1 /

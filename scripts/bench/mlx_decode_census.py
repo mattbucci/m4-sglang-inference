@@ -434,6 +434,10 @@ def install_fusions(model, names):
             from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen4_moe
 
             done[name] = patch_qwen4_moe(model)
+        elif name == "qwen36_moe":
+            from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen36_moe
+
+            done[name] = patch_qwen36_moe(model)
         elif name == "qwen4_qsa":
             from sglang.srt.hardware_backend.mlx.qwen4_qsa_kernels import patch_qwen4_qsa
 
@@ -474,7 +478,7 @@ def main():
     ap.add_argument("--fuse", default="",
                     help="comma list of the runner's opt-in step fusions to install after load: "
                          "moe_router, gdn_front, decode_linears, qwen4_step, qwen4_hc (qwen4_step with the two-launch hyper-connection reads), qwen4_gdn, "
-                         "qwen4_moe, qwen4_qsa")
+                         "qwen4_moe, qwen4_qsa, qwen36_moe")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 

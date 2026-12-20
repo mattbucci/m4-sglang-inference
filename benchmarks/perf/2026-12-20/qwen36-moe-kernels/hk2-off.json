@@ -1,0 +1,385 @@
+{
+ "arm": "hk2-off",
+ "runs": [
+  "evals/swebench/runs/qwen36-omp-allenvs-26inst-2026-12-15"
+ ],
+ "thinking": "off",
+ "max_tokens": 256,
+ "rows": [
+  {
+   "id": "9664726262b4470080ca94a01a5139f6",
+   "ttft_s": 19.722,
+   "decode_tok_s": 90.41,
+   "completion_tokens": 158,
+   "prompt_tokens": 13588,
+   "text": "The problem: `cright` is the source (a small coord_matrix from a nested compound), and we're trying to assign it into a slice of itself (the zero-filled `cright` buffer). The fix is to use the source `right` (the small array) as the source, not the buffer:\n\n{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Fix _cstack: use source array as RHS of assignment, not self-assignment\\\"\"}{\"name\": null, \"arguments\": \", \\\"input\\\": \\\"[astropy/modeling/separable.py#C8EB]\\\\nPUT 245:\\\\n+        cright[-right.shape[0]:, -right.shape[1]:] = right\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-12907@9",
+   "server": {
+    "tokens": 157,
+    "forwards": 149,
+    "kept": 8,
+    "drafted": 15
+   }
+  },
+  {
+   "id": "166318aa943941279932df1f631b5127",
+   "ttft_s": 16.26,
+   "decode_tok_s": 89.19,
+   "completion_tokens": 107,
+   "prompt_tokens": 15271,
+   "text": "Let me look at the `FixedWidth.write` method (the one in `basic.py` that `FixedWidth` inherits from `Basic`):\n\n{\"name\": \"grep\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/astropy__astropy-14182/astropy/io/ascii\\\"\"}{\"name\": null, \"arguments\": \", \\\"pattern\\\": \\\"def write\\\\\\\\(self, lines\\\\\\\\)\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-14182@11",
+   "server": {
+    "tokens": 106,
+    "forwards": 82,
+    "kept": 24,
+    "drafted": 36
+   }
+  },
+  {
+   "id": "6be957a5b187474e87626553878edf9e",
+   "ttft_s": 8.786,
+   "decode_tok_s": 113.0,
+   "completion_tokens": 55,
+   "prompt_tokens": 12158,
+   "text": "{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"astropy/io/ascii/qdp.py:68-74\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"re-read exact lines around the fix target\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-14365@7",
+   "server": {
+    "tokens": 54,
+    "forwards": 31,
+    "kept": 23,
+    "drafted": 31
+   }
+  },
+  {
+   "id": "2d55b43ed643433eb3c9254163b21451",
+   "ttft_s": 7.929,
+   "decode_tok_s": 116.07,
+   "completion_tokens": 50,
+   "prompt_tokens": 11421,
+   "text": "{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"astropy/nddata/mixins/ndarithmetic.py\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Get hash for edit\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-14995@7",
+   "server": {
+    "tokens": 49,
+    "forwards": 28,
+    "kept": 21,
+    "drafted": 28
+   }
+  },
+  {
+   "id": "a9c0271fdc6f4f5a9111bc3cd7cd7c0e",
+   "ttft_s": 9.076,
+   "decode_tok_s": 91.26,
+   "completion_tokens": 113,
+   "prompt_tokens": 12422,
+   "text": "Now let me also run the broader fitsrec tests to make sure nothing breaks:\n\n{\"name\": \"bash\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"command\\\": \\\"cd /Users/letsrtfm/.cache/m4-swebench/rollout/work/astropy__astropy-6938 && python -m pytest astropy/io/fits/tests/test_fitsrec.py -xvs 2>&1 | tail -30\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Run fitsrec tests\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-6938@11",
+   "server": {
+    "tokens": 112,
+    "forwards": 102,
+    "kept": 10,
+    "drafted": 18
+   }
+  },
+  {
+   "id": "ae81e2c2d44946a48041b9877fc09086",
+   "ttft_s": 17.033,
+   "decode_tok_s": 98.81,
+   "completion_tokens": 125,
+   "prompt_tokens": 16896,
+   "text": "The issue is the trailing backslash. Let me try without it:\n\n{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Insert empty array check in _return_list_of_arrays\\\"\"}{\"name\": null, \"arguments\": \", \\\"input\\\": \\\"[astropy/wcs/wcs.py#17FB]\\\\nPUT 1220:\\\\n+            if all(x.size == 0 for x in axes):\\\\n+                return [np.empty(axes[0].shape, dtype=float)\\\\n+                        for i in range(self.naxis)]\\\\n+\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/astropy__astropy-7746@20",
+   "server": {
+    "tokens": 124,
+    "forwards": 58,
+    "kept": 66,
+    "drafted": 67
+   }
+  },
+  {
+   "id": "a01ea94f1bdd4812ab981eea00666a14",
+   "ttft_s": 20.665,
+   "decode_tok_s": 93.77,
+   "completion_tokens": 79,
+   "prompt_tokens": 17815,
+   "text": "Now let me find the staticfiles docs path:\n\n{\"name\": \"glob\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/django__django-10914/docs/contrib/\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"finding staticfiles docs\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/django__django-10914@10",
+   "server": {
+    "tokens": 78,
+    "forwards": 50,
+    "kept": 28,
+    "drafted": 34
+   }
+  },
+  {
+   "id": "65f574feb1474a6e97ba1756668f76c1",
+   "ttft_s": 17.463,
+   "decode_tok_s": 114.22,
+   "completion_tokens": 56,
+   "prompt_tokens": 17581,
+   "text": "{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"tests/invalid_models_tests/test_ordinary_fields.py:579-620\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Read FilePathField model tests\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/django__django-10924@11",
+   "server": {
+    "tokens": 55,
+    "forwards": 29,
+    "kept": 26,
+    "drafted": 29
+   }
+  },
+  {
+   "id": "b95c2af6a58147b193077c6520349d2a",
+   "ttft_s": 15.305,
+   "decode_tok_s": 90.55,
+   "completion_tokens": 97,
+   "prompt_tokens": 16295,
+   "text": "The edits got badly mangled. Let me revert and redo this cleanly. Let me check git status:\n\n{\"name\": \"bash\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"command\\\": \\\"cd /Users/letsrtfm/.cache/m4-swebench/rollout/work/django__django-11001 && git diff django/db/models/sql/compiler.py\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Check current diff\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/django__django-11001@16",
+   "server": {
+    "tokens": 96,
+    "forwards": 80,
+    "kept": 16,
+    "drafted": 24
+   }
+  },
+  {
+   "id": "655e359b6611450bb074a70329021e8c",
+   "ttft_s": 11.221,
+   "decode_tok_s": 127.09,
+   "completion_tokens": 51,
+   "prompt_tokens": 14142,
+   "text": "{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"tests/forms_tests/tests/test_media.py:11-572\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Read all media tests\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/django__django-11019@3",
+   "server": {
+    "tokens": 50,
+    "forwards": 26,
+    "kept": 24,
+    "drafted": 26
+   }
+  },
+  {
+   "id": "efb9027ebf5a48bcadccdefe8c6e886e",
+   "ttft_s": 17.51,
+   "decode_tok_s": 87.11,
+   "completion_tokens": 122,
+   "prompt_tokens": 17818,
+   "text": "The fix is applied. Now let me add the test. I need to add a test that uses the atomic migration but mocks `can_rollback_ddl` to `False`:\n\n{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Read context around the non-atomic test for test insertion point\\\"\"}{\"name\": null, \"arguments\": \", \\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/django__django-11039/tests/migrations/test_commands.py:603-620\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/django__django-11039@13",
+   "server": {
+    "tokens": 121,
+    "forwards": 84,
+    "kept": 37,
+    "drafted": 54
+   }
+  },
+  {
+   "id": "f65d4704536641ad9e187fad7f0faeb2",
+   "ttft_s": 19.932,
+   "decode_tok_s": 96.93,
+   "completion_tokens": 80,
+   "prompt_tokens": 18551,
+   "text": "{\"name\": \"glob\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Find test_init files\\\"\"}{\"name\": null, \"arguments\": \", \\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/matplotlib__matplotlib-18869\\\"\"}{\"name\": null, \"arguments\": \", \\\"pattern\\\": \\\"**/test_init*\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/matplotlib__matplotlib-18869@11",
+   "server": {
+    "tokens": 79,
+    "forwards": 76,
+    "kept": 3,
+    "drafted": 7
+   }
+  },
+  {
+   "id": "22103884dc8a48d4b1d05478adb616e1",
+   "ttft_s": 19.663,
+   "decode_tok_s": 88.08,
+   "completion_tokens": 102,
+   "prompt_tokens": 18681,
+   "text": "Now let me look at `_map_bivariate` which is the key method:\n\n{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/mwaskom__seaborn-2848/seaborn/axisgrid.py:1514-1640\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Read _map_bivariate method\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/mwaskom__seaborn-2848@8",
+   "server": {
+    "tokens": 101,
+    "forwards": 84,
+    "kept": 17,
+    "drafted": 25
+   }
+  },
+  {
+   "id": "7e47a6ebe8f54d69b6e33862b088290f",
+   "ttft_s": 17.547,
+   "decode_tok_s": 90.48,
+   "completion_tokens": 118,
+   "prompt_tokens": 18064,
+   "text": "There's a compatibility issue with the test environment. Let me check what version of Flask and Werkzeug are installed:\n\n{\"name\": \"bash\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"command\\\": \\\"cd /Users/letsrtfm/.cache/m4-swebench/rollout/work/pallets__flask-4045 && python -c \\\\\\\"import flask; print(flask.__version__); import werkzeug; print(werkzeug.__version__)\\\\\\\"\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Check Flask and Werkzeug versions\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pallets__flask-4045@16",
+   "server": {
+    "tokens": 117,
+    "forwards": 94,
+    "kept": 23,
+    "drafted": 33
+   }
+  },
+  {
+   "id": "339585c44d6d4ed4ac9ab650ec2dc311",
+   "ttft_s": 8.315,
+   "decode_tok_s": 103.14,
+   "completion_tokens": 52,
+   "prompt_tokens": 11935,
+   "text": "{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Read around resolve_redirects call site\\\"\"}{\"name\": null, \"arguments\": \", \\\"path\\\": \\\"requests/sessions.py:475-530\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/psf__requests-1963@11",
+   "server": {
+    "tokens": 51,
+    "forwards": 45,
+    "kept": 6,
+    "drafted": 12
+   }
+  },
+  {
+   "id": "bdd0808ee39c4c37869b9a78c642f6d3",
+   "ttft_s": 21.782,
+   "decode_tok_s": 103.6,
+   "completion_tokens": 60,
+   "prompt_tokens": 20153,
+   "text": "{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"input\\\": \\\"[requests/models.py#DF39]\\\\nPUT 11*:\\\\\\\\\\\\n+import socket\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Add socket import to models.py\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/psf__requests-2148@14",
+   "server": {
+    "tokens": 59,
+    "forwards": 53,
+    "kept": 6,
+    "drafted": 8
+   }
+  },
+  {
+   "id": "d5ae80ebc2a44054a5cc3941b8ac85d4",
+   "ttft_s": 16.097,
+   "decode_tok_s": 95.01,
+   "completion_tokens": 118,
+   "prompt_tokens": 17084,
+   "text": "Now I understand the problem. The issue is at lines 315-320 where a `ValueError` is raised when some datasets don't have variables that others do. The fix should add a parameter to skip/ignore these missing variables.\n\nLet me also check the `_dataarray_concat` function:\n\n{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"xarray/core/concat.py:388-426\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Read _dataarray_concat\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pydata__xarray-3364@11",
+   "server": {
+    "tokens": 117,
+    "forwards": 65,
+    "kept": 52,
+    "drafted": 65
+   }
+  },
+  {
+   "id": "9467d411503d4a369bfcf171428c8a3e",
+   "ttft_s": 12.738,
+   "decode_tok_s": 95.73,
+   "completion_tokens": 147,
+   "prompt_tokens": 14601,
+   "text": "Now I need to fix both lines 124 and 126, replacing `\\b` with `(?!\\w)`:\n\n{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Replace \\\\\\\\b with (?!\\\\\\\\w) in regex patterns for notes matching\\\"\"}{\"name\": null, \"arguments\": \", \\\"input\\\": \\\"[pylint/checkers/misc.py#B011]\\\\nPUT 124:\\\\n+            regex_string = rf\\\\\\\"#\\\\\\\\s*({notes}|{self.config.notes_rgx})(?!\\\\\\\\w)\\\\\\\"\\\\nPUT 126:\\\\n+            regex_string = rf\\\\\\\"#\\\\\\\\s*({notes})(?!\\\\\\\\w)\\\\\\\"\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pylint-dev__pylint-5859@14",
+   "server": {
+    "tokens": 146,
+    "forwards": 82,
+    "kept": 64,
+    "drafted": 83
+   }
+  },
+  {
+   "id": "8b3c0c94ca1944f38e21ae8b80d3c981",
+   "ttft_s": 13.884,
+   "decode_tok_s": 89.08,
+   "completion_tokens": 159,
+   "prompt_tokens": 15431,
+   "text": "Now wrap the `_config_initialization` call:\n\n{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"input\\\": \\\"[pylint/lint/run.py#B3D0]\\\\nPUT 135:\\\\n+        try:\\\\n+            args = _config_initialization(\\\\n+                linter, args, reporter, config_file=self._rcfile, verbose_mode=self.verbose\\\\n+            )\\\\n+        except _UnrecognizedOptionError as e:\\\\n+            if exit:\\\\n+                linter.generate_reports()\\\\n+                sys.exit(self.linter.msg_status)\\\\n+            raise\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Wrap _config_initialization to catch _UnrecognizedOptionError\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pylint-dev__pylint-6506@12",
+   "server": {
+    "tokens": 158,
+    "forwards": 137,
+    "kept": 21,
+    "drafted": 33
+   }
+  },
+  {
+   "id": "32b0121f8dbf4fe9b55d0841efe1af7f",
+   "ttft_s": 22.464,
+   "decode_tok_s": 90.4,
+   "completion_tokens": 107,
+   "prompt_tokens": 20665,
+   "text": "{\"name\": \"bash\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"command\\\": \\\"cd /Users/letsrtfm/.cache/m4-swebench/rollout/work/pytest-dev__pytest-11143 && sed -i '' '681s/if self.is_rewrite_disabled(doc):/if isinstance(doc, str) and self.is_rewrite_disabled(doc):/' src/_pytest/assertion/rewrite.py\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Apply the fix\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pytest-dev__pytest-11143@14",
+   "server": {
+    "tokens": 106,
+    "forwards": 93,
+    "kept": 13,
+    "drafted": 19
+   }
+  },
+  {
+   "id": "7f437a8a5bed4480bd32506712c7aeb5",
+   "ttft_s": 19.713,
+   "decode_tok_s": 86.37,
+   "completion_tokens": 167,
+   "prompt_tokens": 18723,
+   "text": "I see the issue now. In `DoctestModule.collect()`, when it's not a conftest.py, it calls `import_path()` with the current import mode (line 547-551). This imports the module fresh. But the problem is that when `importlib` mode is used, the module is imported with a unique name based on its path (via `module_name_from_path`), and this creates a separate module object from any previously imported version.\n\nLet me look at the `module_name_from_path` function:\n\n{\"name\": \"read\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"src/_pytest/pathlib.py:606-625\\\"\"}{\"name\": null, \"arguments\": \", \\\"i\\\": \\\"Read module_name_from_path\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/pytest-dev__pytest-11148@9",
+   "server": {
+    "tokens": 166,
+    "forwards": 155,
+    "kept": 11,
+    "drafted": 19
+   }
+  },
+  {
+   "id": "3b9b9ca250ca448380e884c4ca10895d",
+   "ttft_s": 10.655,
+   "decode_tok_s": 99.72,
+   "completion_tokens": 88,
+   "prompt_tokens": 13845,
+   "text": "I need to remove the duplicated lines 1341-1345:\n\n{\"name\": \"edit\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"i\\\": \\\"Remove duplicated original __init__ lines\\\"\"}{\"name\": null, \"arguments\": \", \\\"input\\\": \\\"[sklearn/linear_model/ridge.py#A8F1]\\\\nCUT 1341.=1345\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/scikit-learn__scikit-learn-10297@12",
+   "server": {
+    "tokens": 87,
+    "forwards": 48,
+    "kept": 39,
+    "drafted": 49
+   }
+  },
+  {
+   "id": "44fa87ceb17247789a34625a9247f9a7",
+   "ttft_s": 15.747,
+   "decode_tok_s": 87.4,
+   "completion_tokens": 74,
+   "prompt_tokens": 16816,
+   "text": "Now let me check the type annotation and how `self.options.inherited_members` is used elsewhere:\n\n{\"name\": \"grep\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"sphinx/ext/autodoc/__init__.py\\\"\"}{\"name\": null, \"arguments\": \", \\\"pattern\\\": \\\"self\\\\\\\\.options\\\\\\\\.inherited_members\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/sphinx-doc__sphinx-10325@15",
+   "server": {
+    "tokens": 73,
+    "forwards": 63,
+    "kept": 10,
+    "drafted": 17
+   }
+  },
+  {
+   "id": "1c3aaf31a4c54c9cbcdab02e55fb7d79",
+   "ttft_s": 10.226,
+   "decode_tok_s": 113.93,
+   "completion_tokens": 44,
+   "prompt_tokens": 13509,
+   "text": "{\"name\": \"glob\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"/Users/tkomiya/work/tmp\\\"\"}{\"name\": null, \"arguments\": \", \\\"pattern\\\": \\\"**/*\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/sphinx-doc__sphinx-10451@5",
+   "server": {
+    "tokens": 43,
+    "forwards": 42,
+    "kept": 1,
+    "drafted": 3
+   }
+  },
+  {
+   "id": "8394391387d7408cb38d51efcc0decf2",
+   "ttft_s": 14.185,
+   "decode_tok_s": 100.98,
+   "completion_tokens": 71,
+   "prompt_tokens": 15644,
+   "text": "{\"name\": \"grep\", \"arguments\": \"\"}{\"name\": null, \"arguments\": \"{\"}{\"name\": null, \"arguments\": \"\\\"path\\\": \\\"/Users/letsrtfm/.cache/m4-swebench/rollout/work/sympy__sympy-11400/sympy\\\"\"}{\"name\": null, \"arguments\": \", \\\"pattern\\\": \\\"Not supported in C\\\"\"}{\"name\": null, \"arguments\": \"}\"}",
+   "turn": "qwen36-omp-allenvs-26inst-2026-12-15/sympy__sympy-11400@8",
+   "server": {
+    "tokens": 70,
+    "forwards": 66,
+    "kept": 4,
+    "drafted": 7
+   }
+  }
+ ]
+}
