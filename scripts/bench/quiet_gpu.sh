@@ -4,6 +4,8 @@
 #                  while nobody is at the machine: with input in the last QUIET_IDLE_S seconds
 #                  (default 300) the display is left alone
 #   quiet_end      stop the keeper (the display wakes on the next key press)
+#   quiet_wait     block until nobody has touched the machine for QUIET_IDLE_S seconds, at most
+#                  $1 seconds (default six hours); returns 1 if the desk never went quiet
 #   quiet_state    one line: display asleep or not, seconds since the last input, GPU busy %
 #
 # Someone using the desktop must never have the display slept under them: on an HDMI monitor a
@@ -32,6 +34,15 @@ quiet_state() {
     idle=$(input_idle_s)
     busy=$(ioreg -r -d 1 -c IOAccelerator 2>/dev/null | sed -n 's/.*"Device Utilization %"=\([0-9]*\).*/\1/p' | head -1)
     echo "display asleep: $asleep; input idle ${idle:-?} s; GPU busy ${busy:-?} %"
+}
+
+quiet_wait() {
+    local limit=${1:-21600} waited=0
+    while [ "$(input_idle_s)" -lt "${QUIET_IDLE_S:-300}" ] 2>/dev/null; do
+        [ "$waited" -ge "$limit" ] && return 1
+        sleep 20; waited=$((waited + 20))
+    done
+    return 0
 }
 
 quiet_begin() {
