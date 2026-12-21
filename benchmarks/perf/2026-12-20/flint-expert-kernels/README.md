@@ -51,6 +51,22 @@ flint-int4 (`compare-int4.md`):
 The first oQ8e run (`declined/`) measured nothing: the kernels then assumed groups of 64 and declined
 oQ8e's shared expert.
 
+## At depth, to 128K (`deep/deep.sh`, `deep/driver.txt`; issue #26)
+
+flint-int4 on the published-comparison recipe (one slot, radix cache off, `CTX=131136 MEM_FRAC=0.5`), one
+cold request a depth, 256 sampled tokens, four boots: kernels off, on, on, off. Decode tok/s:
+
+| Prompt tokens | Off | On | Change |
+|--:|--:|--:|--:|
+| 1,035 | 104.7 / 102.5 | 109.2 / 109.9 | +5.8 % |
+| 32,811 | 72.7 / 72.7 | 75.9 / 75.9 | +4.3 % |
+| 64,993 | 55.5 / 56.3 | 58.3 / 58.3 | +4.3 % |
+| 129,873 | 37.0 / 37.3 | 38.4 / 38.1 | +2.9 % |
+
+The kernels take a fixed 0.4 to 0.8 ms off the step, so the share shrinks as the attention read grows:
+26.9 to 26.2 ms a token at 128K. Kapitsa's published 45.7 tok/s there is 21.9 ms. Prefill and TTFT are
+unchanged (303 to 305 tok/s at 128K), and wired memory stays 29.5 GB.
+
 ## Gates and tripwire (`gates-flint.txt`)
 
 The `flint` preset with 098 on, on SGLang v1.0.1: validator 3/3, thinking VERIFIED, codegen, defaults,
@@ -66,4 +82,5 @@ between runs of one arm, so it shows no change either way; `decode_ab` above is 
 ## Files
 
 `probe-int4.json`, `ab.sh`, `ab_oq8e.sh`, `ab.out`, `ab-oq8e.out`, `<build>-<arm>.json`, `<build>-<arm>.out`,
-`compare-<build>.md`, `declined/`, `gates-flint.txt`, `flint-*.json`. Logs stay on the rig.
+`compare-<build>.md`, `declined/`, `gates-flint.txt`, `flint-*.json`, `deep/` (`deep.sh`, `driver.txt`,
+`boot<n>-kernels<0|1>.json`). Logs stay on the rig.
