@@ -431,8 +431,11 @@ def install_fusions(model, names):
 
             done[name] = patch_qwen4_gdn(model)
         elif name == "qwen4_moe":
+            from sglang.srt.hardware_backend.mlx import qwen4_moe_kernels
             from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen4_moe
 
+            # As the qwen4 preset: the router's logits from its bf16 weight (change 097).
+            qwen4_moe_kernels.ROUTER_KERNEL = True
             done[name] = patch_qwen4_moe(model)
         elif name == "qwen36_moe":
             from sglang.srt.hardware_backend.mlx.qwen4_moe_kernels import patch_qwen36_moe

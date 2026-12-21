@@ -52,31 +52,32 @@ Two engines publish Flint numbers for this chip, both on a MacBook Pro M4 Pro wi
 [Kapitsa](https://github.com/nace-ai/kapitsa/pull/290). They are this preset's reference
 engines: a number already reached on the same GPU. The same sweep here, one request slot,
 radix cache off, `CTX=131136 MEM_FRAC=0.5`, one cold request per depth, a 256-token reply
-at temperature 1.0, the display asleep (`benchmarks/perf/2026-11-10/flint/quiet/`):
+at temperature 1.0, the display asleep (`benchmarks/perf/2026-12-20/deep-refresh/`):
 
 | Prompt tokens | 1K | 2K | 4K | 8K | 16K | 32K | 64K | 128K |
 |---------------|---:|---:|---:|---:|----:|----:|----:|-----:|
-| Decode tok/s, this stack | 102.5 | 101.7 | 98.4 | 92.8 | 83.3 | 71.4 | 55.3 | 37.5 |
+| Decode tok/s, this stack | 109.9 | 108.2 | 105.4 | 96.8 | 87.0 | 76.6 | 58.2 | 38.9 |
 | Decode, rec | 126.5 | 123.0 | 116.5 | 107.0 | 95.2 | 79.4 | 56.5 | 35.2 |
 | Decode, Kapitsa | 124.3 | 121.3 | 119.2 | 113.2 | 106.2 | 85.9 | 66.2 | 45.7 |
 | Decode, llama.cpp | 77.5 | 75.1 | 73.4 | 69.7 | 63.7 | 53.8 | 40.5 | 23.8 |
-| Prefill tok/s, this stack | 1022 | 965 | 953 | 879 | 738 | 594 | 448 | 296 |
+| Prefill tok/s, this stack | 940 | 929 | 930 | 878 | 733 | 597 | 454 | 304 |
 | Prefill, rec | 781 | 800 | 791 | 760 | 699 | 581 | 427 | 262 |
 | Prefill, Kapitsa | 858 | 976 | 960 | 907 | 808 | 651 | 464 | 300 |
 | Prefill, llama.cpp | 927 | 1015 | 978 | 910 | 785 | 602 | 382 | 199 |
 
-- **Decode** is ahead of llama.cpp at every depth (131 to 157 %), ahead of rec at 128K
-  (81 to 90 % of it to 32K, 98 % at 64K) and at 78 to 84 % of Kapitsa throughout.
-- **Prefill** is ahead of rec at every depth (102 to 131 %) and at 91 to 99 % of Kapitsa
-  past 1K. A 128K prompt reaches its first token in 439 s.
+- **Decode** is ahead of llama.cpp at every depth (137 to 164 %), ahead of rec from 64K
+  (87 to 96 % of it to 32K, 103 % at 64K, 111 % at 128K) and at 82 to 89 % of Kapitsa
+  throughout.
+- **Prefill** is ahead of rec at every depth (103 to 120 %) and at 91 to 101 % of Kapitsa
+  past 1K. A 128K prompt reaches its first token in 427 s.
 - **Follow-up turn:** 0.16 s to first token at 3.8K and 0.30 s at 15K on the preset
   (radix cache on), against 0.13 and 0.15 s for Kapitsa, 0.23 and 0.31 s for llama.cpp
   and 0.41 and 0.44 s for rec at 4K and 16K.
-- **Where the gap is:** a decode step at 1K takes 9.8 ms here against 7.9 to 8.1 ms
-  published, a fixed 1.7 to 1.9 ms that sits in the graph itself (the router launches,
-  attention and the routed experts above their weight reads). Per token of context the
-  step grows by 0.131 µs here, 0.159 for rec and 0.107 for Kapitsa, so deep context is
-  already read faster than rec and Kapitsa's lead at depth is its attention read.
+- **Where the gap is:** a decode step at 1K takes 9.1 ms here against 7.9 to 8.1 ms
+  published, a fixed 1.0 to 1.2 ms in the weight reads and the launches around them. Per
+  token of context the step grows by 0.129 µs here, 0.159 for rec and 0.107 for Kapitsa,
+  so deep context is already read faster than rec and Kapitsa's lead at depth is its
+  attention read.
 - **Conditions:** the MLX server shares the GPU with the desktop. With the display on the
   same sweep decodes 3.6 to 7.5 % slower; timed arms run with the display asleep and the
   GPU time of every process recorded (`scripts/bench/gpu_time.py`).

@@ -39,7 +39,7 @@ The ceiling is for one token per pass over the weights: a preset that drafts (`q
 | qwen3-moe | 1.71 GB | 89.1 of 134.0 (66 %) | 33.1 of 49.2 (67 %) | 969 of 1,285 (75 %) | 342 of 411 (83 %) |
 | nemotron-30b | 2.03 GB | 91.8 of 119.5 (77 %) | 78.8 of 109.8 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |
 | flint (oQ8e) | 2.67 GB | 65.5 of 88.8 (74 %) | 51.7 of 67.8 (76 %) | 877 of 1,570 (56 %) | 567 of 919 (62 %) |
-| flint (int4) | 1.45 GB | 102.5 of 160.1 (64 %) | 71.4 of 100.0 (71 %) | 1,022 of 1,561 (66 %) | 594 of 889 (67 %) |
+| flint (int4) | 1.45 GB | 109.9 of 159.9 (69 %) | 76.6 of 100.0 (77 %) | 940 of 1,558 (60 %) | 596 of 889 (67 %) |
 | gemma4 | 2.16 GB | 74.7 of 100.9 (74 %) | 49.0 of 65.5 (75 %) | 695 of 1,174 (59 %) | 522 of 950 (55 %) |
 | qwen4 | 1.90 GB | 89.7 of 126.3 (71 %) | 70.1 of 124.9 (56 %) | 722 of 1,319 (55 %) | 623 of 1,263 (49 %) |
 | qwen35-9b-8bit | 8.43 GB | 27.4 of 28.7 (96 %) | 23.4 of 25.5 (92 %) | 405 of 542 (75 %) | 340 of 471 (72 %) |
@@ -49,7 +49,7 @@ The ceiling is for one token per pass over the weights: a preset that drafts (`q
 | gemma4-31b | 16.31 GB | 23.0 of 14.0 (164 %, drafted) | 18.8 of 10.8 (174 %, drafted) | 102.5 of 126.5 (81 %) | 87.7 of 114.8 (76 %) |
 | qwen3-32b | 17.99 GB | 12.2 of 13.3 (92 %) | 7.5 of 9.1 (82 %) | 105.4 of 118.7 (89 %) | 66.4 of 77.9 (85 %) |
 
-At 130K qwen36 decodes 44.7 of 56 (80 %) and Flint int4 37.5 of 47 (80 %): the KV read
+At 130K qwen36 decodes 44.7 of 56 (80 %) and Flint int4 38.9 of 47 (84 %): the KV read
 dominates the step and the fixed costs below shrink in proportion.
 
 ## Where the gap is
@@ -110,13 +110,13 @@ Flint int4 is the one checkpoint with published M4 Pro numbers from other engine
 |---|---:|---:|---:|---:|
 | Kapitsa | 124.3 | 78 % | 45.7 | 98 % |
 | rec | 126.5 | 79 % | 35.2 | 76 % |
-| This stack | 102.5 | 64 % | 37.5 | 80 % |
+| This stack | 109.9 | 69 % | 38.9 | 84 % |
 | llama.cpp | 77.5 | 48 % | 23.8 | 51 % |
 
-The best published short-context decode is 79 % of the ceiling, so about 2 ms of this
+The best published short-context decode is 79 % of the ceiling, so about 1 ms of this
 stack's fixed step cost is known to be removable and the last 20 % is unclaimed by anyone.
-Kapitsa's deep decode shows the attention read can run at the bus rate. Prefill here is 93 to
-97 % of Kapitsa's. Sources: [Kapitsa pull 290](https://github.com/nace-ai/kapitsa/pull/290),
+Kapitsa's deep decode shows the attention read can run at the bus rate. Prefill here is 91 to
+101 % of Kapitsa's past 1K. Sources: [Kapitsa pull 290](https://github.com/nace-ai/kapitsa/pull/290),
 [Kapitsa pull 286](https://github.com/nace-ai/kapitsa/pull/286), [rec](https://github.com/recursive-oss/rec).
 
 ## What would move each number
