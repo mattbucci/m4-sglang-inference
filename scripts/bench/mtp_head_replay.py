@@ -9,12 +9,18 @@ two heads are compared on the same tokens. Turns are spaced evenly through each 
 the archive holds whole (a compacted session is skipped), --per-session of them, each
 with a prompt under --max-chars.
 
+--sampling defaults sends no sampling fields, as omp does, so the server decodes with the
+checkpoint's generation config (Qwen4: temperature 1.0, top-k 20, top-p 0.95). That is how
+the lane decodes; its text differs by request, so --repeats sends each turn several times
+and arms compare on the pooled rate.
+
 Per request the receipt keeps the client's decode rate (streamed: the tokens after the
 first over the time after the first) and the server's lookup-decode line for it (tokens,
 forwards, drafted, kept), matched by request id.
 
   python scripts/bench/mtp_head_replay.py --runs <run> [<run> ...] --thinking off|on \\
-      --log <server log> --arm <name> --out <arm>.json [--per-session 2] [--max-tokens 192]
+      --log <server log> --arm <name> --out <arm>.json [--per-session 2] [--max-tokens 192] \\
+      [--sampling defaults --repeats 3]
   python scripts/bench/mtp_head_replay.py --dry-run --runs <run> ...      # the turns, no server
   python scripts/bench/mtp_head_replay.py --compare a.json b.json ...     # the table, no server
 """
@@ -60,14 +66,19 @@ def turns_of(runs, per_session, max_chars):
     return out
 
 
-def body_for(fixture, messages, max_tokens, thinking):
+def body_for(fixture, messages, max_tokens, thinking, sampling="greedy"):
     body = pcb.request_body(fixture, messages, max_tokens, thinking="off" if thinking == "off" else "leave")
     if thinking == "on":
         # The captured request is omp at --thinking off; a thinking-on session sends neither switch.
         body.pop("enable_thinking", None)
         ctk = {k: v for k, v in (body.get("chat_template_kwargs") or {}).items() if k != "enable_thinking"}
         body["chat_template_kwargs"] = ctk
-    body.update({"temperature": 0, "stream": True, "stream_options": {"include_usage": True}})
+    body.update({"stream": True, "stream_options": {"include_usage": True}})
+    if sampling == "greedy":
+        body["temperature"] = 0
+    else:
+        for field in ("temperature", "top_p", "top_k", "min_p", "seed"):
+            body.pop(field, None)
     return body
 
 
@@ -96,8 +107,10 @@ def stream(base_url, body, timeout):
                     last = now
                     text.append(piece)
     n = usage.get("completion_tokens") or 0
+    timed = bool(first and last and last > first and n > 1)
     return {"id": rid, "ttft_s": round(first - t0, 3) if first else None,
-            "decode_tok_s": round((n - 1) / (last - first), 2) if first and last and last > first and n > 1 else None,
+            "decode_tok_s": round((n - 1) / (last - first), 2) if timed else None,
+            "decode_s": round(last - first, 4) if timed else None,
             "completion_tokens": n, "prompt_tokens": usage.get("prompt_tokens"), "text": "".join(text)}
 
 
@@ -108,15 +121,17 @@ def lookup_lines(log):
         if m:
             rid, *nums = m.groups()
             tok, draft, replay, plain, kept, drafted = map(int, nums)
-            out[rid] = {"tokens": tok, "forwards": draft + replay + plain, "kept": kept, "drafted": drafted}
+            out[rid] = {"tokens": tok, "forwards": draft + replay + plain, "kept": kept, "drafted": drafted,
+                        "ordinary": plain}
     return out
 
 
 def compare(paths):
     arms = [json.loads(Path(p).read_text()) for p in paths]
     base = {r["turn"]: r for r in arms[0]["rows"]}
-    print("| Arm | turns | tokens a forward | drafted kept | decode tok/s, median | same text as the first arm |")
-    print("|---|--:|--:|--:|--:|--:|")
+    print("| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled "
+          "| same text as the first arm |")
+    print("|---|--:|--:|--:|--:|--:|--:|--:|")
     for a in arms:
         rows = [r for r in a["rows"] if r.get("server")]
         tok = sum(r["server"]["tokens"] for r in rows)
@@ -124,12 +139,18 @@ def compare(paths):
         kept = sum(r["server"]["kept"] for r in rows)
         dr = sum(r["server"]["drafted"] for r in rows)
         rates = [r["decode_tok_s"] for r in a["rows"] if r.get("decode_tok_s")]
+        # Pooled: every timed token over every timed second (a receipt without decode_s gives it back).
+        timed = [(r["completion_tokens"] - 1, r.get("decode_s") or (r["completion_tokens"] - 1) / r["decode_tok_s"])
+                 for r in a["rows"] if r.get("decode_tok_s")]
+        pooled = sum(n for n, _ in timed) / sum(s for _, s in timed)
+        plain = sum(r["server"].get("ordinary", 0) for r in rows)
+        undrafted = f"{100 * plain / fw:.0f} %" if fw and any("ordinary" in r["server"] for r in rows) else "-"
         same = sum(1 for r in a["rows"] if r["turn"] in base and base[r["turn"]]["text"] == r["text"])
         # An arm without a draft logs no lookup lines: its forwards are its tokens.
         per_forward = f"{tok / fw:.2f}" if fw else "1.00"
         kept_share = f"{100 * kept / dr:.1f} %" if dr else "-"
-        print(f"| {a['arm']} | {len(a['rows'])} | {per_forward} | {kept_share} | "
-              f"{statistics.median(rates):.1f} | {same} of {len(a['rows'])} |")
+        print(f"| {a['arm']} | {len(a['rows'])} | {per_forward} | {undrafted} | {kept_share} | "
+              f"{statistics.median(rates):.1f} | {pooled:.1f} | {same} of {len(a['rows'])} |")
 
 
 def main():
@@ -140,6 +161,9 @@ def main():
     ap.add_argument("--max-chars", type=int, default=60000, help="prompt size cap, in characters of message JSON")
     ap.add_argument("--max-tokens", type=int, default=192)
     ap.add_argument("--limit", type=int, default=0, help="at most this many turns (0: all)")
+    ap.add_argument("--sampling", choices=("greedy", "defaults"), default="greedy",
+                    help="defaults: no sampling fields, as omp sends (the checkpoint's generation config)")
+    ap.add_argument("--repeats", type=int, default=1, help="requests a turn (sampled text differs by request)")
     ap.add_argument("--port", type=int, default=23334)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--fixture", default=str(ROOT / "evals" / "swebench" / "omp-request-18.12.2.json"))
@@ -164,16 +188,19 @@ def main():
     base_url = f"http://127.0.0.1:{a.port}"
     rows = []
     for i, (label, msgs) in enumerate(turns):
-        r = stream(base_url, body_for(fixture, msgs, a.max_tokens, a.thinking), a.timeout)
-        r["turn"] = label
-        rows.append(r)
-        print(f"[{i + 1}/{len(turns)}] {label}: {r['completion_tokens']} tokens, {r['decode_tok_s']} tok/s", flush=True)
+        for rep in range(a.repeats):
+            r = stream(base_url, body_for(fixture, msgs, a.max_tokens, a.thinking, a.sampling), a.timeout)
+            r["turn"] = label if a.repeats == 1 else f"{label}#{rep}"
+            rows.append(r)
+            print(f"[{i + 1}/{len(turns)}] {r['turn']}: {r['completion_tokens']} tokens, {r['decode_tok_s']} tok/s",
+                  flush=True)
     if a.log:
         time.sleep(1)
         lines = lookup_lines(a.log)
         for r in rows:
             r["server"] = lines.get(r["id"])
-    rec = {"arm": a.arm, "runs": a.runs, "thinking": a.thinking, "max_tokens": a.max_tokens, "rows": rows}
+    rec = {"arm": a.arm, "runs": a.runs, "thinking": a.thinking, "max_tokens": a.max_tokens,
+           "sampling": a.sampling, "repeats": a.repeats, "rows": rows}
     if a.out:
         Path(a.out).write_text(json.dumps(rec, indent=1))
     if a.log:
@@ -182,7 +209,7 @@ def main():
             tok = sum(r["server"]["tokens"] for r in compare_rows)
             fw = sum(r["server"]["forwards"] for r in compare_rows)
             if fw:
-                print(f"{a.arm}: {tok / fw:.2f} tokens a forward over {len(compare_rows)} turns")
+                print(f"{a.arm}: {tok / fw:.2f} tokens a forward over {len(compare_rows)} requests")
 
 
 if __name__ == "__main__":

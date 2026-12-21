@@ -9,6 +9,9 @@ scenario (what a policy that knew the rates would run).
 
 World costs are a fitted served table (``fit.py``'s ``<prefix>-table.json``). A policy may
 decide with a different table (the one it ships with), which is how a stale table shows.
+A drafting step that follows undrafted steps costs more than the table's forward: the
+pipelined chain stops for it and the head catches up on the rows it was not fed
+(``break_ms``).
 
   python scripts/bench/draft_policy_sim.py --world benchmarks/perf/.../fitb-table.json
   python scripts/bench/draft_policy_sim.py --world ... --optimism 4,8,12 --backoff 0,5,10
@@ -18,6 +21,7 @@ SGLANG_PYTHON_TREE points at another sglang python tree (the patch replay) for a
 import argparse
 import itertools
 import json
+import math
 import os
 import random
 import statistics
@@ -49,23 +53,33 @@ SCENARIOS = {
 SWITCH = ("sampled prose, then easy", (0.55, 0.40, 0.30), (0.99, 0.99, 0.99))
 
 
+# ms a drafting forward costs over the table when ``gap`` undrafted steps came before it:
+# BREAK_MS[0] + BREAK_MS[1] * log2(gap + 1). Served Qwen4, one draft every 2nd, 4th and 16th
+# step (benchmarks/perf/2026-12-21/qwen4-draft-policy/probe.sh): 2.0 to 2.8 ms after one
+# undrafted step, 3.0 to 3.5 after three, 3.9 to 5.5 after fifteen, at every depth.
+BREAK_MS = (1.9, 0.7)
+
+
+def break_ms(gap, scale=1.0):
+    return scale * (BREAK_MS[0] + BREAK_MS[1] * math.log2(gap + 1)) if gap else 0.0
+
+
 def load_table(path):
     return {int(d): {int(r): float(ms) for r, ms in row.items()} for d, row in json.load(open(path)).items()}
 
 
-def run_request(policy, world, depth, rates_at, tokens, rng, break_ms):
+def run_request(policy, world, depth, rates_at, tokens, rng, break_scale):
     """One request: ms spent and tokens made. ``rates_at(n)`` gives the conditional rates
-    once ``n`` tokens exist. A drafting step after an undrafted one pays ``break_ms`` (the
-    pipelined chain stops for it)."""
+    once ``n`` tokens exist. A drafting step after undrafted ones pays ``break_ms``."""
     rid = "r"
     policy.forget(rid)
-    ms, made, drafted_last = 0.0, 0, True
+    ms, made, gap = 0.0, 0, 0
     while made < tokens:
         k = policy.choose(rid, depth + made, 1, tokens - made - 1)
         ms += world.step_ms(k, depth + made)
-        if k and not drafted_last:
-            ms += break_ms
-        drafted_last = bool(k)
+        if k:
+            ms += break_ms(gap, break_scale)
+        gap = 0 if k else gap + 1
         accepted = 0
         rates = rates_at(made)
         for i in range(k):
@@ -98,7 +112,7 @@ def main():
     ap.add_argument("--depths", default="479,7583,30391,121606")
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--requests", type=int, default=400)
-    ap.add_argument("--break-ms", type=float, default=1.0)
+    ap.add_argument("--break-scale", type=float, default=1.0, help="multiplies the measured break cost (0: free)")
     ap.add_argument("--optimism", default="", help="comma list: pseudo-successes behind the next position")
     ap.add_argument("--backoff", default="", help="comma list: probe interval growth with the deficit")
     ap.add_argument("--burst", default="", help="comma list of 0 / 1: a kept probe is followed by another")
@@ -145,7 +159,7 @@ def main():
                 rng = random.Random(1234)
                 ms = made = 0
                 for _ in range(a.requests):
-                    m, t = run_request(policies[n], world, depth, rates_at, a.tokens, rng, a.break_ms)
+                    m, t = run_request(policies[n], world, depth, rates_at, a.tokens, rng, a.break_scale)
                     ms += m
                     made += t
                 per = ms / made

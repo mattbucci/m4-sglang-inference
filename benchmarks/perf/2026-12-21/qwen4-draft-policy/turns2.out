@@ -1,0 +1,50 @@
+queued 12-21 06:24
+--- turns-shipped2 06:24 display asleep: yes; input idle 22659 s; GPU busy 0 %
+  turns-shipped2 thinking on: rc=0 turns-shipped2-on: 1.77 tokens a forward over 78 requests
+  turns-shipped2 thinking off: rc=0 turns-shipped2-off: 2.62 tokens a forward over 39 requests
+  tracebacks: 0; end display asleep: yes; input idle 23652 s; GPU busy 0 %
+    | Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+    |---|--:|--:|--:|--:|--:|--:|--:|
+    | turns-new1-on | 78 | 1.50 | 67 % | 79.5 % | 93.9 | 86.9 | 78 of 78 |
+    | turns-nohead1-on | 78 | 1.00 | - | - | 85.0 | 82.4 | 1 of 78 |
+    | turns-nohead2-on | 78 | 1.00 | - | - | 85.2 | 82.4 | 0 of 78 |
+    | turns-shipped1-on | 78 | 1.96 | 11 % | 75.7 % | 99.0 | 84.1 | 1 of 78 |
+    | turns-shipped2-on | 78 | 1.77 | 27 % | 74.1 % | 90.8 | 84.4 | 1 of 78 |
+    | Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+    |---|--:|--:|--:|--:|--:|--:|--:|
+    | turns-new1-off | 39 | 2.23 | 35 % | 82.8 % | 100.6 | 101.8 | 39 of 39 |
+    | turns-nohead1-off | 39 | 1.00 | - | - | 87.0 | 85.8 | 2 of 39 |
+    | turns-nohead2-off | 39 | 1.00 | - | - | 87.8 | 91.1 | 1 of 39 |
+    | turns-shipped1-off | 39 | 2.45 | 0 % | 82.3 % | 102.8 | 111.1 | 1 of 39 |
+    | turns-shipped2-off | 39 | 2.62 | 0 % | 86.4 % | 100.0 | 99.7 | 3 of 39 |
+Traceback (most recent call last):
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 216, in <module>
+    main()
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 177, in main
+    compare(a.compare)
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 130, in compare
+    arms = [json.loads(Path(p).read_text()) for p in paths]
+                       ^^^^^^^^^^^^^^^^^^^
+  File "/Users/letsrtfm/miniforge3/envs/sglang-101/lib/python3.12/pathlib.py", line 1027, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/letsrtfm/miniforge3/envs/sglang-101/lib/python3.12/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/letsrtfm/AI/m4-sglang-inference/benchmarks/perf/2026-12-21/qwen4-draft-policy/turns-new2-on.json'
+Traceback (most recent call last):
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 216, in <module>
+    main()
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 177, in main
+    compare(a.compare)
+  File "/Users/letsrtfm/AI/m4-sglang-inference/scripts/bench/mtp_head_replay.py", line 130, in compare
+    arms = [json.loads(Path(p).read_text()) for p in paths]
+                       ^^^^^^^^^^^^^^^^^^^
+  File "/Users/letsrtfm/miniforge3/envs/sglang-101/lib/python3.12/pathlib.py", line 1027, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/letsrtfm/miniforge3/envs/sglang-101/lib/python3.12/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/letsrtfm/AI/m4-sglang-inference/benchmarks/perf/2026-12-21/qwen4-draft-policy/turns-new2-off.json'
+TURNS-DONE 12-21 06:41
