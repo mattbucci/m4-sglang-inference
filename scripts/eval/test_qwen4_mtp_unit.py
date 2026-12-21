@@ -201,5 +201,75 @@ check("a chained step runs and trims on the head's cache",
       logits.shape == (1, 3, args.vocab_size) and out2.shape == (1, 1, args.hc_count * args.hidden_size)
       and dc[0][0].offset == 3)
 
+print("4. bounded head history (change 099)")
+Ctx = mtp._context_cls()
+W = args.hc_count * args.hidden_size
+mx.random.seed(3)
+rows_all = [(mx.random.normal((1, n, W)) * 0.5) for n in (40, 40, 40, 40, 40, 17)]
+toks_all = [[int(t) for t in mx.random.randint(1, args.vocab_size, (r.shape[1],)).tolist()] for r in rows_all]
+
+
+def run(history):
+    """Feed the six pieces as prompt chunks do; returns the context and its largest cache."""
+    ctx = Ctx(draft)
+    ctx.history_rows = history
+    peak, start = 0, 0
+    for r, t in zip(rows_all, toks_all):
+        ctx.commit(r, start)
+        ctx._feed_held(t)
+        start += r.shape[1]
+        peak = max(peak, ctx._cache_rows())
+    return ctx, peak
+
+
+free, free_peak = run(0)
+free_at = (free.fed, free.position)
+check("without a bound the head holds every row", free_peak == 217 and not free.recent, (free_peak, len(free.recent)))
+wide, wide_peak = run(4096)
+check("a bound that is never reached changes nothing",
+      wide_peak == 217 and bool(mx.array_equal(wide.last_hidden, free.last_hidden)))
+check("the proposals are the unbounded context's there",
+      wide.propose_stream([0] * 218, 3) == free.propose_stream([0] * 218, 3))
+tight, tight_peak = run(100)
+check("past the bound the cache is rebuilt from the newest half", tight_peak <= 100 and tight._cache_rows() < 100,
+      (tight_peak, tight._cache_rows()))
+check("the buffer keeps no more than the bound and one feed", tight.recent_rows <= 100 + 40, tight.recent_rows)
+check("positions fed are counted as before", (tight.fed, tight.position) == free_at == (217, 217),
+      (tight.fed, tight.position, free_at))
+# The rebuilt cache is a fresh head fed the same newest rows, in the same pieces.
+ref = Ctx(draft)
+kept = tight._cache_rows()
+flat_rows = mx.concatenate(rows_all, axis=1)[:, 217 - kept:]
+flat_toks = [t for piece in toks_all for t in piece][217 - kept:]
+# The last rebuild fed the newest 50 buffered rows as one chunk, and the final feed of 17 followed.
+check("the cache ends at the rebuilt half and the last feed", kept == 67, kept)
+check("a rebuild leaves the buffer as one entry", [r.shape[1] for _, r in tight.recent] == [50, 17],
+      [r.shape[1] for _, r in tight.recent])
+at = 0
+for n in (50, 17):
+    draft._forward_hidden(draft._input_embed(mx.array([flat_toks[at : at + n]])), flat_rows[:, at : at + n], ref.cache)
+    at += n
+a_k, b_k = tight.cache[0].caches[0], ref.cache[0].caches[0]
+s_, worst = same([a_k.keys[..., : a_k.offset, :], a_k.values[..., : a_k.offset, :]],
+                 [b_k.keys[..., : b_k.offset, :], b_k.values[..., : b_k.offset, :]], tol=1e-4)
+check("a rebuilt cache equals a fresh head fed the same rows", a_k.offset == b_k.offset and s_, (a_k.offset, b_k.offset, worst))
+drafts = tight.propose_stream([0] * 218, 3)
+check("a bounded head still proposes", len(drafts) == 3 and tight.guessed == 2, drafts)
+# Decode feeds arrive a row or two at a time: the rebuild still runs as whole chunks.
+small = Ctx(draft)
+small.history_rows = 64
+start = 0
+for i in range(150):
+    n = 1 + i % 2
+    small.commit(mx.random.normal((1, n, W)) * 0.5, start)
+    small._feed_held([1 + (7 * i + j) % 400 for j in range(n)])
+    start += n
+check("row-at-a-time feeds stay under the bound with a short buffer",
+      small._cache_rows() <= 64 and small.recent_rows <= 64 and len(small.recent) <= 33,
+      (small._cache_rows(), small.recent_rows, len(small.recent)))
+twin = tight.snapshot()
+check("a snapshot carries the buffer", twin.recent_rows == tight.recent_rows and len(twin.recent) == len(tight.recent)
+      and twin.history_rows == tight.history_rows)
+
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)

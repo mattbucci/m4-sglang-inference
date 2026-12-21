@@ -62,8 +62,34 @@ rises 27 MB a step; `head_parts.py`). The sparse-attention decode kernels on the
 nothing (`head-depth-qsa.json`). Next to a verify forward the head's deep context costs 5 to 11 ms a
 drafting forward at 120K.
 
+## Bounding the head, and a refitted table (`ab_bounded.sh`, `ab-bounded.out`)
+
+With the head's history bounded at 4,096 rows (`head-depth-bounded.json`: a step holds 0.96 ms at 122K;
+`cycles-head-bounded.json`), the fixed-draft arms were run again (`fitb-k*.json`, `fitb.txt`):
+
+| Prompt tokens | One draft | Two | Three | Drafts kept at one / two / three |
+|--:|--:|--:|--:|--:|
+| 479 | 19.11 | 25.09 | 31.55 | 99 / 99 / 98 % |
+| 30,391 | 22.90 | 29.40 | 36.04 | 95 / 93 / 91 % |
+| 60,792 | 23.49 | 30.03 | 36.74 | 96 / 92 / 88 % |
+| 121,606 | 25.00 | 31.64 | 38.37 | 85 / 75 / 63 % |
+
+A forward at 122K drops from 26.9 / 37.9 / 49.0 ms, and the share of drafts kept is the unbounded head's
+(87 / 77 / 67 % there).
+
+The mirrored A/B in this folder (`base*`, `new*`, `compare-*.md`) ran the bounded head **with** the table
+those arms give (`fitb-table.json`) against the preset. It gained at depth (sampled 62.5 to 69.3 tok/s at
+122K) and lost at short context (greedy 117.4 to 106.3 tok/s at 479 tokens). The loss is the policy's, not
+the table's: with accurate costs the prior picks one draft, and the policy never tries more than its best
+count, so it never learns that a request accepts three. The shipped table overstates the plain step and so
+starts at two. `scripts/bench/draft_policy_sim.py` reproduces both (8.58 and 9.45 ms a token against the
+served 8.52 and 9.40). The bounded head was then measured with the shipped table
+(`../../2026-12-21/qwen4-head-history/`) and taken on its own.
+
 ## Files
 
 `bisect.sh`, `bisect.out`, `bisect_sampled.sh`, `bisect-sampled.out`, `plain*.json`, `head*.json`, `fit.sh`,
 `fit.py`, `fit.out`, `fit.txt`, `fit-*.json`, `reject-probe.json`, `cycles-head-history.json`,
-`head-depth.json`, `head-depth-qsa.json`, `head_parts.py`. Logs stay on the rig.
+`head-depth.json`, `head-depth-qsa.json`, `head_parts.py`, `head-depth-bounded.json`, `cycles-head-bounded.json`,
+`cycles-bounded-*.json`, `ab_bounded.sh`, `ab-bounded.out`, `fitb-*`, `fit-table.json`, `base*`, `new*`, `mix-*`,
+`compare-*.md`. Logs stay on the rig.

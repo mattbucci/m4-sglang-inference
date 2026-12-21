@@ -1,0 +1,18 @@
+=== gates, default preset 02:28
+serve_arm qwen4 ready after 20 s
+  head history bounded at 4096 rows;sparse-attention decode kernels enabled: patched 10 layers; verify rows select through them;
+  validate_capabilities rc=0   [PASS] tool_call finish=tool_calls name='get_weather' args='{"location": "Paris"}'|  [PASS] thinking  reasoning_seen terminated answer_ok           (245 tok, finish=stop)|--- 3/3 passed in 3.8s ---|
+  probe_thinking rc=0 
+  probe_vision rc=0 VERDICT: STRONG|- FAIL = vision tower not engaging or model emits unrelated text.|
+  probe_codegen rc=0 VERDICT: STRONG|- FAIL = no working code returned.|
+  probe_defaults rc=0 VERDICT: STRONG|
+  tracebacks: 0
+=== deep, 256K recipe 02:30 display asleep: yes; input idle 8612 s; GPU busy 2 %
+serve_arm qwen4 ready after 24 s
+  head history bounded at 4096 rows;sparse-attention decode kernels enabled: patched 10 layers; verify rows select through them;
+[qwen4-deep] cold    1036 tok: cached None, ttft 1.4641 s, prefill 707.6 tok/s, decode 78.08 tok/s
+[qwen4-deep] cold   32743 tok: cached None, ttft 53.05 s, prefill 617.2 tok/s, decode 71.12 tok/s
+[qwen4-deep] cold   60255 tok: cached None, ttft 103.6149 s, prefill 581.5 tok/s, decode 68.26 tok/s
+[qwen4-deep] cold  120479 tok: cached None, ttft 220.9693 s, prefill 545.2 tok/s, decode 62.99 tok/s
+  tracebacks: 0; end display asleep: yes; input idle 9037 s; GPU busy 2 %
+GATES-DONE 02:37

@@ -58,7 +58,7 @@ python scripts/eval/check_mlx_quant_scales.py <repo>   # per-layer scale corrupt
 python scripts/eval/audit_mlx_quant_metadata.py   # recipe-level hazards across M4 set
 python scripts/eval/validate_chat_template.py --model <path>
 python scripts/eval/check_mlx_logit_tail.py <repo>   # logit tail at temperature 1
-bash scripts/eval/run_unit_tests.sh   # every server-free test: per-change (021-098) and SWE-bench harness
+bash scripts/eval/run_unit_tests.sh   # every server-free test: per-change (021-100) and SWE-bench harness
 python scripts/quantize/convert_qwen36_inhouse.py --dry-run   # in-house qwen36 4-bit, hazard classes BF16 (spec 07); drop --dry-run to convert
 python scripts/eval/quant_fidelity.py --port 23334 --tokenizer <path> --tag <arm> [--ref-dump <8bit-dump.json>] --out <json>   # teacher-forced NLL/PPL, KL to a reference dump
 python3 evals/swebench/audit_rollouts.py   # answer-leak audit of archived SWE-bench sessions (web, network, git history, second copies); the harness is sealed

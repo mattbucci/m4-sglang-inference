@@ -10,6 +10,10 @@ an indexer of 4 heads of 128 with a 2,048-token budget and blocks of 4), no down
      in-place attention against MLX's SDPA and every later one reads the rows in place.
   3. Scope: under the budget, several rows, and a cache with left padding take mlx-lm's path;
      the swap is idempotent.
+  4. Several rows (change 100, ``VERIFY_ROWS``): forwards of two to eight rows past the budget,
+     kept or trimmed as a rejected draft is, give mlx-lm's selection at every position it keeps
+     and its attention output bit for bit; rows that start under the budget or under
+     ``VERIFY_MIN_KEYS``, more than ``MAX_ROWS`` rows and the flag off take mlx-lm's path.
 
   python scripts/eval/test_qwen4_qsa_kernels_unit.py   (sglang-101-qwen4 env)
 """
@@ -167,6 +171,83 @@ check("under the budget the indexer selects nothing",
 check("several rows are not a decode row", not qk._decode_row(m.indexer, mx.zeros((1, 2, 8)), c[1], None))
 padded = SimpleNamespace(offset=5, left_padding=mx.array([1]))
 check("a padded cache is not a decode row", not qk._decode_row(m.indexer, mx.zeros((1, 1, 8)), padded, None))
+
+print("4. several rows (change 100)")
+qk.VERIFY_ROWS = True
+min_keys, qk.VERIFY_MIN_KEYS = qk.VERIFY_MIN_KEYS, 0
+for depth in (2100, 3001, 9000):
+    stock = build(3)
+    kern_holder = holder_of(copy.deepcopy(stock))
+    qk.patch_qwen4_qsa(kern_holder)
+    kern = kern_holder.layers[0]
+    ca, cb = [KVCache(), KVCache()], [KVCache(), KVCache()]
+    for s0 in range(0, depth, 1024):
+        xp = (mx.random.normal((1, min(1024, depth - s0), ARGS.hidden_size)) * 0.5).astype(mx.bfloat16)
+        mx.eval(stock(xp, "causal", ca), kern(xp, "causal", cb))
+    before = calls["select"]
+    exact = picks = True
+    launched = 0
+    # Rows cross block ends (blocks of four); some forwards are trimmed back to one kept row.
+    for step, rows in enumerate((2, 3, 4, 2, 8, 3, 4, 4)):
+        x = (mx.random.normal((1, rows, ARGS.hidden_size)) * 0.5).astype(mx.bfloat16)
+        if step % 2 == 0:
+            # The selection alone, on copies of the caches.
+            ia, ib = copy.deepcopy(ca[1]), copy.deepcopy(cb[1])
+            wt, wv = stock.indexer(x, ia)
+            gt, gv = kern.indexer(x, ib)
+            mx.eval(wt, wv, gt, gv)
+            launched += rows
+            picks = picks and bool(mx.array_equal(wv, gv)) and bool(
+                mx.array_equal(mx.where(wv, wt, -1).astype(mx.int64), mx.where(gv, gt, -1).astype(mx.int64)))
+        want = stock(x, "causal", ca)
+        got = kern(x, "causal", cb)
+        mx.eval(want, got)
+        launched += rows
+        exact = exact and bool(mx.array_equal(want, got))
+        if step % 3 == 1:
+            for c in ca + cb:
+                c.trim(rows - 1)
+    check(f"{depth}: mlx-lm's kept positions, order and mask for every row", picks)
+    check(f"{depth}: eight several-row forwards bit-identical to the stock attention", exact)
+    check(f"{depth}: every row selected through the kernels", calls["select"] - before == launched,
+          (calls["select"] - before, launched))
+    x1 = (mx.random.normal((1, 1, ARGS.hidden_size)) * 0.5).astype(mx.bfloat16)
+    want, got = stock(x1, None, ca), kern(x1, None, cb)
+    mx.eval(want, got)
+    check(f"{depth}: a decode row after them is bit-identical", bool(mx.array_equal(want, got)))
+check("no kernel failure turned the swap off", not type(kern.indexer)._sglang_qsa_disabled)
+m = build(4)
+qk.patch_qwen4_qsa(holder_of(m))
+c = [KVCache(), KVCache()]
+m(x := (mx.random.normal((1, 2046, ARGS.hidden_size)) * 0.5).astype(mx.bfloat16), "causal", c)
+x3 = (mx.random.normal((1, 3, ARGS.hidden_size)) * 0.5).astype(mx.bfloat16)
+check("rows that start under the budget take mlx-lm's path", not qk._verify_rows(m.indexer, x3, c[1], None))
+m(x3, "causal", c)
+check("past it they take the kernels", qk._verify_rows(m.indexer, x3, c[1], None))
+x9 = mx.zeros((1, qk.MAX_ROWS + 1, ARGS.hidden_size), mx.bfloat16)
+check("more than MAX_ROWS rows take mlx-lm's path", not qk._verify_rows(m.indexer, x9, c[1], None))
+qk.VERIFY_MIN_KEYS = min_keys
+check("under VERIFY_MIN_KEYS (32,768 keys) several rows take mlx-lm's path",
+      min_keys == 32768 and not qk._verify_rows(m.indexer, x3, c[1], None))
+c[1].offset = min_keys - 1
+check("from VERIFY_MIN_KEYS they take the kernels", qk._verify_rows(m.indexer, x3, c[1], None))
+c[1].offset = 2049
+qk.VERIFY_MIN_KEYS = 0
+qk.VERIFY_ROWS = False
+check("with the flag off several rows take mlx-lm's path", not qk._verify_rows(m.indexer, x3, c[1], None))
+stock = build(5)
+kern = copy.deepcopy(stock)
+qk.patch_qwen4_qsa(holder_of(kern))
+ca, cb = [KVCache(), KVCache()], [KVCache(), KVCache()]
+for s0 in range(0, 3000, 1024):
+    xp = (mx.random.normal((1, min(1024, 3000 - s0), ARGS.hidden_size)) * 0.5).astype(mx.bfloat16)
+    mx.eval(stock(xp, "causal", ca), kern(xp, "causal", cb))
+q32 = mx.random.normal((1, 4, 3, 128)).astype(mx.float32)
+ft, fv = qk._select_stock_rows(kern.indexer, q32, cb[1], 3000)
+kt, kv = qk.select_rows(kern.indexer, q32, cb[1].values, 3000)
+mx.eval(ft, fv, kt, kv)
+check("the fallback selection is the kernels' at every kept position",
+      bool(mx.array_equal(fv, kv)) and bool(mx.array_equal(mx.where(fv, ft, -1).astype(mx.int64), mx.where(kv, kt, -1).astype(mx.int64))))
 
 print(f"\n{count - len(fails)}/{count} checks passed")
 if fails:

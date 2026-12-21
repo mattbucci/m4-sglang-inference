@@ -2,11 +2,13 @@
 """ms a forward by draft count and depth from fit.sh's arms: the client's decode time (decode_ab's runs)
 over the server's forward counts (its lookup-decode lines, in request order after the warm-up; two runs a
 depth). The policy's table holds a forward's ms without the proposals (QWEN4_DRAFT_MS_PER_TOKEN each), so the
-last block subtracts them.   python3 fit.py <dir>"""
+last block subtracts them, and writes it as <prefix>-table.json for SGLANG_MLX_QWEN4_STEP_MS.
+  python3 fit.py <dir> [prefix]     (prefix "fit": fit.sh's arms; "fitb": fit_bounded.sh's, with fit-plain)"""
 import json, re, sys
 from pathlib import Path
 
 D = Path(sys.argv[1])
+PREFIX = sys.argv[2] if len(sys.argv) > 2 else "fit"
 DRAFT_MS = 2.5
 LINE = re.compile(r"lookup decode, request \w+: (\d+) tokens from (\d+) drafting, (\d+) replay-only and (\d+) ordinary "
                   r"forwards, (\d+) of (\d+) drafted tokens kept")
@@ -25,7 +27,7 @@ def forwards(log):
 
 
 table = {}
-for k, tag in enumerate(("fit-plain", "fit-k1", "fit-k2", "fit-k3")):
+for k, tag in enumerate(("fit-plain", f"{PREFIX}-k1", f"{PREFIX}-k2", f"{PREFIX}-k3")):
     if not (D / f"{tag}.json").exists():
         continue
     data = json.load(open(D / f"{tag}.json"))
@@ -49,7 +51,10 @@ for k, tag in enumerate(("fit-plain", "fit-k1", "fit-k2", "fit-k3")):
         table.setdefault(depth, {})[k + 1] = per
 print("table (ms a forward by verify rows, proposals subtracted):")
 print("{")
+out = {}
 for depth in sorted(table):
     row = {rows: round(ms - (rows - 1) * DRAFT_MS, 1) for rows, ms in sorted(table[depth].items())}
+    out[str(depth)] = {str(rows): ms for rows, ms in row.items()}
     print(f"    {depth}: {row},")
 print("}")
+json.dump(out, open(D / f"{PREFIX}-table.json", "w"), separators=(",", ":"))

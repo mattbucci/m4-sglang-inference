@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 6225b60640..cb4911a825 100644
+index 6225b60640..efc3b91493 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1391,9 +1391,42 @@ class Envs:
+@@ -1391,9 +1391,51 @@ class Envs:
      # One-launch router logits and expert combine for Flint's MoE block
      # (moe/fused_flint_block.py), bit-equal to the stock ops.
      SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
@@ -30,15 +30,24 @@ index 6225b60640..cb4911a825 100644
 +    # Qwen4's sparse-attention selection on a decode row in three kernels
 +    # (qwen4_qsa_kernels.py); bit-identical to mlx-lm's forward.
 +    SGLANG_MLX_QWEN4_QSA_KERNELS = EnvBool(False)
++    # With it, a forward of two to eight rows past the indexer's budget (a draft-verify
++    # forward) selects each row through the same kernels; bit-identical to mlx-lm's forward.
++    SGLANG_MLX_QWEN4_QSA_VERIFY_ROWS = EnvBool(False)
 +    # A drafter's undrafted one-row steps run on the ordinary decode path, chained,
 +    # feeding the draft context; the chain breaks before the policy's next probe.
 +    SGLANG_MLX_LOOKUP_CHAIN = EnvBool(False)
 +    # Qwen4's draft-policy step costs as JSON ({"1024": {"1": ms, ...}, ...}) in place of
 +    # dspark_policy.QWEN4_STEP_MS: a measurement knob for refitting the table.
 +    SGLANG_MLX_QWEN4_STEP_MS = EnvStr(None)
++    # Qwen4's draft-policy fields as JSON ({"optimism": 16, "backoff": 10, "burst": true})
++    # over dspark_policy.QWEN4_POLICY: a measurement knob.
++    SGLANG_MLX_QWEN4_DRAFT_POLICY = EnvStr(None)
 +    # An MTP head's drafts stay on the GPU: it runs them while the host builds the
 +    # verify forward, and they are read back with that forward's picks.
 +    SGLANG_MLX_LAZY_DRAFTS = EnvBool(False)
++    # Rows of its own history an MTP head with an attention cache keeps (Qwen4's); 0 keeps the
++    # whole prompt. Past the bound the head rebuilds its cache from the newest half.
++    SGLANG_MLX_MTP_HISTORY_ROWS = EnvInt(0)
 +    # A verify forward's rows take Qwen4's GatedDeltaNet and hyper-connection decode kernels
 +    # (with SGLANG_MLX_QWEN4_GDN_KERNEL / SGLANG_MLX_QWEN4_HC_KERNELS).
 +    SGLANG_MLX_QWEN4_VERIFY_KERNELS = EnvBool(False)
@@ -46,7 +55,7 @@ index 6225b60640..cb4911a825 100644
      # the GPU runs the front of a step while the host builds the rest.
      SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
-index 5c0ac89d82..7c030141a5 100644
+index 5c0ac89d82..8d1b858202 100644
 --- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 +++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 @@ -21,6 +21,7 @@ the same at every ``k``, and sampled decoding keeps its distribution.
@@ -57,7 +66,13 @@ index 5c0ac89d82..7c030141a5 100644
  import math
  from dataclasses import dataclass, field
  
-@@ -90,6 +91,23 @@ QWEN4_DRAFT_MS_PER_TOKEN = 2.5
+@@ -86,10 +87,29 @@ QWEN4_STEP_MS = {
+     8192: {1: 15.1, 2: 20.4, 3: 24.0, 4: 27.7},
+ }
+ QWEN4_DRAFT_MS_PER_TOKEN = 2.5
++# DraftPolicy fields for Qwen4 beyond the defaults.
++QWEN4_POLICY: dict = {}
+ # Greedy acceptance by position, the probe's prose and code averaged.
  QWEN4_RUN_RATES = (0.85, 0.53, 0.18)
  
  
@@ -81,8 +96,84 @@ index 5c0ac89d82..7c030141a5 100644
  def conditional_rates(run_rates: tuple[float, ...]) -> tuple[float, ...]:
      """h_1..h_k -> a_1..a_k with h_j = a_1 * ... * a_j."""
      rates, prev = [], 1.0
-@@ -215,6 +233,17 @@ class DraftPolicy:
+@@ -150,6 +170,13 @@ class _Acceptance:
+     trials: list[float]
+     accepts: list[float]
+     steps_since_draft: int = 0
++    # Whether the newest verify kept a draft.
++    kept_last: bool = False
++    # The draft count of a step that tried one past the best (0: none pending), the tries
++    # that failed in a row, and the drafting steps left before the next try.
++    reached: int = 0
++    reach_fails: int = 0
++    reach_wait: int = 0
+ 
+ 
+ @dataclass
+@@ -163,6 +190,19 @@ class DraftPolicy:
+     decay: float = 0.99
+     # A request drafting nothing tries one draft every this many steps.
+     probe_every: int = 16
++    # Pseudo-successes behind the position after the best count: the request drafts one
++    # more while that position, read this optimistically, would pay. Its estimate is the
++    # prior until it is tried, so without this a request never finds that deeper drafts
++    # are accepted. A try whose extra draft is rejected is followed by a wait of 4 drafting
++    # steps that doubles with each further failure (to ``reach_wait_max``); a try that is
++    # kept takes one failure back. 0: never past the best.
++    optimism: float = 0.0
++    reach_wait_max: int = 128
++    # The probe interval grows with how far one draft is from paying:
++    # probe_every * (1 + backoff * deficit), deficit the share of speed one draft loses.
++    backoff: float = 0.0
++    # A probe that kept its draft is followed by another at once.
++    burst: bool = False
+ 
+     def __post_init__(self):
+         if len(self.prior) < self.max_drafts:
+@@ -202,25 +242,74 @@ class DraftPolicy:
+             for k in range(top + 1)
+         ]
+ 
++    def _probe_interval(self, scores: list[float]) -> int:
++        if not self.backoff or scores[0] <= 0:
++            return self.probe_every
++        deficit = max(0.0, 1.0 - scores[1] / scores[0])
++        return int(self.probe_every * (1.0 + self.backoff * deficit))
++
++    def _probes(self, state: _Acceptance, scores: list[float], steps: int) -> bool:
++        """Whether a request drafting nothing tries one draft on a step ``steps`` after its last."""
++        return (self.burst and state.kept_last) or steps >= self._probe_interval(scores)
++
++    def _reaches(self, req_id: str, best: int, score: float, depth: int, inputs: int) -> bool:
++        """Whether one draft past ``best`` would beat it with that position read optimistically."""
++        state = self._state(req_id)
++        w, b = self.prior_weight, self.optimism
++        rate = (state.accepts[best] + w * self.prior[best] + b) / (state.trials[best] + w + b)
++        total, run = 1.0, 1.0
++        for a in self.rates(req_id)[:best]:
++            run *= a
++            total += run
++        return (total + run * rate) / self.cost.step_ms(best + 1, depth, inputs) > score
++
+     def choose(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None) -> int:
+         scores = self.scores(req_id, depth, inputs, room)
+         best = max(range(len(scores)), key=scores.__getitem__)
+         state = self._state(req_id)
+         if best == 0 and len(scores) > 1:
+             state.steps_since_draft += 1
+-            if state.steps_since_draft >= self.probe_every:
++            if self._probes(state, scores, state.steps_since_draft):
+                 state.steps_since_draft = 0
+                 return 1
+             return 0
          state.steps_since_draft = 0
++        state.reached = 0
++        if self.optimism and 0 < best < len(scores) - 1:
++            if state.reach_wait > 0:
++                state.reach_wait -= 1
++            elif self._reaches(req_id, best, scores[best], depth, inputs):
++                state.reached = best + 1
++                return best + 1
          return best
  
 +    def may_chain(self, req_id: str, depth: int, inputs: int = 1, room: int | None = None) -> bool:
@@ -90,7 +181,8 @@ index 5c0ac89d82..7c030141a5 100644
 +        so that step can run chained on the ordinary path. Changes no count."""
 +        scores = self.scores(req_id, depth, inputs, room)
 +        best = max(range(len(scores)), key=scores.__getitem__)
-+        return best == 0 and len(scores) > 1 and self._state(req_id).steps_since_draft + 1 < self.probe_every
++        state = self._state(req_id)
++        return best == 0 and len(scores) > 1 and not self._probes(state, scores, state.steps_since_draft + 1)
 +
 +    def advance(self, req_id: str) -> None:
 +        """Count an undrafted step that ran without ``choose`` (a chained step)."""
@@ -99,7 +191,22 @@ index 5c0ac89d82..7c030141a5 100644
      def observe(self, req_id: str, drafted: int, accepted: int) -> None:
          """Record a verify: ``drafted`` drafts offered, the first ``accepted``
          kept. Positions past the first rejection were not tried."""
-@@ -257,9 +286,23 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+         if drafted <= 0:
+             return
+         state = self._state(req_id)
++        state.kept_last = accepted > 0
++        if state.reached and drafted == state.reached and accepted >= drafted - 1:
++            # The extra position was tried: its draft kept, or the wait before the next try.
++            if accepted == drafted:
++                state.reach_fails = max(0, state.reach_fails - 1)
++            else:
++                state.reach_fails += 1
++                state.reach_wait = min(self.reach_wait_max, 2 ** (state.reach_fails + 1))
++        state.reached = 0
+         for i in range(self.max_drafts):
+             state.trials[i] *= self.decay
+             state.accepts[i] *= self.decay
+@@ -257,9 +346,26 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
      )
  
  
@@ -118,11 +225,14 @@ index 5c0ac89d82..7c030141a5 100644
 +    override = envs.SGLANG_MLX_QWEN4_STEP_MS.get()
 +    if override:
 +        table = {int(d): {int(r): float(ms) for r, ms in row.items()} for d, row in json.loads(override).items()}
++    fields = dict(QWEN4_POLICY)
++    fields.update(json.loads(envs.SGLANG_MLX_QWEN4_DRAFT_POLICY.get() or "{}"))
      return DraftPolicy(
          max_drafts=max_drafts,
 -        cost=CostTable(QWEN4_STEP_MS, QWEN4_DRAFT_MS_PER_TOKEN),
 +        cost=CostTable(table, QWEN4_DRAFT_MS_PER_TOKEN),
          prior=conditional_rates(QWEN4_RUN_RATES),
++        **fields,
      )
 diff --git a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
 index e2cc1b5489..34fbcf1904 100644
@@ -173,7 +283,7 @@ index 5caa0be087..1381f1e2fa 100644
      queued: bool = False
      # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 2587e383bd..e2ce0fc6a0 100644
+index 2587e383bd..29376ff940 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -260,6 +260,23 @@ class _CompactCacheModel:
@@ -233,7 +343,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          # Initial per-request attention-cache capacity. Requests whose known
          # total length exceeds it are pre-sized at acquisition (reserve());
          # anything else grows by doubling on overflow.
-@@ -1399,17 +1435,84 @@ class MlxModelRunner:
+@@ -1399,15 +1435,87 @@ class MlxModelRunner:
              n_patched = patch_flint_moe_blocks(self.model)
              logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
  
@@ -260,8 +370,8 @@ index 2587e383bd..e2ce0fc6a0 100644
                  f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
                  f"and {layers} decoder layers"
 +                + ("; hyper-connection reads in two launches on decode rows" if hc_kernels else "")
-             )
- 
++            )
++
 +        # Optional: Qwen4's GatedDeltaNet on a decode row in one kernel
 +        # (SGLANG_MLX_QWEN4_GDN_KERNEL=1, qwen4_gdn_kernels.py).
 +        if envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get():
@@ -311,15 +421,18 @@ index 2587e383bd..e2ce0fc6a0 100644
 +        # Optional: Qwen4's sparse-attention selection on a decode row in three kernels
 +        # (SGLANG_MLX_QWEN4_QSA_KERNELS=1, qwen4_qsa_kernels.py).
 +        if envs.SGLANG_MLX_QWEN4_QSA_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx import qwen4_qsa_kernels
 +            from sglang.srt.hardware_backend.mlx.qwen4_qsa_kernels import patch_qwen4_qsa
 +
++            qwen4_qsa_kernels.VERIFY_ROWS = envs.SGLANG_MLX_QWEN4_QSA_VERIFY_ROWS.get()
 +            n_patched = patch_qwen4_qsa(self.model)
-+            logger.info(f"MLX Qwen4 sparse-attention decode kernels enabled: patched {n_patched} layers")
-+
++            logger.info(
++                f"MLX Qwen4 sparse-attention decode kernels enabled: patched {n_patched} layers"
++                + ("; verify rows select through them" if qwen4_qsa_kernels.VERIFY_ROWS else "")
+             )
+ 
      def _attention_module_for_layer(self, layer_idx: int) -> Any:
-         attn = getattr(
-             self._cache_layout.layers[layer_idx],
-@@ -2576,12 +2679,8 @@ class MlxModelRunner:
+@@ -2576,12 +2684,8 @@ class MlxModelRunner:
          vocab = last_logits.shape[-1]
          adds = [row[0] if row else None for row in rows]
          scales = [row[1] if row else None for row in rows]
@@ -334,7 +447,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          add = None
          if any(a is not None for a in adds):
              zero = mx.zeros((vocab,), dtype=mx.float32)
-@@ -2602,12 +2701,7 @@ class MlxModelRunner:
+@@ -2602,12 +2706,7 @@ class MlxModelRunner:
              # these logits come from the model's lm_head.  A model whose head
              # is padded past the tokenizer vocabulary would otherwise fail as
              # an opaque broadcast error deep in the lazy graph.
@@ -348,7 +461,7 @@ index 2587e383bd..e2ce0fc6a0 100644
              edited = edited.astype(mx.float32) + edit_rows
          if self._sanitize_nan:
              edited = sanitize_logits(edited.astype(mx.float32))
-@@ -2936,10 +3030,19 @@ class MlxModelRunner:
+@@ -2936,10 +3035,19 @@ class MlxModelRunner:
              if req_ids is not None:
                  self._restore_position_delta(req_ids[i])
              feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
@@ -369,7 +482,7 @@ index 2587e383bd..e2ce0fc6a0 100644
              logits = self._extract_logits(model_output)
              lazy_logits_list.append(logits[:, -1, :])
          return (
-@@ -3294,6 +3397,15 @@ class MlxModelRunner:
+@@ -3294,6 +3402,15 @@ class MlxModelRunner:
          logger.info(
              "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
          )
@@ -385,7 +498,23 @@ index 2587e383bd..e2ce0fc6a0 100644
  
      def _load_qwen4_mtp(self, draft_dir: str) -> None:
          """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
-@@ -3349,18 +3461,36 @@ class MlxModelRunner:
+@@ -3322,12 +3439,14 @@ class MlxModelRunner:
+         self._gdn_capture = self._qwen4_rollback
+         self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
+         self._lookup_rows = self._dspark_drafts + 1
++        history_rows = self._dspark_context_cls.history_rows
+         logger.info(
+             "MLX Qwen4 MTP head enabled: %s, %d drafts per step, %s-bit head, wrong "
+-            "drafts cut at the last kept row",
++            "drafts cut at the last kept row, head history %s",
+             draft_dir,
+             self._dspark_drafts,
+             bits or 16,
++            f"bounded at {history_rows} rows" if history_rows else "unbounded",
+         )
+         if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
+             from sglang.srt.hardware_backend.mlx.dspark_policy import qwen4_policy
+@@ -3349,18 +3468,36 @@ class MlxModelRunner:
              "sliding_attention": cache[swa].get_kv(window),
          }
  
@@ -429,7 +558,7 @@ index 2587e383bd..e2ce0fc6a0 100644
  
      @staticmethod
      def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
-@@ -3609,6 +3739,10 @@ class MlxModelRunner:
+@@ -3609,6 +3746,10 @@ class MlxModelRunner:
                  self._dspark_policy.forget(req_id)
  
      def _lookup_close(self, req_id: str) -> LookupStream | None:
@@ -440,7 +569,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          state = self._lookup_state.pop(req_id, None)
          if state is not None:
              logger.info("MLX lookup decode, request %s: %s", req_id, state.summary())
-@@ -3676,20 +3810,29 @@ class MlxModelRunner:
+@@ -3676,20 +3817,29 @@ class MlxModelRunner:
          self._lookup_set_offset(cache=cache, offset=offset)
  
      def _lookup_forward(
@@ -474,7 +603,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          if not head and self._trunk_forward(input_ids, cache) is not None:
              return None
          with verify_rows():
-@@ -3720,12 +3863,11 @@ class MlxModelRunner:
+@@ -3720,12 +3870,11 @@ class MlxModelRunner:
          penalty = self._req_penalties.get(req_id)
          if penalty is not None:
              # _lookup_penalty_ok let this request in, so the rows carry a spec.
@@ -492,7 +621,7 @@ index 2587e383bd..e2ce0fc6a0 100644
              add, scale = draft_penalty_rows(
                  add=penalty[0],
                  scale=penalty[1],
-@@ -3800,29 +3942,39 @@ class MlxModelRunner:
+@@ -3800,29 +3949,39 @@ class MlxModelRunner:
          if not inputs:
              self._lookup_leave(rid)
              return None, None
@@ -517,9 +646,9 @@ index 2587e383bd..e2ce0fc6a0 100644
 -        if not drafts and len(inputs) == 1 and self._dspark is None:
 +        num_drafts = len(drafts) if lazy is None else lazy.shape[1]
 +        if not num_drafts and len(inputs) == 1 and self._dspark is None:
-             return None, state
-+        if self._lookup_ordinary_step(rid, stream, num_drafts, inputs):
 +            return None, state
++        if self._lookup_ordinary_step(rid, stream, num_drafts, inputs):
+             return None, state
 +        if self._lookup_chain_on:
 +            self._lookup_feed.discard(rid)
          native_trim = (
@@ -539,7 +668,7 @@ index 2587e383bd..e2ce0fc6a0 100644
              # Recurrent layers cannot be shortened: keep the state this
              # forward starts from, to restart from it if a draft is wrong.
              state.mark = (
-@@ -3832,15 +3984,17 @@ class MlxModelRunner:
+@@ -3832,15 +3991,17 @@ class MlxModelRunner:
                      for layer_idx in self._snapshot_layer_indices
                  },
              )
@@ -560,7 +689,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          base = len(inputs) - 1
          state.replay_row_ct += base
          lazy_rows = self._lookup_select(
-@@ -3856,34 +4010,94 @@ class MlxModelRunner:
+@@ -3856,34 +4017,94 @@ class MlxModelRunner:
                      state=state,
                      lazy_rows=lazy_rows,
                      drafts=tuple(drafts),
@@ -660,7 +789,7 @@ index 2587e383bd..e2ce0fc6a0 100644
              )
          if step.taps is not None:
              # The inputs and the kept drafts are final positions of the stream.
-@@ -4053,8 +4267,11 @@ class MlxModelRunner:
+@@ -4053,8 +4274,11 @@ class MlxModelRunner:
              lazy_logprobs=lazy_logprobs,
              logprob_spec=logprob_spec,
              edit_rows=edit_rows,
@@ -674,7 +803,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          )
  
      def decode_batch_start_chained(
-@@ -4080,6 +4297,7 @@ class MlxModelRunner:
+@@ -4080,6 +4304,7 @@ class MlxModelRunner:
            before step N+1's bookkeeping.
          """
          caches = prev.caches
@@ -682,7 +811,7 @@ index 2587e383bd..e2ce0fc6a0 100644
  
          chain_seq = 0
          if self._has_snapshot_state and not self.disable_radix_cache:
-@@ -4123,6 +4341,8 @@ class MlxModelRunner:
+@@ -4123,6 +4348,8 @@ class MlxModelRunner:
              logprob_spec=prev.logprob_spec,
              edit_rows=prev.edit_rows,
              chain_seq=chain_seq,
@@ -691,7 +820,7 @@ index 2587e383bd..e2ce0fc6a0 100644
          )
  
      def decode_batch_finalize(
-@@ -4154,6 +4374,8 @@ class MlxModelRunner:
+@@ -4154,6 +4381,8 @@ class MlxModelRunner:
                  # An ordinary one-row step of a lookup request.
                  step.state.stream.append(next_tokens[0])
                  step.state.plain_forward_ct += 1
@@ -2468,12 +2597,45 @@ index 0000000000..32cf29efc8
 +    """Swap Qwen3.6's MoE blocks (mlx-vlm ``Qwen3_5MoeSparseMoeBlock``) for the decode kernels.
 +    Returns the number swapped; idempotent; other models are left alone."""
 +    return _patch(model, _is_qwen36_moe)
+diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+index 38f83c710c..763c97630e 100644
+--- a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
++++ b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
+@@ -132,11 +132,17 @@ class Qwen4MtpDraft:
+ 
+ 
+ def _context_cls():
+-    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import QwenMtpContext
++    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import HISTORY_ROWS, QwenMtpContext
+ 
+     class Qwen4MtpContext(QwenMtpContext):
+         """QwenMtpContext with ``snapshot`` for the native prefix cache: each entry
+-        keeps the head's state at its prefix, and a hit starts from a copy of it."""
++        keeps the head's state at its prefix, and a hit starts from a copy of it.
++        The head's layer attends over its own cache, so ``history_rows`` bounds it."""
++
++        history_rows = HISTORY_ROWS
++
++        def _cache_rows(self) -> int:
++            return self.cache[0].caches[0].offset
+ 
+         def snapshot(self) -> "Qwen4MtpContext":
+             # The head trims its guesses and writes below its old offset, so the copy
+@@ -144,6 +150,8 @@ def _context_cls():
+             twin = Qwen4MtpContext(self.draft)
+             twin.fed, twin.position, twin.guessed = self.fed, self.position, self.guessed
+             twin.held, twin.last_hidden = list(self.held), self.last_hidden
++            twin.history_rows = self.history_rows
++            twin.recent, twin.recent_rows = list(self.recent), self.recent_rows
+             for src, dst in zip(self.cache, twin.cache, strict=True):
+                 for s, d in zip(src.caches, dst.caches, strict=True):
+                     if s.keys is not None:
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
 new file mode 100644
-index 0000000000..a149c40ec4
+index 0000000000..169af8548c
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/mlx/qwen4_qsa_kernels.py
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,585 @@
 +"""Qwen4's sparse attention on a decode row: the selection and the attention in four kernels.
 +
 +Past the indexer's budget (2,048 keys), every decode row of mlx-lm's ``QSAIndexer``
@@ -2505,7 +2667,11 @@ index 0000000000..a149c40ec4
 +``MLX_SDPA_BLOCKS`` set (which changes MLX's block count) it gathers.
 +
 +Decode rows only: batch one, one row, no left padding, text positions; anything else
-+takes mlx-lm's path. The ideas follow
++takes mlx-lm's path. With ``VERIFY_ROWS``, a forward of two to ``MAX_ROWS`` rows past
++``VERIFY_MIN_KEYS`` (a draft-verify forward at depth) selects each row with the same two
++kernels, row ``i`` over the keys a decode row at its position sees, and attends through
++mlx-lm's own several-row kernel: mlx-lm scores, masks and sorts all rows together, a full
++sort of every block a layer. The ideas follow
 +Rapid-MLX 1.1.9's fused QSA decode (``rapid_mlx/kernels/qwen4_fused_qsa_decode.py``,
 +Apache-2.0), which keeps its own index cache and rounds the scores; this keeps
 +mlx-lm's cache and arithmetic.
@@ -2522,6 +2688,12 @@ index 0000000000..a149c40ec4
 +logger = logging.getLogger(__name__)
 +
 +_SELECT_THREADS = 1024
++# Forwards of two to MAX_ROWS rows select through the kernels too (patch 100).
++VERIFY_ROWS = False
++MAX_ROWS = 8
++# Measured served (decode_ab greedy, benchmarks/perf/2026-12-21/qwen4-head-history/): a launch
++# pair a row loses 1 % to mlx-lm's batched selection at 3.8K, ties at 30K, wins 2 % at 122K.
++VERIFY_MIN_KEYS = 32768
 +
 +_SCORES_SOURCE = r"""
 +  // One simdgroup a tile of 8 key blocks; the MMA rows are the query heads (padded to 8).
@@ -2822,6 +2994,18 @@ index 0000000000..a149c40ec4
 +    )
 +
 +
++def _verify_rows(idx, x, cache, positions) -> bool:
++    """Whether the kernels select for this several-row forward. Decided before the cache is
++    written: mlx-lm's call cannot follow a written cache, so every row must be selectable."""
++    return (
++        VERIFY_ROWS and not idx.training and positions is None and cache is not None
++        and x.ndim == 3 and x.shape[0] == 1 and 1 < x.shape[1] <= MAX_ROWS
++        and getattr(cache, "left_padding", None) is None
++        and isinstance(cache.offset, int) and cache.offset + 1 >= VERIFY_MIN_KEYS
++        and _selectable(idx, cache.values, cache.offset + 1)
++    )
++
++
 +def _selectable(idx, values, kv_len: int) -> bool:
 +    k = idx.block_topk
 +    return (
@@ -2855,6 +3039,16 @@ index 0000000000..a149c40ec4
 +        output_shapes=[(n,), (n,)], output_dtypes=[mx.int32, mx.bool_],
 +    )
 +    return tok.reshape(1, 1, n), valid.reshape(1, 1, n)
++
++
++def select_rows(idx, q32: mx.array, values: mx.array, kv_len: int):
++    """``select`` for each row of the queries [1, heads, S, D], row ``i`` over the first
++    ``kv_len - S + 1 + i`` keys: ``QSAIndexer``'s ``(tok, valid)`` [1, S, (block_topk + 1) * ratio]
++    for a forward of S rows. A position the mask drops is clamped to the row's own last key
++    where mlx-lm clamps it to the forward's."""
++    rows = q32.shape[2]
++    picked = [select(idx, q32[:, :, i : i + 1], values, kv_len - rows + 1 + i) for i in range(rows)]
++    return mx.concatenate([t for t, _ in picked], axis=1), mx.concatenate([v for _, v in picked], axis=1)
 +
 +
 +def gather(keys: mx.array, values: mx.array, tok: mx.array):
@@ -2892,15 +3086,17 @@ index 0000000000..a149c40ec4
 +
 +
 +def _indexer_call(self, x, cache=None, positions=None):
-+    if not _decode_row(self, x, cache, positions):
++    several = _verify_rows(self, x, cache, positions)
++    if not several and not _decode_row(self, x, cache, positions):
 +        return self._sglang_qsa_base_call(x, cache, positions)
 +    from mlx_lm.models.qwen4_exp.layers import _rope
 +
 +    # mlx-lm's forward up to the scores.
++    rows = x.shape[1]
 +    qk = self.index_qk_proj(x)
 +    split = self.n_heads * self.head_dim
-+    q = qk[..., :split].reshape(1, 1, self.n_heads, self.head_dim)
-+    raw_k = qk[..., split:].reshape(1, 1, self.head_dim)
++    q = qk[..., :split].reshape(1, rows, self.n_heads, self.head_dim)
++    raw_k = qk[..., split:].reshape(1, rows, self.head_dim)
 +    offset = cache.offset
 +    raw_k = self._update_cache(raw_k, cache, None, None)
 +    kv_len = raw_k.shape[1]
@@ -2908,6 +3104,13 @@ index 0000000000..a149c40ec4
 +        return None
 +    q = self.q_layernorm(q).transpose(0, 2, 1, 3)
 +    q = _rope(q, offset, None, self.rope, self.mrope).astype(mx.float32)
++    if several:
++        try:
++            return select_rows(self, q, cache.values, kv_len)
++        except Exception:
++            logger.warning("Qwen4 QSA selection kernels failed; using the stock selection", exc_info=True)
++            type(self)._sglang_qsa_disabled = True
++            return _select_stock_rows(self, q, cache, kv_len)
 +    if not _selectable(self, cache.values, kv_len):
 +        return self._sglang_qsa_select_stock(q, cache, kv_len)
 +    try:
@@ -2930,6 +3133,30 @@ index 0000000000..a149c40ec4
 +    ids = mx.concatenate([top, mx.full((1, 1, 1), n_blocks, top.dtype)], axis=-1)
 +    tok = (ids[..., None] * r + mx.arange(r)).reshape(1, 1, -1)
 +    valid = tok <= kv_len - 1
++    return mx.minimum(tok, kv_len - 1), valid
++
++
++def _select_stock_rows(self, q, cache, kv_len):
++    """mlx-lm's selection for a forward of a few rows from the prepared float32 queries
++    [1, heads, S, D] (the fallback)."""
++    r, rows = self.compress_ratio, q.shape[2]
++    n_blocks = kv_len // r
++    block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
++    k = min(self.block_topk, n_blocks)
++    first = kv_len - rows
++    n_complete = mx.broadcast_to((first + 1 + mx.arange(rows)) // r, (1, rows))
++    scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
++    scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
++    cols = mx.arange(n_blocks)
++    if first + 1 < n_blocks * r:
++        scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
++    cols = mx.broadcast_to(cols, scores.shape)
++    top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
++    best = mx.take_along_axis(scores, top, axis=-1)
++    ids = mx.concatenate([mx.take_along_axis(cols, top, axis=-1), n_complete[..., None]], axis=-1)
++    tok = (ids[..., None] * r + mx.arange(r)).reshape(1, rows, -1)
++    picked = mx.concatenate([best > -mx.inf, mx.ones((1, rows, 1), mx.bool_)], axis=-1)
++    valid = mx.repeat(picked, r, axis=-1) & (tok <= mx.arange(first, kv_len)[:, None])
 +    return mx.minimum(tok, kv_len - 1), valid
 +
 +
@@ -3100,7 +3327,7 @@ index 3537c5aa91..aeb95c3081 100644
      return residuals, layers
  
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
-index 6556819a8c..cd99ee9492 100644
+index 6556819a8c..dd96694a8b 100644
 --- a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
 +++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
 @@ -20,7 +20,8 @@ interface the runner's lookup decode drives (``commit`` / ``propose``):
@@ -3113,7 +3340,48 @@ index 6556819a8c..cd99ee9492 100644
  
  The target then checks the proposals in one forward, so the tokens are the
  target's own whatever the head proposed.
-@@ -113,27 +114,44 @@ class QwenMtpContext:
+@@ -35,6 +36,8 @@ from typing import Any
+ 
+ import mlx.core as mx
+ 
++from sglang.srt.environ import envs
++
+ MTP_MODEL_TYPE = "qwen3_5_mtp"
+ # Rows per feed of held positions: the head's layer attends over everything
+ # it has been fed, so a long prompt goes in pieces.
+@@ -42,6 +45,10 @@ FEED_ROWS = 1024
+ # The head keeps the whole prompt, fed chunk by chunk during prefill;
+ # SGLANG_MLX_MTP_PROMPT_HISTORY=0 leaves held positions to the first proposal.
+ PROMPT_HISTORY = os.environ.get("SGLANG_MLX_MTP_PROMPT_HISTORY", "1") != "0"
++# Rows of history a head with an attention cache keeps (SGLANG_MLX_MTP_HISTORY_ROWS; 0 keeps
++# everything it is fed). An attention head's step grows with its own context: Qwen4's reads
++# 0.8 ms at 1K rows and 2.0 ms at 122K, and a feed of verified rows 1 ms against 3 to 4.5.
++HISTORY_ROWS = envs.SGLANG_MLX_MTP_HISTORY_ROWS.get()
+ 
+ 
+ def is_qwen_mtp(draft_dir: str | Path) -> bool:
+@@ -88,6 +95,9 @@ class QwenMtpContext:
+     restartable = True
+     # The runner keeps the context across a prompt's prefill chunks and feeds each.
+     keeps_prompt = PROMPT_HISTORY
++    # Rows of real history kept (0: all). Only a head whose cache counts rows bounds it
++    # (``_cache_rows``); past the bound the cache is rebuilt from the newest half.
++    history_rows = 0
+ 
+     def __init__(self, draft: Any):
+         self.draft = draft
+@@ -99,6 +109,10 @@ class QwenMtpContext:
+         # Entries of the head cache written from its own guesses last round.
+         self.guessed = 0
+         self.last_hidden: mx.array | None = None
++        # With ``history_rows``: the newest real feeds, oldest first, as (next tokens,
++        # hidden rows), and their row count. A rebuild feeds a fresh cache from them.
++        self.recent: list[tuple[list[int], mx.array]] = []
++        self.recent_rows = 0
+ 
+     def commit(self, taps: mx.array, start: int) -> None:
+         """Add final hidden states ``[1, n, hidden]`` of positions ``start..``."""
+@@ -113,27 +127,88 @@ class QwenMtpContext:
          self.fed = start + taps.shape[1]
  
      def _feed(self, tokens: list[int], hidden: mx.array) -> mx.array:
@@ -3137,6 +3405,47 @@ index 6556819a8c..cd99ee9492 100644
      def _pick(self, hidden: mx.array) -> int:
 -        return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
 +        return int(self._pick_lazy(hidden).item())
++
++    def _cache_rows(self) -> int | None:
++        """Rows in the head's attention cache, or None for a head that keeps none."""
++        return None
++
++    def _bound_history(self, incoming: int) -> None:
++        """Before a real feed of ``incoming`` rows: past ``history_rows`` the head starts
++        a fresh cache from the newest half of what it was fed. Its layer numbers rows by
++        its own cache offset, so a shorter history only shortens what it attends over."""
++        cap = self.history_rows
++        held = self._cache_rows()
++        if not cap or held is None or held + incoming <= cap:
++            return
++        keep, picked = cap // 2, []
++        for tokens, rows in reversed(self.recent):
++            take = min(rows.shape[1], keep)
++            if take <= 0:
++                break
++            picked.append((tokens[-take:], rows[:, -take:]))
++            keep -= take
++        picked.reverse()
++        tokens = [t for piece, _ in picked for t in piece]
++        rows = picked[0][1] if len(picked) == 1 else mx.concatenate([r for _, r in picked], axis=1)
++        # One buffer entry from here: decode feeds arrive a few rows at a time.
++        self.recent, self.recent_rows = [(tokens, rows)], len(tokens)
++        draft = self.draft
++        self.cache = draft.make_cache()
++        for lo in range(0, len(tokens), FEED_ROWS):
++            ids = mx.array([tokens[lo : lo + FEED_ROWS]], dtype=mx.int32)
++            embed = draft._input_embed(ids) * draft._input_embed_scale
++            # Only the cache it writes is wanted; it is evaluated with the next step.
++            draft._forward_hidden(embed, rows[:, lo : lo + FEED_ROWS], self.cache)
++
++    def _remember(self, tokens: list[int], rows: mx.array) -> None:
++        if not self.history_rows or self._cache_rows() is None:
++            return
++        self.recent.append((list(tokens), rows))
++        self.recent_rows += rows.shape[1]
++        # A rebuild reads the newest half of the bound.
++        while self.recent_rows - self.recent[0][1].shape[1] >= self.history_rows // 2:
++            self.recent_rows -= self.recent.pop(0)[1].shape[1]
  
 -    def _feed_held(self, tokens: list[int]) -> None:
 -        """Feed the oldest held positions, ``tokens[j]`` following the j-th."""
@@ -3148,8 +3457,12 @@ index 6556819a8c..cd99ee9492 100644
          self.held = [hidden[:, count:]] if count < hidden.shape[1] else []
          for lo in range(0, count, FEED_ROWS):
              rows = hidden[:, lo : min(lo + FEED_ROWS, count)]
-             self.last_hidden = self._feed(tokens[lo : lo + rows.shape[1]], rows)[:, -1:]
+-            self.last_hidden = self._feed(tokens[lo : lo + rows.shape[1]], rows)[:, -1:]
 -            mx.eval(self.last_hidden, [entry.state for entry in self.cache])
++            fed = tokens[lo : lo + rows.shape[1]]
++            self._bound_history(rows.shape[1])
++            self.last_hidden = self._feed(fed, rows)[:, -1:]
++            self._remember(fed, rows)
 +            if sync or lo + FEED_ROWS < count:
 +                mx.eval(self.last_hidden, [entry.state for entry in self.cache])
 +
@@ -3164,7 +3477,7 @@ index 6556819a8c..cd99ee9492 100644
  
      def feed_prompt(self, tokens: list[int], start: int) -> None:
          """Feed held positions whose next token a prompt chunk (``tokens`` at
-@@ -153,13 +171,7 @@ class QwenMtpContext:
+@@ -153,13 +228,7 @@ class QwenMtpContext:
          position ``fed``; ``stream[i]`` is the token at position ``i``."""
          if self.position is None or count <= 0 or len(stream) != self.fed + 1:
              return []
@@ -3179,7 +3492,7 @@ index 6556819a8c..cd99ee9492 100644
          if self.held:
              self._feed_held(stream[self.position + 1 :])
          if self.last_hidden is None:
-@@ -172,5 +184,26 @@ class QwenMtpContext:
+@@ -172,5 +241,26 @@ class QwenMtpContext:
              drafts.append(self._pick(hidden))
          return drafts
  

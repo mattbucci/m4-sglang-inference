@@ -618,6 +618,10 @@ apply_preset() {
                 # kernels (scores, top-k, in-place two-pass SDPA); bit-identical to mlx-lm, served
                 # without the draft 0.4 to 0.8 ms a token faster from 4K to 30K (+3 to 6 %).
                 export SGLANG_MLX_QWEN4_QSA_KERNELS="${SGLANG_MLX_QWEN4_QSA_KERNELS:-1}"
+                # Change 100: past 32K a verify forward's rows select through those kernels, where
+                # mlx-lm scores and sorts every row's blocks together; bit-identical, decode_ab greedy
+                # +0.8 % at 61K and +2 % at 122K (benchmarks/perf/2026-12-21/qwen4-head-history/).
+                export SGLANG_MLX_QWEN4_QSA_VERIFY_ROWS="${SGLANG_MLX_QWEN4_QSA_VERIFY_ROWS:-1}"
                 # Patch 092: with the MTP head, a step the adaptive policy drafts nothing on runs
                 # chained on the ordinary path and feeds the head (+1.6 % on the six-prompt mix,
                 # +2.5 % prose; omp turns unchanged). Inert without a drafter.
@@ -639,6 +643,11 @@ apply_preset() {
                 DSPARK_DRAFT="${DSPARK_DRAFT-$MTP_HEAD}"
                 export SGLANG_MLX_DSPARK_DRAFTS="${SGLANG_MLX_DSPARK_DRAFTS:-3}"
                 export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
+                # Change 099: the head's layer attends over its own history, so it keeps the newest
+                # 4,096 rows and not the whole prompt: a draft step holds 0.96 ms at 122K against
+                # 1.97, with the same drafts kept. decode_ab +12 % at 61K, +15 % greedy and +18 %
+                # sampled at 122K (benchmarks/perf/2026-12-21/qwen4-head-history/). 0 keeps everything.
+                export SGLANG_MLX_MTP_HISTORY_ROWS="${SGLANG_MLX_MTP_HISTORY_ROWS:-4096}"
             fi
             # Patch 084: SAMPLING_NO_THINKING="$QWEN4_NO_THINKING" gives a thinking-off request
             # that sends no sampling field the card's non-thinking profile. Off by default: on

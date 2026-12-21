@@ -8,7 +8,13 @@
   * sampled acceptance moves the choice to fewer drafts; collapsed acceptance
     to none, with a one-draft probe every probe_every steps;
   * observations only count positions that were tried;
-  * room caps the choice.
+  * room caps the choice;
+  * change 101: a request tries one draft past its best count while that position, read
+    optimistically, would pay, and waits longer after each try that fails; a request
+    drafting nothing probes less often the further one draft is from paying, and again
+    at once after a probe that kept its draft.
+
+SGLANG_PYTHON_TREE points at another sglang python tree (the patch replay).
 """
 from __future__ import annotations
 
@@ -17,7 +23,7 @@ import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(ROOT, "components", "sglang", "python"))
+sys.path.insert(0, os.environ.get("SGLANG_PYTHON_TREE") or os.path.join(ROOT, "components", "sglang", "python"))
 
 from sglang.srt.hardware_backend.mlx.dspark_policy import (  # noqa: E402
     GREEDY_RUN_RATES,
@@ -253,6 +259,125 @@ class Chain(unittest.TestCase):
         finally:
             del os.environ["SGLANG_MLX_QWEN4_STEP_MS"]
         self.assertNotEqual(qwen4_policy(1).cost.forward_ms(1, 1024), 10.0)
+
+
+# Served Qwen4 costs with the bounded head (benchmarks/perf/2026-12-20/qwen4-deep-serving/fitb.txt).
+FITTED = {
+    479: {1: 11.6, 2: 16.6, 3: 20.1, 4: 24.1},
+    121606: {1: 13.4, 2: 22.5, 3: 26.6, 4: 30.9},
+}
+QWEN4_PRIOR = conditional_rates((0.85, 0.53, 0.18))
+
+
+def explorer(**kw):
+    fields = dict(optimism=16.0, backoff=10.0, burst=True)
+    fields.update(kw)
+    return DraftPolicy(max_drafts=3, cost=CostTable(FITTED, 2.5), prior=QWEN4_PRIOR, **fields)
+
+
+def drive(policy, rates, steps, depth=479, seed=0):
+    """Run ``steps`` decode steps against conditional acceptance ``rates``; the counts chosen."""
+    import random
+
+    rng = random.Random(seed)
+    chosen = []
+    for _ in range(steps):
+        k = policy.choose("r", depth=depth)
+        chosen.append(k)
+        accepted = 0
+        for a in rates[:k]:
+            if rng.random() >= a:
+                break
+            accepted += 1
+        policy.observe("r", drafted=k, accepted=accepted)
+    return chosen
+
+
+class Explore(unittest.TestCase):
+    """Change 101: the policy finds what a request's deeper drafts are worth."""
+
+    def test_off_by_default(self):
+        p = DraftPolicy(max_drafts=3, cost=CostTable(FITTED, 2.5), prior=QWEN4_PRIOR)
+        self.assertEqual((p.optimism, p.backoff, p.burst), (0.0, 0.0, False))
+        # With these costs the prior picks one draft, and nothing ever tries a second.
+        self.assertEqual(set(drive(p, (1.0, 1.0, 1.0), steps=200)), {1})
+
+    def test_reaches_the_drafts_a_request_accepts(self):
+        chosen = drive(explorer(), (1.0, 1.0, 1.0), steps=60)
+        self.assertEqual(chosen[0], 2)
+        self.assertEqual(set(chosen[-20:]), {3})
+        self.assertLess(chosen.index(3), 30)
+
+    def test_a_failed_try_waits_longer_each_time(self):
+        p = explorer()
+        chosen = drive(p, (1.0, 0.0, 0.0), steps=260)
+        tries = [i for i, k in enumerate(chosen) if k == 2]
+        gaps = [b - a for a, b in zip(tries, tries[1:])]
+        self.assertEqual(set(chosen) - {1, 2}, set())
+        self.assertEqual(gaps[:5], [5, 9, 17, 33, 65])
+        self.assertLessEqual(max(gaps), p.reach_wait_max + 1)
+        self.assertLessEqual(len(tries), 8)
+
+    def test_a_kept_try_takes_one_failure_back(self):
+        p = explorer()
+        s = p._state("r")
+        p.choose("r", depth=479)
+        s.reached, s.reach_fails = 2, 3
+        p.observe("r", drafted=2, accepted=2)
+        self.assertEqual((s.reach_fails, s.reach_wait, s.reached), (2, 0, 0))
+        s.reached = 2
+        p.observe("r", drafted=2, accepted=1)
+        self.assertEqual((s.reach_fails, s.reach_wait), (3, 16))
+
+    def test_an_untried_position_says_nothing(self):
+        p = explorer()
+        s = p._state("r")
+        s.reached, s.reach_fails = 3, 1
+        # The second draft was rejected, so the third (the try) was never compared.
+        p.observe("r", drafted=3, accepted=1)
+        self.assertEqual((s.reach_fails, s.reach_wait), (1, 0))
+
+    def test_probe_interval_grows_with_the_deficit(self):
+        p = explorer(burst=False)
+        feed(p, "r", (0.0,) * 3, steps=300, drafted=1)
+        scores = p.scores("r", depth=121606)
+        deficit = 1 - scores[1] / scores[0]
+        self.assertGreater(deficit, 0.4)
+        self.assertEqual(p._probe_interval(scores), int(16 * (1 + 10 * deficit)))
+        near = [1.0, 0.99]
+        self.assertEqual(p._probe_interval(near), 17)
+        self.assertEqual(explorer(backoff=0.0)._probe_interval(scores), 16)
+
+    def test_chain_follows_the_longer_interval(self):
+        p = explorer(burst=False)
+        feed(p, "r", (0.0,) * 3, steps=300, drafted=1)
+        interval = p._probe_interval(p.scores("r", depth=121606))
+        self.assertEqual(p.choose("r", depth=121606), 0)
+        chained = 0
+        while p.may_chain("r", depth=121606):
+            p.advance("r")
+            chained += 1
+        self.assertEqual(1 + chained, interval - 1)
+        self.assertEqual(p.choose("r", depth=121606), 1)
+
+    def test_a_kept_probe_is_followed_by_another(self):
+        p = explorer()
+        feed(p, "r", (0.0,) * 3, steps=300, drafted=1)
+        self.assertEqual(p.choose("r", depth=121606), 0)
+        p.observe("r", drafted=1, accepted=1)
+        self.assertFalse(p.may_chain("r", depth=121606))
+        self.assertEqual(p.choose("r", depth=121606), 1)
+        p.observe("r", drafted=1, accepted=0)
+        self.assertTrue(p.may_chain("r", depth=121606))
+        self.assertEqual(p.choose("r", depth=121606), 0)
+
+    def test_env_fields(self):
+        os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"] = '{"optimism": 12, "burst": true}'
+        try:
+            p = qwen4_policy(3)
+            self.assertEqual((p.optimism, p.burst), (12, True))
+        finally:
+            del os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"]
 
 
 class RunnerPropose(unittest.TestCase):
