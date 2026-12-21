@@ -143,6 +143,49 @@ def lazy_drafts(r, ids, ref):
             check(f"lazy pattern {pattern}: nothing is replayed", state.replay_row_ct == 0, state.summary())
             lt.drop(r, "o")
 
+        # SGLANG_MLX_LOOKUP_PROFILE: each forward's count is recorded and no draft is kept,
+        # so every position of the request is measured.
+        import json
+        import tempfile
+
+        from sglang.srt.hardware_backend.mlx.lookup_decode import LookupProfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "profile.jsonl")
+            r._lookup_profile = LookupProfile(path)
+            try:
+                with oracle([2]):
+                    out, state = decode(r, "f", ids)
+            finally:
+                r._lookup_profile = None
+            lines = [json.loads(line) for line in open(path)]
+        check("profile: tokens are the ordinary loop's and no draft is kept",
+              out == ref and state.correct_draft_ct == 0 and state.draft_forward_ct == 0, state.summary())
+        check("profile: one record a step, each position with what its forward would have kept",
+              [rec["at"] for rec in lines] == list(range(n_prompt + 1, n_prompt + 1 + STEPS))
+              and all(rec["kept"] == min(2, rec["drafts"]) and rec["id"] == "f" for rec in lines), lines[:3])
+        check("profile: each record has the token its first row gave and the target's best token and probability",
+              [rec["pick"] for rec in lines] == ref[1 : 1 + STEPS]
+              and all(rec["best"] == rec["pick"] and 0 < rec["top"] <= 1 for rec in lines), lines[:2])
+        lt.drop(r, "f")
+
+        # SGLANG_MLX_MTP_GATE: the forward carries the leading drafts the head is sure of.
+        r._draft_gate = 0.5
+        try:
+            d = mx.array([[7, 8, 9]], dtype=mx.int32)
+            check("gate: the leading drafts at or above it",
+                  r._gate_drafts(d, mx.array([[0.9, 0.6, 0.4]])).tolist() == [[7, 8]]
+                  and r._gate_drafts(d, mx.array([[0.9, 0.2, 0.9]])).tolist() == [[7]]
+                  and r._gate_drafts(d, mx.array([[0.4, 0.9, 0.9]])) is None
+                  and r._gate_drafts(d, mx.array([[0.5, 0.5, 0.5]])) is d)
+            r._draft_gate = 1.01
+            out, state = decode(r, "g", ids)
+            check("gate: a gate nothing passes drafts nothing and decodes the ordinary loop's tokens",
+                  out == ref and state.proposed_draft_ct == 0, state.summary())
+            lt.drop(r, "g")
+        finally:
+            r._draft_gate = 0.0
+
         # A lazy draft is cut at a stop token when it is read, as clip cuts a host draft.
         stop_at = ref[9]
         first = ref.index(stop_at)
@@ -230,6 +273,66 @@ def main():
     check("the next proposal drops the guessed entries and feeds the real ones",
           len(again) == 2 and ctx.position == len(ids) + 2 + 1 and ctx.guessed == 1, (ctx.position, ctx.guessed))
     lt.drop(r, "c")
+
+    print("2c. the short pick (change 101)")
+    head = r._dspark
+    check("a head loaded without SGLANG_MLX_MTP_PICK_ROWS picks over every row", head.pick_rows == 0)
+    # The tiny target's LM head, as bind found it.
+    lm_head = head._lm_head_fn
+    vocab = lm_head["weight"].shape[0]
+    qm.attach_short_pick(head, lm_head, 64, 16)
+    try:
+        ctx = qm.QwenMtpContext(head)
+        check("the context takes the ranges from its draft", (ctx.pick_rows, ctx.pick_tail) == (64, vocab - 16))
+        hid = mx.random.normal((1, 1, TEXT["hidden_size"]))
+        allowed = mx.array([i < 64 or i >= vocab - 16 for i in range(vocab)])
+        want = mx.argmax(mx.where(allowed, head._lm_head_fn(hid).astype(mx.float32), -mx.inf), axis=-1)
+        check("its pick is the full LM head's best row among the ranges", ctx._pick_lazy(hid).item() == want.item())
+    finally:
+        qm.attach_short_pick(head, lm_head, 0)
+    check("a pick of 0 rows restores the full pick", head.pick_rows == 0 and qm.QwenMtpContext(head).pick_rows == 0)
+
+    print("2b. bounded history (change 099)")
+    width = TEXT["hidden_size"]
+    mx.random.seed(5)
+    pieces = [mx.random.normal((1, n, width)) for n in (40, 40, 40, 40, 17)]
+    nexts = [[int(t) for t in rng.integers(0, 200, p.shape[1])] for p in pieces]
+
+    def fed(history):
+        c = qm.QwenMtpContext(r._dspark)
+        c.history_rows = history
+        start = peak = 0
+        for rows, toks in zip(pieces, nexts):
+            c.commit(rows, start)
+            c._feed_held(toks)
+            start += rows.shape[1]
+            peak = max(peak, c._cache_rows())
+        return c, peak
+
+    free, free_peak = fed(0)
+    check("without a bound the head holds every row", free_peak == 177 and not free.recent, free_peak)
+    wide, _ = fed(4096)
+    check("a bound that is never reached changes nothing", bool(mx.array_equal(wide.last_hidden, free.last_hidden)))
+    tight, tight_peak = fed(100)
+    check("past the bound the cache is rebuilt from the newest half", tight_peak <= 100 and tight._cache_rows() == 67,
+          (tight_peak, tight._cache_rows()))
+    check("positions keep counting", (tight.position, tight.fed) == (free.position, free.fed) == (177, 177))
+    # A fresh head fed the newest 67 rows at the positions they had: the rebuilt 50, then the last feed.
+    fresh = qm.QwenMtpContext(r._dspark)
+    rows_all = mx.concatenate(pieces, axis=1)[:, 110:]
+    toks_all = [t for toks in nexts for t in toks][110:]
+    draft, at = r._dspark, 0
+    for n in (50, 17):
+        embed = draft._input_embed(mx.array([toks_all[at : at + n]], dtype=mx.int32)) * draft._input_embed_scale
+        positions = (mx.arange(n, dtype=mx.int32) + 110 + at)[None, :]
+        draft._forward_hidden(embed, rows_all[:, at : at + n], fresh.cache, positions)
+        at += n
+    a, b = tight.cache[0], fresh.cache[0]
+    check("a rebuilt cache is a fresh head's over the same rows and positions",
+          a.offset == b.offset == 67 and bool(mx.allclose(a.keys[..., :67, :], b.keys[..., :67, :], atol=1e-5))
+          and bool(mx.allclose(a.values[..., :67, :], b.values[..., :67, :], atol=1e-5)))
+    drafts = tight.propose_stream([0] * 178, 2)
+    check("a bounded head still proposes", len(drafts) == 2 and tight.guessed == 1, drafts)
 
     print("3. real drafts")
     out, state = decode(r, "a", ids)

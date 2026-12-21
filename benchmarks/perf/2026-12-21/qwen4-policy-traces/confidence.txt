@@ -1,0 +1,88 @@
+== sampled on: 78 requests, 11050 positions, first draft kept at 79 %
+  conf   AUC 0.907   kept by bin: 0.00-0.30:  21 % of 457; 0.30-0.50:  34 % of 1215; 0.50-0.70:  53 % of 1409; 0.70-0.80:  65 % of 627; 0.80-0.90:  78 % of 770; 0.90-0.95:  86 % of 497; 0.95-0.99:  94 % of 938; 0.99-1.00:  99 % of 5137
+  top-1  AUC 0.743   kept by bin: 0.00-0.30:  48 % of 475; 0.30-0.50:  58 % of 1242; 0.50-0.70:  64 % of 1289; 0.70-0.80:  69 % of 578; 0.80-0.90:  69 % of 647; 0.90-0.95:  73 % of 460; 0.95-0.99:  81 % of 714; 0.99-1.00:  91 % of 5567
+  hit-1  AUC 0.616
+  top-1 and hit-1 averaged  AUC 0.740
+  conf of draft 2 after 1 kept: AUC 0.906   kept by bin: 0.00-0.30:  16 % of 286; 0.30-0.50:  30 % of 796; 0.50-0.70:  50 % of 882; 0.70-0.80:  60 % of 426; 0.80-0.90:  70 % of 499; 0.90-0.95:  80 % of 369; 0.95-0.99:  89 % of 691; 0.99-1.00:  98 % of 4721
+  conf of draft 3 after 2 kept: AUC 0.909   kept by bin: 0.00-0.30:  12 % of 201; 0.30-0.50:  28 % of 462; 0.50-0.70:  50 % of 618; 0.70-0.80:  55 % of 322; 0.80-0.90:  65 % of 357; 0.90-0.95:  69 % of 262; 0.95-0.99:  85 % of 524; 0.99-1.00:  98 % of 4116
+  policy                                         decode                          vs no drafts
+  no drafts                                       12.61 ms a token    79.3 tok/s    +0.0 %   1.00 a forward, kept   -
+  fixed 1                                         12.45 ms a token    80.3 tok/s    +1.3 %   1.75 a forward, kept  76 %
+  fixed 2                                         11.71 ms a token    85.4 tok/s    +7.7 %   2.27 a forward, kept  64 %
+  fixed 3                                         12.43 ms a token    80.5 tok/s    +1.5 %   2.61 a forward, kept  54 %
+  drafts what is kept                              9.35 ms a token   106.9 tok/s   +34.8 %   2.61 a forward, kept 100 %
+  gate, wait 1 ms, each >= 0.7                    11.11 ms a token    90.0 tok/s   +13.4 %   2.19 a forward, kept  85 %
+  gate, wait 1 ms, product >= 0.7                 11.13 ms a token    89.9 tok/s   +13.3 %   2.16 a forward, kept  87 %
+  gate, wait 2 ms, each >= 0.7                    11.57 ms a token    86.4 tok/s    +9.0 %   2.19 a forward, kept  85 %
+  gate, wait 2 ms, product >= 0.6                 11.58 ms a token    86.4 tok/s    +8.9 %   2.27 a forward, kept  83 %
+  gate, wait 3 ms, each >= 0.7                    12.03 ms a token    83.1 tok/s    +4.8 %   2.19 a forward, kept  85 %
+  gate, wait 3 ms, product >= 0.6                 12.02 ms a token    83.2 tok/s    +4.9 %   2.27 a forward, kept  83 %
+  free, 1 drafts while top-1 >= 0.9               12.37 ms a token    80.8 tok/s    +1.9 %   1.44 a forward, kept  87 %
+  free, 2 drafts while top-1 >= 0.9               11.44 ms a token    87.4 tok/s   +10.2 %   1.70 a forward, kept  79 %
+  free, 3 drafts while top-1 >= 0.9               11.48 ms a token    87.1 tok/s    +9.8 %   1.86 a forward, kept  71 %
+== sampled off: 39 requests, 3467 positions, first draft kept at 91 %
+  conf   AUC 0.943   kept by bin: 0.00-0.30:  20 % of 40; 0.30-0.50:  35 % of 124; 0.50-0.70:  52 % of 173; 0.70-0.80:  72 % of 108; 0.80-0.90:  78 % of 129; 0.90-0.95:  89 % of 137; 0.95-0.99:  90 % of 259; 0.99-1.00: 100 % of 2497
+  top-1  AUC 0.704   kept by bin: 0.00-0.30:  36 % of 25; 0.30-0.50:  65 % of 88; 0.50-0.70:  81 % of 139; 0.70-0.80:  82 % of 89; 0.80-0.90:  84 % of 112; 0.90-0.95:  81 % of 106; 0.95-0.99:  85 % of 189; 0.99-1.00:  94 % of 2680
+  hit-1  AUC 0.611
+  top-1 and hit-1 averaged  AUC 0.721
+  conf of draft 2 after 1 kept: AUC 0.902   kept by bin: 0.00-0.30:  22 % of 37; 0.30-0.50:  35 % of 95; 0.50-0.70:  48 % of 147; 0.70-0.80:  62 % of 90; 0.80-0.90:  78 % of 105; 0.90-0.95:  85 % of 109; 0.95-0.99:  86 % of 256; 0.99-1.00:  98 % of 2319
+  conf of draft 3 after 2 kept: AUC 0.899   kept by bin: 0.00-0.30:  22 % of 18; 0.30-0.50:  35 % of 83; 0.50-0.70:  46 % of 141; 0.70-0.80:  65 % of 60; 0.80-0.90:  68 % of 108; 0.90-0.95:  85 % of 102; 0.95-0.99:  84 % of 230; 0.99-1.00:  98 % of 2096
+  policy                                         decode                          vs no drafts
+  no drafts                                       12.61 ms a token    79.3 tok/s    +0.0 %   1.00 a forward, kept   -
+  fixed 1                                         11.49 ms a token    87.0 tok/s    +9.8 %   1.90 a forward, kept  91 %
+  fixed 2                                         10.04 ms a token    99.6 tok/s   +25.7 %   2.64 a forward, kept  84 %
+  fixed 3                                          9.81 ms a token   102.0 tok/s   +28.6 %   3.30 a forward, kept  78 %
+  drafts what is kept                              8.66 ms a token   115.5 tok/s   +45.6 %   3.30 a forward, kept 100 %
+  gate, wait 1 ms, each >= 0.7                     9.63 ms a token   103.8 tok/s   +30.9 %   3.05 a forward, kept  91 %
+  gate, wait 1 ms, product >= 0.7                  9.62 ms a token   104.0 tok/s   +31.1 %   3.04 a forward, kept  93 %
+  gate, wait 2 ms, each >= 0.7                     9.96 ms a token   100.4 tok/s   +26.6 %   3.05 a forward, kept  91 %
+  gate, wait 2 ms, product >= 0.7                  9.95 ms a token   100.5 tok/s   +26.7 %   3.04 a forward, kept  93 %
+  gate, wait 3 ms, each >= 0.7                    10.29 ms a token    97.2 tok/s   +22.6 %   3.05 a forward, kept  91 %
+  gate, wait 3 ms, product >= 0.7                 10.28 ms a token    97.3 tok/s   +22.7 %   3.04 a forward, kept  93 %
+  free, 1 drafts while top-1 >= 0.3               11.61 ms a token    86.2 tok/s    +8.6 %   1.86 a forward, kept  90 %
+  free, 2 drafts while top-1 >= 0.4                9.94 ms a token   100.6 tok/s   +26.9 %   2.59 a forward, kept  87 %
+  free, 3 drafts while top-1 >= 0.4                9.84 ms a token   101.6 tok/s   +28.1 %   3.14 a forward, kept  79 %
+== greedy on: 26 requests, 3180 positions, first draft kept at 89 %
+  conf   AUC 0.916   kept by bin: 0.00-0.30:  30 % of 79; 0.30-0.50:  48 % of 221; 0.50-0.70:  67 % of 278; 0.70-0.80:  81 % of 151; 0.80-0.90:  88 % of 176; 0.90-0.95:  94 % of 127; 0.95-0.99:  93 % of 245; 0.99-1.00:  99 % of 1903
+  top-1  AUC 0.697   kept by bin: 0.00-0.30:  62 % of 71; 0.30-0.50:  74 % of 212; 0.50-0.70:  81 % of 257; 0.70-0.80:  78 % of 130; 0.80-0.90:  87 % of 149; 0.90-0.95:  92 % of 106; 0.95-0.99:  89 % of 196; 0.99-1.00:  94 % of 2033
+  hit-1  AUC 0.582
+  top-1 and hit-1 averaged  AUC 0.723
+  conf of draft 2 after 1 kept: AUC 0.903   kept by bin: 0.00-0.30:  25 % of 57; 0.30-0.50:  42 % of 180; 0.50-0.70:  58 % of 228; 0.70-0.80:  79 % of 106; 0.80-0.90:  84 % of 155; 0.90-0.95:  82 % of 100; 0.95-0.99:  90 % of 244; 0.99-1.00:  99 % of 1763
+  conf of draft 3 after 2 kept: AUC 0.907   kept by bin: 0.00-0.30:  14 % of 43; 0.30-0.50:  40 % of 150; 0.50-0.70:  55 % of 186; 0.70-0.80:  67 % of 95; 0.80-0.90:  74 % of 109; 0.90-0.95:  79 % of 82; 0.95-0.99:  88 % of 174; 0.99-1.00:  98 % of 1635
+  policy                                         decode                          vs no drafts
+  no drafts                                       12.61 ms a token    79.3 tok/s    +0.0 %   1.00 a forward, kept   -
+  fixed 1                                         11.61 ms a token    86.1 tok/s    +8.6 %   1.88 a forward, kept  89 %
+  fixed 2                                         10.22 ms a token    97.8 tok/s   +23.3 %   2.60 a forward, kept  81 %
+  fixed 3                                         10.24 ms a token    97.7 tok/s   +23.1 %   3.16 a forward, kept  73 %
+  drafts what is kept                              8.78 ms a token   113.9 tok/s   +43.7 %   3.16 a forward, kept 100 %
+  gate, wait 1 ms, each >= 0.6                    10.11 ms a token    98.9 tok/s   +24.7 %   2.77 a forward, kept  88 %
+  gate, wait 1 ms, product >= 0.5                 10.14 ms a token    98.6 tok/s   +24.3 %   2.88 a forward, kept  86 %
+  gate, wait 2 ms, each >= 0.5                    10.45 ms a token    95.7 tok/s   +20.7 %   2.95 a forward, kept  84 %
+  gate, wait 2 ms, product >= 0.5                 10.49 ms a token    95.3 tok/s   +20.2 %   2.88 a forward, kept  86 %
+  gate, wait 3 ms, each >= 0.5                    10.79 ms a token    92.7 tok/s   +16.9 %   2.95 a forward, kept  84 %
+  gate, wait 3 ms, product >= 0.5                 10.84 ms a token    92.3 tok/s   +16.3 %   2.88 a forward, kept  86 %
+  free, 1 drafts while top-1 >= 0.3               11.64 ms a token    85.9 tok/s    +8.3 %   1.85 a forward, kept  90 %
+  free, 2 drafts while top-1 >= 0.3               10.29 ms a token    97.1 tok/s   +22.5 %   2.51 a forward, kept  81 %
+  free, 3 drafts while top-1 >= 0.4               10.25 ms a token    97.6 tok/s   +23.0 %   2.94 a forward, kept  75 %
+== greedy off: 13 requests, 1253 positions, first draft kept at 96 %
+  conf   AUC 0.922   kept by bin: 0.00-0.30:   0 % of 5; 0.30-0.50:  54 % of 26; 0.50-0.70:  63 % of 41; 0.70-0.80:  92 % of 38; 0.80-0.90:  95 % of 56; 0.90-0.95:  95 % of 44; 0.95-0.99:  91 % of 82; 0.99-1.00:  99 % of 961
+  top-1  AUC 0.603   kept by bin: 0.00-0.30: 100 % of 4; 0.30-0.50:  92 % of 24; 0.50-0.70:  94 % of 34; 0.70-0.80:  84 % of 19; 0.80-0.90:  92 % of 40; 0.90-0.95:  94 % of 36; 0.95-0.99:  93 % of 68; 0.99-1.00:  96 % of 1015
+  hit-1  AUC 0.555
+  top-1 and hit-1 averaged  AUC 0.656
+  conf of draft 2 after 1 kept: AUC 0.868   kept by bin: 0.00-0.30:  12 % of 8; 0.30-0.50:  54 % of 24; 0.50-0.70:  56 % of 52; 0.70-0.80:  93 % of 42; 0.80-0.90:  84 % of 49; 0.90-0.95:  86 % of 42; 0.95-0.99:  91 % of 96; 0.99-1.00:  99 % of 884
+  conf of draft 3 after 2 kept: AUC 0.843   kept by bin: 0.00-0.30:  50 % of 4; 0.30-0.50:  42 % of 26; 0.50-0.70:  59 % of 41; 0.70-0.80:  69 % of 29; 0.80-0.90:  80 % of 54; 0.90-0.95:  81 % of 32; 0.95-0.99:  87 % of 79; 0.99-1.00:  98 % of 851
+  policy                                         decode                          vs no drafts
+  no drafts                                       12.61 ms a token    79.3 tok/s    +0.0 %   1.00 a forward, kept   -
+  fixed 1                                         11.16 ms a token    89.6 tok/s   +13.0 %   1.96 a forward, kept  96 %
+  fixed 2                                          9.43 ms a token   106.0 tok/s   +33.7 %   2.81 a forward, kept  92 %
+  fixed 3                                          8.97 ms a token   111.5 tok/s   +40.6 %   3.61 a forward, kept  89 %
+  drafts what is kept                              8.42 ms a token   118.7 tok/s   +49.7 %   3.61 a forward, kept 100 %
+  gate, wait 1 ms, each >= 0.5                     9.18 ms a token   108.9 tok/s   +37.3 %   3.55 a forward, kept  91 %
+  gate, wait 1 ms, product >= 0.4                  9.19 ms a token   108.8 tok/s   +37.2 %   3.57 a forward, kept  91 %
+  gate, wait 2 ms, each >= 0.4                     9.46 ms a token   105.7 tok/s   +33.3 %   3.60 a forward, kept  90 %
+  gate, wait 2 ms, product >= 0.4                  9.47 ms a token   105.6 tok/s   +33.1 %   3.57 a forward, kept  91 %
+  gate, wait 3 ms, each >= 0.4                     9.74 ms a token   102.7 tok/s   +29.5 %   3.60 a forward, kept  90 %
+  gate, wait 3 ms, product >= 0.4                  9.75 ms a token   102.5 tok/s   +29.3 %   3.57 a forward, kept  91 %
+  free, 1 drafts while top-1 >= 0.3               11.27 ms a token    88.7 tok/s   +11.8 %   1.92 a forward, kept  95 %
+  free, 2 drafts while top-1 >= 0.3                9.46 ms a token   105.7 tok/s   +33.3 %   2.76 a forward, kept  93 %
+  free, 3 drafts while top-1 >= 0.3                9.10 ms a token   109.9 tok/s   +38.5 %   3.47 a forward, kept  88 %

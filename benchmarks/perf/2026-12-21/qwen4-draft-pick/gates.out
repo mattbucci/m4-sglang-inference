@@ -1,0 +1,23 @@
+=== gates, default preset 09:39 display asleep: yes; input idle 34382 s; GPU busy 0 %
+serve_arm qwen4 ready after 20 s
+  head history bounded at 4096 rows, drafts picked over token ids below 32768, the added tokens and the request;
+  validate_capabilities rc=0   [PASS] tool_call finish=tool_calls name='get_weather' args='{"location": "Paris"}'|  [PASS] thinking  reasoning_seen terminated answer_ok           (245 tok, finish=stop)|--- 3/3 passed in 3.5s ---|
+  probe_thinking rc=0 
+  probe_vision rc=0 VERDICT: STRONG|- FAIL = vision tower not engaging or model emits unrelated text.|
+  probe_codegen rc=0 VERDICT: STRONG|- FAIL = no working code returned.|
+  probe_defaults rc=0 VERDICT: STRONG|
+  mix: rc=0 greedy prose 84.18|greedy code 99.41|defaults prose 82.3|defaults code 97.6|
+  tracebacks: 0
+=== tripwire 09:41
+  tripwire rc=0  Context    TPOT(ms)     tok/s    TTFT(ms)|
+=== deep and agent turns, 256K recipe 09:45 display asleep: yes; input idle 34701 s; GPU busy 0 %
+serve_arm qwen4 ready after 25 s
+  head history bounded at 4096 rows, drafts picked over token ids below 32768, the added tokens and the request;
+[qwen4-deep] cold    1036 tok: cached None, ttft 1.4355 s, prefill 721.7 tok/s, decode 77.79 tok/s
+[qwen4-deep] cold   32743 tok: cached None, ttft 52.0889 s, prefill 628.6 tok/s, decode 75.31 tok/s
+[qwen4-deep] cold   60255 tok: cached None, ttft 102.2188 s, prefill 589.5 tok/s, decode 70.93 tok/s
+[qwen4-deep] cold  120479 tok: cached None, ttft 228.8489 s, prefill 526.5 tok/s, decode 64.86 tok/s
+  x32-sampled-on: rc=0 x32-sampled-on: 1.76 tokens a forward over 78 requests
+  x32-sampled-off: rc=0 x32-sampled-off: 2.46 tokens a forward over 39 requests
+  tracebacks: 0; end display asleep: yes; input idle 36059 s; GPU busy 0 %
+GATES-DONE 10:08

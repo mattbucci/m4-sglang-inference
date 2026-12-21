@@ -13,6 +13,10 @@ random Qwen4 built from mlx-lm's own classes; no download, no server.
   3. The head: release names load (fold, expert split, block inject), the input
      fusion matches the upstream formula, a chain of drafts runs on its own cache, and
      MixerCapture taps the four streams before the final mixer.
+  4. The head's bounded history (change 099).
+  5. The head's pick over a short list of LM-head rows (change 101): the full layer's best
+     row among the listed ones and a request's own, over a plain and a quantized layer, and
+     the fall back to every row for a request whose decoded tokens keep falling outside.
 
   python scripts/eval/test_qwen4_mtp_unit.py   (sglang-101-qwen4 env)
 """
@@ -47,11 +51,10 @@ import os  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qwen4_tiny_config import CFG  # noqa: E402
 
-import importlib.util  # noqa: E402
 
-if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
-    raise SystemExit(0)
+from qwen4_tiny_config import skip_without_qwen4  # noqa: E402
+
+skip_without_qwen4()
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402
 from mlx_lm.models.qwen4_exp.model import Model  # noqa: E402
@@ -270,6 +273,106 @@ check("row-at-a-time feeds stay under the bound with a short buffer",
 twin = tight.snapshot()
 check("a snapshot carries the buffer", twin.recent_rows == tight.recent_rows and len(twin.recent) == len(tight.recent)
       and twin.history_rows == tight.history_rows)
+
+print("5. the head's pick over a short list of LM-head rows (change 101)")
+from sglang.srt.hardware_backend.mlx import qwen_mtp_draft as qmd  # noqa: E402
+
+V = args.vocab_size
+lm = model.lm_head
+check("no short pick without rows, or when the two ranges cover the layer",
+      qmd.short_pick(lm, 0) is None and qmd.short_pick(lm, 500, 16) is None and qmd.short_pick(lm, 8) is None)
+x = mx.random.normal((1, 6, args.hidden_size))
+
+
+def masked_pick(logits, extra=()):
+    allowed = mx.array([i < 100 or i >= V - 16 or i in extra for i in range(V)])
+    return mx.argmax(mx.where(allowed, logits.astype(mx.float32), -mx.inf), axis=-1).astype(mx.int32)
+
+
+short = qmd.short_pick(lm, 100, 16)
+got = short.pick(x)
+check("the short pick is the full layer's best row among the two ranges",
+      got.shape == (1, 6) and bool(mx.array_equal(got, masked_pick(lm(x)))), got.tolist())
+# Rows of the tail come back as their own token ids.
+check("a best row in the tail maps back to its token id", short.pick((lm.weight[V - 3] * 40)[None, None, :]).item() == V - 3)
+ids = [130, 207, 301, 444]
+with_extra = short.pick(x, short.gather(ids))
+check("with a request's extra rows it is the best row among the ranges and those",
+      bool(mx.array_equal(with_extra, masked_pick(lm(x), ids))), with_extra.tolist())
+check("a best row among the extra ones maps back to its token id",
+      short.pick((lm.weight[301] * 40)[None, None, :], short.gather(ids)).item() == 301
+      and short.pick((lm.weight[301] * 40)[None, None, :]).item() != 301)
+listed = mx.array([i for i in range(V) if i < 100 or i >= V - 16 or i in ids])
+want_p = mx.max(mx.softmax(lm(x).astype(mx.float32)[..., listed], axis=-1), axis=-1)
+check("the pick's probability is the best row's among the listed rows",
+      bool(mx.allclose(short.top_probability(x, short.gather(ids)), want_p, atol=1e-5)))
+qlm = nn.QuantizedLinear.from_linear(lm, group_size=64, bits=4)
+mx.eval(qlm.parameters())
+qshort = qmd.short_pick(qlm, 100, 16)
+check("the same over a quantized layer, each row's logit the full layer's",
+      bool(mx.array_equal(qshort.pick(x), masked_pick(qlm(x))))
+      and bool(mx.array_equal(qshort.pick(x, qshort.gather(ids)), masked_pick(qlm(x), ids))))
+short_draft = mtp.Qwen4MtpDraft(head, model, pick_rows=100, pick_tail_rows=16)
+check("a draft with a short pick names its two ranges; without rows it picks over the layer",
+      (short_draft.pick_rows, short_draft.pick_tail) == (100, V - 16) and draft.pick_rows == 0,
+      (short_draft.pick_rows, short_draft.pick_tail, draft.pick_rows))
+hid1 = mx.random.normal((1, 1, W)) * 0.5
+near = Ctx(short_draft)
+check("the context takes the ranges from its draft", (near.pick_rows, near.pick_tail) == (100, V - 16))
+check("its pick is the short one", near._pick_lazy(hid1).item() == masked_pick(draft._lm_head_fn(hid1)).item())
+# A prompt chunk: its tokens between the ranges join the rows, uncounted.
+near.commit(mx.random.normal((1, 80, W)) * 0.5, 0)
+near._feed_held([1 + i % 90 for i in range(70)] + [150, 151, 152, 150, 150, 150, 150, 150, 150, V - 2])
+check("a prompt chunk's tokens between the ranges become extra rows, uncounted",
+      near.extra == {150, 151, 152} and (near.seen, near.outside) == (0, 0), (near.extra, near.seen, near.outside))
+check("the pick then covers them",
+      near._pick_lazy(hid1).item() == masked_pick(draft._lm_head_fn(hid1), {150, 151, 152}).item()
+      and near.extra_rows is not None and near.extra_rows[0].tolist() == [150, 151, 152])
+# Decode-time feeds are counted: a token no row was held for when it came is outside.
+near.commit(mx.random.normal((1, 4, W)) * 0.5, 80)
+near._feed_held([150, 300, 7, 300])
+near.commit(mx.random.normal((1, 2, W)) * 0.5, 84)
+near._feed_held([300, 5])
+check("a decoded token without a row counts as outside and gets one",
+      (near.seen, near.outside) == (6, 2) and near.extra == {150, 151, 152, 300} and near.extra_rows is None,
+      (near.seen, near.outside, near.extra))
+check("a few such tokens early in a request keep the short pick",
+      near._pick_lazy(hid1).item() == masked_pick(draft._lm_head_fn(hid1), near.extra).item())
+far = Ctx(short_draft)
+start = 0
+for i in range(10):
+    far.commit(mx.random.normal((1, 2, W)) * 0.5, start)
+    far._feed_held([200 + i, 3])
+    start += 2
+check("a request whose decoded tokens keep falling outside picks over every row",
+      (far.seen, far.outside) == (20, 10) and far.outside > qmd.PICK_OUTSIDE_SHARE * qmd.PICK_OUTSIDE_FLOOR
+      and far._pick_lazy(hid1).item() == mx.argmax(draft._lm_head_fn(hid1), axis=-1).item(), (far.seen, far.outside))
+drafts = near.propose_stream([0] * 87, 3)
+check("a short-pick head drafts inside its rows",
+      len(drafts) == 3 and all(d < 100 or d >= V - 16 or d in near.extra for d in drafts), drafts)
+near.confidence = []
+lazy = near.propose_lazy([0] * 87, 3)
+conf = [c.item() for c in near.confidence]
+near.confidence = None
+check("a context asked for it gives each draft's probability",
+      lazy.shape == (1, 3) and len(conf) == 3 and all(0 < c <= 1 for c in conf), conf)
+full_ctx = Ctx(draft)
+full_ctx.commit(mx.random.normal((1, 4, W)) * 0.5, 0)
+full_ctx.confidence = []
+full_ctx.propose_lazy([0] * 5, 2)
+check("the same over every row", len(full_ctx.confidence) == 2 and all(0 < c.item() <= 1 for c in full_ctx.confidence))
+twin = far.snapshot()
+check("a snapshot carries the rows and the counts",
+      (twin.seen, twin.outside, twin.pick_rows, twin.extra) == (20, 10, 100, far.extra) and twin.extra is not far.extra)
+capped = Ctx(short_draft)
+with __import__("unittest.mock", fromlist=["mock"]).patch.object(qmd, "PICK_EXTRA_MAX", 5):
+    capped.commit(mx.random.normal((1, 80, W)) * 0.5, 0)
+    capped._feed_held([200 + i % 8 for i in range(80)])
+check("past the cap on extra rows the request picks over every row", capped.pick_rows == 0 and len(capped.extra) == 8)
+free5 = Ctx(draft)
+free5.commit(mx.random.normal((1, 8, W)) * 0.5, 0)
+free5._feed_held([200] * 8)
+check("a head without a short pick counts nothing", (free5.seen, free5.outside, free5.pick_rows, free5.extra) == (0, 0, 0, set()))
 
 print(f"\n{count - len(fails)}/{count} passed")
 sys.exit(1 if fails else 0)

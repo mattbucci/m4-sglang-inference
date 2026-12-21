@@ -371,6 +371,15 @@ class Explore(unittest.TestCase):
         self.assertTrue(p.may_chain("r", depth=121606))
         self.assertEqual(p.choose("r", depth=121606), 0)
 
+    def test_env_prior(self):
+        os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"] = '{"prior": [0.9, 0.8, 0.7]}'
+        try:
+            self.assertEqual(qwen4_policy(3).prior, (0.9, 0.8, 0.7))
+        finally:
+            del os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"]
+        self.assertEqual(len(qwen4_policy(3).prior), 3)
+        self.assertNotEqual(qwen4_policy(3).prior, (0.9, 0.8, 0.7))
+
     def test_env_fields(self):
         os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"] = '{"optimism": 12, "burst": true}'
         try:

@@ -648,6 +648,12 @@ apply_preset() {
                 # 1.97, with the same drafts kept. decode_ab +12 % at 61K, +15 % greedy and +18 %
                 # sampled at 122K (benchmarks/perf/2026-12-21/qwen4-head-history/). 0 keeps everything.
                 export SGLANG_MLX_MTP_HISTORY_ROWS="${SGLANG_MLX_MTP_HISTORY_ROWS:-4096}"
+                # Change 101: a draft is picked among token ids below 65,536, the added tokens
+                # and the ids the request has used, not all 248,320 LM-head rows (0.52 ms against
+                # 1.41, the same drafts kept). Replayed omp turns +5 % with thinking on, +7 % off;
+                # the prompt mix's code +5 % (32,768 loses 3 % there: short prompts write ids above
+                # it). benchmarks/perf/2026-12-21/qwen4-draft-pick/. 0 picks over every row.
+                export SGLANG_MLX_MTP_PICK_ROWS="${SGLANG_MLX_MTP_PICK_ROWS:-65536}"
             fi
             # Patch 084: SAMPLING_NO_THINKING="$QWEN4_NO_THINKING" gives a thinking-off request
             # that sends no sampling field the card's non-thinking profile. Off by default: on

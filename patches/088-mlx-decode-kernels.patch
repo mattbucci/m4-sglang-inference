@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 6225b60640..efc3b91493 100644
+index 6225b60640..4f3b4fb1f7 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1391,9 +1391,51 @@ class Envs:
+@@ -1391,9 +1391,61 @@ class Envs:
      # One-launch router logits and expert combine for Flint's MoE block
      # (moe/fused_flint_block.py), bit-equal to the stock ops.
      SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
@@ -36,6 +36,10 @@ index 6225b60640..efc3b91493 100644
 +    # A drafter's undrafted one-row steps run on the ordinary decode path, chained,
 +    # feeding the draft context; the chain breaks before the policy's next probe.
 +    SGLANG_MLX_LOOKUP_CHAIN = EnvBool(False)
++    # A file that takes one JSON line per drafting forward: how many of its drafts were
++    # right. The forward then keeps none, so every position of a request is measured
++    # (a profile for draft policies; use a fixed draft count, decode is slow).
++    SGLANG_MLX_LOOKUP_PROFILE = EnvStr(None)
 +    # Qwen4's draft-policy step costs as JSON ({"1024": {"1": ms, ...}, ...}) in place of
 +    # dspark_policy.QWEN4_STEP_MS: a measurement knob for refitting the table.
 +    SGLANG_MLX_QWEN4_STEP_MS = EnvStr(None)
@@ -48,6 +52,12 @@ index 6225b60640..efc3b91493 100644
 +    # Rows of its own history an MTP head with an attention cache keeps (Qwen4's); 0 keeps the
 +    # whole prompt. Past the bound the head rebuilds its cache from the newest half.
 +    SGLANG_MLX_MTP_HISTORY_ROWS = EnvInt(0)
++    # LM-head rows an MTP head picks its drafts among: the first this many and the
++    # vocabulary's tail (the added tokens); 0 picks over every row. Qwen4's head only.
++    SGLANG_MLX_MTP_PICK_ROWS = EnvInt(0)
++    # With lazy drafts: the head's probability of each draft is read before the verify
++    # forward is built, and the forward carries the leading drafts at or above it (0: off).
++    SGLANG_MLX_MTP_GATE = EnvFloat(0.0)
 +    # A verify forward's rows take Qwen4's GatedDeltaNet and hyper-connection decode kernels
 +    # (with SGLANG_MLX_QWEN4_GDN_KERNEL / SGLANG_MLX_QWEN4_HC_KERNELS).
 +    SGLANG_MLX_QWEN4_VERIFY_KERNELS = EnvBool(False)
@@ -55,7 +65,7 @@ index 6225b60640..efc3b91493 100644
      # the GPU runs the front of a step while the host builds the rest.
      SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
-index 5c0ac89d82..8d1b858202 100644
+index 5c0ac89d82..028d0d301c 100644
 --- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 +++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 @@ -21,6 +21,7 @@ the same at every ``k``, and sampled decoding keeps its distribution.
@@ -206,7 +216,7 @@ index 5c0ac89d82..8d1b858202 100644
          for i in range(self.max_drafts):
              state.trials[i] *= self.decay
              state.accepts[i] *= self.decay
-@@ -257,9 +346,26 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+@@ -257,9 +346,27 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
      )
  
  
@@ -225,13 +235,15 @@ index 5c0ac89d82..8d1b858202 100644
 +    override = envs.SGLANG_MLX_QWEN4_STEP_MS.get()
 +    if override:
 +        table = {int(d): {int(r): float(ms) for r, ms in row.items()} for d, row in json.loads(override).items()}
-+    fields = dict(QWEN4_POLICY)
++    fields = {"prior": conditional_rates(QWEN4_RUN_RATES), **QWEN4_POLICY}
 +    fields.update(json.loads(envs.SGLANG_MLX_QWEN4_DRAFT_POLICY.get() or "{}"))
++    # A JSON prior is the conditional rate of each draft position.
++    fields["prior"] = tuple(fields["prior"])
      return DraftPolicy(
          max_drafts=max_drafts,
 -        cost=CostTable(QWEN4_STEP_MS, QWEN4_DRAFT_MS_PER_TOKEN),
+-        prior=conditional_rates(QWEN4_RUN_RATES),
 +        cost=CostTable(table, QWEN4_DRAFT_MS_PER_TOKEN),
-         prior=conditional_rates(QWEN4_RUN_RATES),
 +        **fields,
      )
 diff --git a/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py b/python/sglang/srt/hardware_backend/mlx/gqa_shared_attention.py
@@ -251,10 +263,37 @@ index e2cc1b5489..34fbcf1904 100644
  
  
 diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
-index 5caa0be087..1381f1e2fa 100644
+index 5caa0be087..fdc39e127a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 +++ b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
-@@ -191,9 +191,15 @@ class LookupStream:
+@@ -31,6 +31,7 @@ and the release-time resync live in ``model_runner.py``.
+ 
+ from __future__ import annotations
+ 
++import json
+ from typing import TYPE_CHECKING, Any
+ 
+ import msgspec
+@@ -153,6 +154,8 @@ class LookupStream:
+         "plain_forward_ct",
+         "proposed_draft_ct",
+         "correct_draft_ct",
++        "tried_by_position",
++        "kept_by_position",
+         "replay_row_ct",
+         "draft_s",
+         "verify_s",
+@@ -172,6 +175,9 @@ class LookupStream:
+         self.plain_forward_ct = 0
+         self.proposed_draft_ct = 0
+         self.correct_draft_ct = 0
++        # Per draft position: forwards whose drafts before it were all kept, and those that kept it too.
++        self.tried_by_position: list[int] = []
++        self.kept_by_position: list[int] = []
+         # Rows a forward ran again after a hybrid's rollback.
+         self.replay_row_ct = 0
+         # Wall time proposing drafts, and waiting on drafting forwards.
+@@ -191,9 +197,15 @@ class LookupStream:
  
      def clip(self, drafts: list[int]) -> list[int]:
          """Cut a guess so its forward cannot run past a foreseeable finish."""
@@ -272,7 +311,70 @@ index 5caa0be087..1381f1e2fa 100644
          for i, tok in enumerate(drafts):
              if tok in self.stop_ids:
                  return drafts[:i]
-@@ -248,6 +254,9 @@ class LookupStep(msgspec.Struct):
+@@ -217,6 +229,13 @@ class LookupStream:
+             self.draft_forward_ct += 1
+             self.proposed_draft_ct += len(drafts)
+             self.correct_draft_ct += num_correct_drafts
++            if len(self.tried_by_position) < len(drafts):
++                grow = len(drafts) - len(self.tried_by_position)
++                self.tried_by_position = self.tried_by_position + [0] * grow
++                self.kept_by_position = self.kept_by_position + [0] * grow
++            for i in range(min(num_correct_drafts + 1, len(drafts))):
++                self.tried_by_position[i] += 1
++                self.kept_by_position[i] += i < num_correct_drafts
+             all_correct = num_correct_drafts == len(drafts)
+             self.level = min(self.level + 1, MAX_LEVEL) if all_correct else 0
+         else:
+@@ -231,6 +250,12 @@ class LookupStream:
+             f"ordinary forwards, {self.correct_draft_ct} of "
+             f"{self.proposed_draft_ct} drafted tokens kept, "
+             f"{self.replay_row_ct} rows replayed"
++            + (
++                "; by draft position "
++                + " ".join(f"{k}/{t}" for k, t in zip(self.kept_by_position, self.tried_by_position))
++                if self.tried_by_position
++                else ""
++            )
+             + (
+                 f"; per drafting forward {1e3 * self.draft_s / self.draft_forward_ct:.1f} ms "
+                 f"proposing, {1e3 * self.verify_s / self.draft_forward_ct:.1f} ms waiting on it"
+@@ -240,6 +265,35 @@ class LookupStream:
+         )
+ 
+ 
++class LookupProfile:
++    """SGLANG_MLX_LOOKUP_PROFILE: what each drafting forward would have kept, one JSON
++    line a forward. The caller keeps none of the drafts, so the request's next forward
++    starts one token on and every position gets its count.
++
++    A line also carries what a policy could have known: ``conf``, the head's probability
++    of each of its drafts; ``top`` and ``best``, the target's largest probability and its
++    token on the forward's first row; ``pick``, the token that row gave."""
++
++    def __init__(self, path: str):
++        self._file = open(path, "a", buffering=1)
++        # req_id -> lazy values of its newest drafting forward, read when it is recorded.
++        self._held: dict[str, dict[str, Any]] = {}
++
++    def hold(self, req_id: str, **values: Any) -> None:
++        self._held.setdefault(req_id, {}).update(values)
++
++    def record(self, req_id: str, *, position: int, drafts: list[int], picks: list[int]) -> None:
++        kept = 0
++        while kept < len(drafts) and picks[kept] == drafts[kept]:
++            kept += 1
++        rec = {"id": req_id, "at": position, "drafts": len(drafts), "kept": kept, "pick": picks[0]}
++        for name, value in self._held.pop(req_id, {}).items():
++            flat = value.reshape(-1).tolist()
++            flat = [round(v, 4) if isinstance(v, float) else v for v in flat]
++            rec[name] = flat if len(flat) > 1 or name == "conf" else flat[0]
++        self._file.write(json.dumps(rec) + "\n")
++
++
+ class LookupStep(msgspec.Struct):
+     """What one decode step of a lookup request did, carried on its pending."""
+ 
+@@ -248,6 +302,9 @@ class LookupStep(msgspec.Struct):
      # the row of the stream's newest token on. None for an ordinary one-row step.
      lazy_rows: Any = None
      drafts: tuple[int, ...] = ()
@@ -283,10 +385,18 @@ index 5caa0be087..1381f1e2fa 100644
      queued: bool = False
      # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 2587e383bd..29376ff940 100644
+index 2587e383bd..846607ed3b 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-@@ -260,6 +260,23 @@ class _CompactCacheModel:
+@@ -70,6 +70,7 @@ from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
+ )
+ from sglang.srt.hardware_backend.mlx.lookup_decode import (
+     CARRY_LIMIT,
++    LookupProfile,
+     LookupStep,
+     LookupStream,
+     request_limits,
+@@ -260,6 +261,23 @@ class _CompactCacheModel:
  NATIVE_PREFIX_TAIL = 16
  
  
@@ -310,18 +420,22 @@ index 2587e383bd..29376ff940 100644
  class MlxModelRunner:
      """MLX model runner with radix-cache prefix sharing."""
  
-@@ -294,6 +311,10 @@ class MlxModelRunner:
+@@ -294,6 +312,14 @@ class MlxModelRunner:
      _dspark_context_cls = None
      # Adaptive draft count (SGLANG_MLX_DSPARK_ADAPTIVE), None for a fixed count.
      _dspark_policy = None
 +    # SGLANG_MLX_LOOKUP_CHAIN (patch 092); its containers exist only when it is on.
 +    _lookup_chain_on = False
++    # SGLANG_MLX_LOOKUP_PROFILE: drafting forwards are recorded and keep no draft.
++    _lookup_profile = None
++    # SGLANG_MLX_MTP_GATE (lazy drafts only; 0: off).
++    _draft_gate = 0.0
 +    # SGLANG_MLX_LAZY_DRAFTS (patch 093), with a drafter that proposes lazily.
 +    _lazy_drafts = False
      # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
      _native_batch = None
      # Native cache mode's prefix cache (see _native_prefill_start).
-@@ -618,6 +639,21 @@ class MlxModelRunner:
+@@ -618,6 +644,27 @@ class MlxModelRunner:
          self._lookup_state: dict[str, LookupStream] = {}
          # Requests that decode with the ordinary loop until they end.
          self._lookup_off: set[str] = set()
@@ -329,6 +443,10 @@ index 2587e383bd..29376ff940 100644
 +        # the draft context there (SGLANG_MLX_LOOKUP_CHAIN), and whether the step
 +        # just started may chain the next one.
 +        self._lookup_chain_on = envs.SGLANG_MLX_LOOKUP_CHAIN.get()
++        profile_path = envs.SGLANG_MLX_LOOKUP_PROFILE.get()
++        if profile_path:
++            self._lookup_profile = LookupProfile(profile_path)
++            logger.info("MLX lookup profile: drafting forwards recorded to %s, no draft kept", profile_path)
 +        self._lookup_feed: set[str] = set()
 +        self._lookup_chain: dict[str, bool] = {}
 +        # req_id -> (cache position, taps) of its newest ordinary forward, committed
@@ -338,12 +456,14 @@ index 2587e383bd..29376ff940 100644
 +        if self._lookup_chain_on and self._dspark_policy is not None:
 +            logger.info("MLX lookup chain enabled: undrafted steps run chained on the ordinary decode path")
 +        self._lazy_drafts = envs.SGLANG_MLX_LAZY_DRAFTS.get() and self._drafter_proposes_lazily()
++        # SGLANG_MLX_MTP_GATE: drafts below this probability under the head are cut.
++        self._draft_gate = envs.SGLANG_MLX_MTP_GATE.get() if self._lazy_drafts else 0.0
 +        if self._lazy_drafts:
 +            logger.info("MLX lazy drafts enabled: the head's proposals run on the GPU with the verify forward")
          # Initial per-request attention-cache capacity. Requests whose known
          # total length exceeds it are pre-sized at acquisition (reserve());
          # anything else grows by doubling on overflow.
-@@ -1399,15 +1435,87 @@ class MlxModelRunner:
+@@ -1399,15 +1446,87 @@ class MlxModelRunner:
              n_patched = patch_flint_moe_blocks(self.model)
              logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
  
@@ -432,7 +552,7 @@ index 2587e383bd..29376ff940 100644
              )
  
      def _attention_module_for_layer(self, layer_idx: int) -> Any:
-@@ -2576,12 +2684,8 @@ class MlxModelRunner:
+@@ -2576,12 +2695,8 @@ class MlxModelRunner:
          vocab = last_logits.shape[-1]
          adds = [row[0] if row else None for row in rows]
          scales = [row[1] if row else None for row in rows]
@@ -447,7 +567,7 @@ index 2587e383bd..29376ff940 100644
          add = None
          if any(a is not None for a in adds):
              zero = mx.zeros((vocab,), dtype=mx.float32)
-@@ -2602,12 +2706,7 @@ class MlxModelRunner:
+@@ -2602,12 +2717,7 @@ class MlxModelRunner:
              # these logits come from the model's lm_head.  A model whose head
              # is padded past the tokenizer vocabulary would otherwise fail as
              # an opaque broadcast error deep in the lazy graph.
@@ -461,7 +581,7 @@ index 2587e383bd..29376ff940 100644
              edited = edited.astype(mx.float32) + edit_rows
          if self._sanitize_nan:
              edited = sanitize_logits(edited.astype(mx.float32))
-@@ -2936,10 +3035,19 @@ class MlxModelRunner:
+@@ -2936,10 +3046,19 @@ class MlxModelRunner:
              if req_ids is not None:
                  self._restore_position_delta(req_ids[i])
              feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
@@ -482,9 +602,17 @@ index 2587e383bd..29376ff940 100644
              logits = self._extract_logits(model_output)
              lazy_logits_list.append(logits[:, -1, :])
          return (
-@@ -3294,6 +3402,15 @@ class MlxModelRunner:
+@@ -3292,8 +3411,22 @@ class MlxModelRunner:
+         self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
+         self._lookup_rows = self._dspark_drafts + 1
          logger.info(
-             "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
+-            "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
++            "MLX Qwen MTP head enabled: %s, %d drafts per step, drafts picked over %s",
++            draft_dir,
++            self._dspark_drafts,
++            f"token ids below {self._dspark.pick_rows}, the added tokens and the request's own"
++            if self._dspark.pick_rows
++            else "every token",
          )
 +        moe = getattr(language_model.args, "num_experts", 0) or 0
 +        if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1" and moe > 0:
@@ -498,23 +626,27 @@ index 2587e383bd..29376ff940 100644
  
      def _load_qwen4_mtp(self, draft_dir: str) -> None:
          """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
-@@ -3322,12 +3439,14 @@ class MlxModelRunner:
+@@ -3322,12 +3455,18 @@ class MlxModelRunner:
          self._gdn_capture = self._qwen4_rollback
          self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
          self._lookup_rows = self._dspark_drafts + 1
 +        history_rows = self._dspark_context_cls.history_rows
++        pick_rows = self._dspark.pick_rows
          logger.info(
              "MLX Qwen4 MTP head enabled: %s, %d drafts per step, %s-bit head, wrong "
 -            "drafts cut at the last kept row",
-+            "drafts cut at the last kept row, head history %s",
++            "drafts cut at the last kept row, head history %s, drafts picked over %s",
              draft_dir,
              self._dspark_drafts,
              bits or 16,
 +            f"bounded at {history_rows} rows" if history_rows else "unbounded",
++            f"token ids below {pick_rows}, the added tokens and the request's own"
++            if pick_rows
++            else "every token",
          )
          if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
              from sglang.srt.hardware_backend.mlx.dspark_policy import qwen4_policy
-@@ -3349,18 +3468,36 @@ class MlxModelRunner:
+@@ -3349,18 +3488,61 @@ class MlxModelRunner:
              "sliding_attention": cache[swa].get_kv(window),
          }
  
@@ -554,11 +686,36 @@ index 2587e383bd..29376ff940 100644
 +        """The proposals as a lazy ``[1, n]`` array the GPU starts on at once,
 +        at most ``limit`` of them; None when the request drafts nothing."""
 +        count = min(self._dspark_count(req_id, stream, room), limit)
-+        return self._dspark_ctx[req_id].propose_lazy(stream, count) if count else None
++        if not count:
++            return None
++        ctx = self._dspark_ctx[req_id]
++        if self._lookup_profile is None and not self._draft_gate:
++            return ctx.propose_lazy(stream, count)
++        ctx.confidence = []
++        drafts = ctx.propose_lazy(stream, count)
++        conf = mx.concatenate(ctx.confidence, axis=-1) if ctx.confidence else None
++        ctx.confidence = None
++        if self._lookup_profile is not None and conf is not None:
++            self._lookup_profile.hold(req_id, conf=conf)
++        if not self._draft_gate or conf is None or drafts is None:
++            return drafts
++        return self._gate_drafts(drafts, conf)
++
++    def _gate_drafts(self, drafts: mx.array, conf: mx.array) -> mx.array | None:
++        """The leading drafts whose probability under the head is at least the gate.
++        Reads the probabilities on the host: the forward waits for the head."""
++        kept = 0
++        for p in conf.reshape(-1).tolist():
++            if p < self._draft_gate:
++                break
++            kept += 1
++        if not kept:
++            return None
++        return drafts if kept == drafts.shape[1] else drafts[:, :kept]
  
      @staticmethod
      def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
-@@ -3609,6 +3746,10 @@ class MlxModelRunner:
+@@ -3609,6 +3791,10 @@ class MlxModelRunner:
                  self._dspark_policy.forget(req_id)
  
      def _lookup_close(self, req_id: str) -> LookupStream | None:
@@ -569,7 +726,7 @@ index 2587e383bd..29376ff940 100644
          state = self._lookup_state.pop(req_id, None)
          if state is not None:
              logger.info("MLX lookup decode, request %s: %s", req_id, state.summary())
-@@ -3676,20 +3817,29 @@ class MlxModelRunner:
+@@ -3676,20 +3862,29 @@ class MlxModelRunner:
          self._lookup_set_offset(cache=cache, offset=offset)
  
      def _lookup_forward(
@@ -603,7 +760,7 @@ index 2587e383bd..29376ff940 100644
          if not head and self._trunk_forward(input_ids, cache) is not None:
              return None
          with verify_rows():
-@@ -3720,12 +3870,11 @@ class MlxModelRunner:
+@@ -3720,12 +3915,11 @@ class MlxModelRunner:
          penalty = self._req_penalties.get(req_id)
          if penalty is not None:
              # _lookup_penalty_ok let this request in, so the rows carry a spec.
@@ -621,7 +778,19 @@ index 2587e383bd..29376ff940 100644
              add, scale = draft_penalty_rows(
                  add=penalty[0],
                  scale=penalty[1],
-@@ -3800,29 +3949,39 @@ class MlxModelRunner:
+@@ -3735,6 +3929,11 @@ class MlxModelRunner:
+                 vocab_size=rows.shape[-1],
+             )
+             rows = apply_penalties(rows.astype(mx.float32), add, scale)
++        if self._lookup_profile is not None:
++            first = rows[0].astype(mx.float32)
++            self._lookup_profile.hold(
++                req_id, top=mx.max(mx.softmax(first, axis=-1)), best=mx.argmax(first)
++            )
+         params = self._req_sampling[req_id] if self._enable_sampling else None
+         if params is None or params.is_greedy:
+             return mx.argmax(rows, axis=-1)
+@@ -3800,29 +3999,39 @@ class MlxModelRunner:
          if not inputs:
              self._lookup_leave(rid)
              return None, None
@@ -668,7 +837,7 @@ index 2587e383bd..29376ff940 100644
              # Recurrent layers cannot be shortened: keep the state this
              # forward starts from, to restart from it if a draft is wrong.
              state.mark = (
-@@ -3832,15 +3991,17 @@ class MlxModelRunner:
+@@ -3832,15 +4041,17 @@ class MlxModelRunner:
                      for layer_idx in self._snapshot_layer_indices
                  },
              )
@@ -689,7 +858,7 @@ index 2587e383bd..29376ff940 100644
          base = len(inputs) - 1
          state.replay_row_ct += base
          lazy_rows = self._lookup_select(
-@@ -3856,34 +4017,94 @@ class MlxModelRunner:
+@@ -3856,34 +4067,97 @@ class MlxModelRunner:
                      state=state,
                      lazy_rows=lazy_rows,
                      drafts=tuple(drafts),
@@ -779,6 +948,9 @@ index 2587e383bd..29376ff940 100644
 -        drafts = list(step.drafts)
 +        drafts = written if step.lazy_drafts is None else state.cut_at_stop(written)
          first = len(state.stream)
++        if self._lookup_profile is not None and drafts:
++            self._lookup_profile.record(req_id, position=first, drafts=drafts, picks=picks)
++            drafts = []
          num_correct_drafts = state.accept(drafts=drafts, picks=picks)
 -        num_wrong_drafts = len(drafts) - num_correct_drafts
 +        num_wrong_drafts = len(written) - num_correct_drafts
@@ -789,7 +961,7 @@ index 2587e383bd..29376ff940 100644
              )
          if step.taps is not None:
              # The inputs and the kept drafts are final positions of the stream.
-@@ -4053,8 +4274,11 @@ class MlxModelRunner:
+@@ -4053,8 +4327,11 @@ class MlxModelRunner:
              lazy_logprobs=lazy_logprobs,
              logprob_spec=logprob_spec,
              edit_rows=edit_rows,
@@ -803,7 +975,7 @@ index 2587e383bd..29376ff940 100644
          )
  
      def decode_batch_start_chained(
-@@ -4080,6 +4304,7 @@ class MlxModelRunner:
+@@ -4080,6 +4357,7 @@ class MlxModelRunner:
            before step N+1's bookkeeping.
          """
          caches = prev.caches
@@ -811,7 +983,7 @@ index 2587e383bd..29376ff940 100644
  
          chain_seq = 0
          if self._has_snapshot_state and not self.disable_radix_cache:
-@@ -4123,6 +4348,8 @@ class MlxModelRunner:
+@@ -4123,6 +4401,8 @@ class MlxModelRunner:
              logprob_spec=prev.logprob_spec,
              edit_rows=prev.edit_rows,
              chain_seq=chain_seq,
@@ -820,7 +992,7 @@ index 2587e383bd..29376ff940 100644
          )
  
      def decode_batch_finalize(
-@@ -4154,6 +4381,8 @@ class MlxModelRunner:
+@@ -4154,6 +4434,8 @@ class MlxModelRunner:
                  # An ordinary one-row step of a lookup request.
                  step.state.stream.append(next_tokens[0])
                  step.state.plain_forward_ct += 1
@@ -2598,35 +2770,79 @@ index 0000000000..32cf29efc8
 +    Returns the number swapped; idempotent; other models are left alone."""
 +    return _patch(model, _is_qwen36_moe)
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
-index 38f83c710c..763c97630e 100644
+index 38f83c710c..7131c98545 100644
 --- a/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
 +++ b/python/sglang/srt/hardware_backend/mlx/qwen4_mtp_draft.py
-@@ -132,11 +132,17 @@ class Qwen4MtpDraft:
+@@ -25,6 +25,8 @@ from typing import Any
+ import mlx.core as mx
+ import mlx.nn as nn
  
++from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import PICK_ROWS, PICK_TAIL_ROWS, short_pick
++
+ MTP_MODEL_TYPE = "qwen4_mtp"
  
- def _context_cls():
--    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import QwenMtpContext
-+    from sglang.srt.hardware_backend.mlx.qwen_mtp_draft import HISTORY_ROWS, QwenMtpContext
+ # Norms the release stores as `w` for a `1 + w` scale (mlx-lm's qwen4 checkpoint
+@@ -105,11 +107,18 @@ class Qwen4MtpDraft:
+ 
+     _input_embed_scale = 1.0
+ 
+-    def __init__(self, head: Qwen4MtpHead, target: Any):
++    def __init__(
++        self, head: Qwen4MtpHead, target: Any, pick_rows: int = PICK_ROWS, pick_tail_rows: int = PICK_TAIL_ROWS
++    ):
+         self.head = head
+         self._embed = target.model.embed_tokens
+         self._tied = target.args.text.tie_word_embeddings
+         self._lm_head = None if self._tied else target.lm_head
++        lm_head = self._embed if self._tied else self._lm_head
++        self._short_pick = short_pick(lm_head, pick_rows, pick_tail_rows)
++        # Token ids the short pick gives: below ``pick_rows`` and from ``pick_tail`` up.
++        self.pick_rows = pick_rows if self._short_pick is not None else 0
++        self.pick_tail = lm_head["weight"].shape[0] - pick_tail_rows
+ 
+     def _input_embed(self, ids: mx.array) -> mx.array:
+         return self._embed(ids)
+@@ -122,6 +131,18 @@ class Qwen4MtpDraft:
+         mixed = self.head.hyper_connection_mixer(hidden)
+         return self._embed.as_linear(mixed) if self._tied else self._lm_head(mixed)
+ 
++    def _pick_short(self, hidden: mx.array, extra: tuple | None = None) -> mx.array:
++        """The pick among the short rows, and a request's ``extra`` ones, after ``hidden``
++        (``[B, S, hc * d]``), int32."""
++        return self._short_pick.pick(self.head.hyper_connection_mixer(hidden), extra)
++
++    def _pick_gather(self, ids: list[int]) -> tuple:
++        return self._short_pick.gather(ids)
++
++    def _pick_confidence(self, hidden: mx.array, extra: tuple | None = None) -> mx.array:
++        """The probability of ``_pick_short``'s token among the short rows."""
++        return self._short_pick.top_probability(self.head.hyper_connection_mixer(hidden), extra)
++
+     def make_cache(self) -> list[Any]:
+         from mlx_lm.models.cache import CacheList, KVCache
+ 
+@@ -136,7 +157,11 @@ def _context_cls():
  
      class Qwen4MtpContext(QwenMtpContext):
          """QwenMtpContext with ``snapshot`` for the native prefix cache: each entry
 -        keeps the head's state at its prefix, and a hit starts from a copy of it."""
 +        keeps the head's state at its prefix, and a hit starts from a copy of it.
-+        The head's layer attends over its own cache, so ``history_rows`` bounds it."""
-+
-+        history_rows = HISTORY_ROWS
++        The head's layer keeps an attention and an indexer cache and numbers rows by their offset."""
 +
 +        def _cache_rows(self) -> int:
 +            return self.cache[0].caches[0].offset
  
          def snapshot(self) -> "Qwen4MtpContext":
              # The head trims its guesses and writes below its old offset, so the copy
-@@ -144,6 +150,8 @@ def _context_cls():
+@@ -144,6 +169,11 @@ def _context_cls():
              twin = Qwen4MtpContext(self.draft)
              twin.fed, twin.position, twin.guessed = self.fed, self.position, self.guessed
              twin.held, twin.last_hidden = list(self.held), self.last_hidden
 +            twin.history_rows = self.history_rows
 +            twin.recent, twin.recent_rows = list(self.recent), self.recent_rows
++            twin.pick_rows = self.pick_rows
++            twin.extra, twin.extra_rows = set(self.extra), self.extra_rows
++            twin.seen, twin.outside = self.seen, self.outside
              for src, dst in zip(self.cache, twin.cache, strict=True):
                  for s, d in zip(src.caches, dst.caches, strict=True):
                      if s.keys is not None:
@@ -3327,7 +3543,7 @@ index 3537c5aa91..aeb95c3081 100644
      return residuals, layers
  
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
-index 6556819a8c..dd96694a8b 100644
+index 6556819a8c..d0cadcf9ee 100644
 --- a/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
 +++ b/python/sglang/srt/hardware_backend/mlx/qwen_mtp_draft.py
 @@ -20,7 +20,8 @@ interface the runner's lookup decode drives (``commit`` / ``propose``):
@@ -3349,7 +3565,7 @@ index 6556819a8c..dd96694a8b 100644
  MTP_MODEL_TYPE = "qwen3_5_mtp"
  # Rows per feed of held positions: the head's layer attends over everything
  # it has been fed, so a long prompt goes in pieces.
-@@ -42,6 +45,10 @@ FEED_ROWS = 1024
+@@ -42,6 +45,92 @@ FEED_ROWS = 1024
  # The head keeps the whole prompt, fed chunk by chunk during prefill;
  # SGLANG_MLX_MTP_PROMPT_HISTORY=0 leaves held positions to the first proposal.
  PROMPT_HISTORY = os.environ.get("SGLANG_MLX_MTP_PROMPT_HISTORY", "1") != "0"
@@ -3357,20 +3573,130 @@ index 6556819a8c..dd96694a8b 100644
 +# everything it is fed). An attention head's step grows with its own context: Qwen4's reads
 +# 0.8 ms at 1K rows and 2.0 ms at 122K, and a feed of verified rows 1 ms against 3 to 4.5.
 +HISTORY_ROWS = envs.SGLANG_MLX_MTP_HISTORY_ROWS.get()
++# LM-head rows a head's pick reads (SGLANG_MLX_MTP_PICK_ROWS; 0: every row): the first PICK_ROWS,
++# the last PICK_TAIL_ROWS (where the added tokens sit) and the rows of the tokens the request
++# itself has used. The pick is one matmul over the vocabulary and costs the rows it reads
++# (Qwen4: 1.4 ms over 248K rows, 0.35 ms over 32K); a draft only has to be right often. Qwen's
++# token ids run close to frequency order: ids below 32K with a request's own tokens are 99.4 %
++# of what omp agent turns generate.
++PICK_ROWS = envs.SGLANG_MLX_MTP_PICK_ROWS.get()
++PICK_TAIL_ROWS = 1024
++# A request picks over every row while more than this share of the tokens it decoded were
++# outside its rows when they came (of at least PICK_OUTSIDE_FLOOR tokens), and for good once
++# it holds more extra rows than PICK_EXTRA_MAX. Arbitrary: omp agent turns in English read
++# 0.2 to 0.6 %.
++PICK_OUTSIDE_SHARE = 0.05
++PICK_OUTSIDE_FLOOR = 64
++PICK_EXTRA_MAX = 16384
++# Feeds longer than this are prompt chunks: their tokens join the rows uncounted.
++PICK_COUNTED_FEED = 64
++
++
++class ShortPick:
++    """The greedy pick over an LM head's first ``rows`` and last ``tail`` output rows, and
++    over extra rows gathered for a request. A row's logit is the full layer's."""
++
++    def __init__(self, linear: Any, rows: int, tail: int):
++        self._linear = linear
++        self._quantized = "scales" in linear
++        vocab = linear["weight"].shape[0]
++        self.rows, self.tail_from = rows, vocab - tail
++        self._listed = rows + tail
++        self._base = self._take(lambda a: mx.concatenate([a[:rows], a[vocab - tail :]], axis=0))
++        mx.eval([a for a in self._base if a is not None])
++
++    def _take(self, take) -> tuple:
++        """(weight, scales, biases, bias) of the rows ``take`` selects."""
++        lin = self._linear
++        return (
++            take(lin["weight"]),
++            take(lin["scales"]) if self._quantized else None,
++            take(lin["biases"]) if self._quantized and "biases" in lin else None,
++            take(lin["bias"]) if "bias" in lin else None,
++        )
++
++    def gather(self, ids: list[int]) -> tuple:
++        """The rows of token ``ids`` for ``pick``'s ``extra``: (ids, weight, scales, biases, bias)."""
++        index = mx.array(ids, dtype=mx.int32)
++        return (index, *self._take(lambda a: a[index]))
++
++    def _logits(self, x: mx.array, w: mx.array, scales: Any, biases: Any, bias: Any) -> mx.array:
++        lin = self._linear
++        if self._quantized:
++            out = mx.quantized_matmul(
++                x, w, scales=scales, biases=biases, transpose=True,
++                group_size=lin.group_size, bits=lin.bits, mode=lin.mode,
++            )
++        else:
++            out = x @ w.T
++        return out if bias is None else out + bias
++
++    def _listed_logits(self, x: mx.array, extra: tuple | None) -> mx.array:
++        logits = self._logits(x, *self._base)
++        if extra is None:
++            return logits
++        return mx.concatenate([logits, self._logits(x, *extra[1:])], axis=-1)
++
++    def top_probability(self, x: mx.array, extra: tuple | None = None) -> mx.array:
++        """The best row's probability among the listed rows (float32, the last axis dropped)."""
++        return mx.max(mx.softmax(self._listed_logits(x, extra).astype(mx.float32), axis=-1), axis=-1)
++
++    def pick(self, x: mx.array, extra: tuple | None = None) -> mx.array:
++        """Token ids (int32, the last axis dropped) of the best row after the layer's input ``x``."""
++        idx = mx.argmax(self._listed_logits(x, extra), axis=-1).astype(mx.int32)
++        token = idx + (idx >= self.rows).astype(mx.int32) * (self.tail_from - self.rows)
++        if extra is None:
++            return token
++        return mx.where(idx >= self._listed, extra[0][mx.maximum(idx - self._listed, 0)], token)
++
++
++def short_pick(linear: Any, rows: int, tail: int = PICK_TAIL_ROWS) -> ShortPick | None:
++    """A ``ShortPick`` over ``linear``, or None when the layer has no more rows than those."""
++    if rows <= 0 or rows + tail >= linear["weight"].shape[0]:
++        return None
++    return ShortPick(linear, rows, tail)
  
  
  def is_qwen_mtp(draft_dir: str | Path) -> bool:
-@@ -88,6 +95,9 @@ class QwenMtpContext:
+@@ -76,9 +165,23 @@ def load_qwen_mtp(draft_dir: str | Path, language_model: Any, quantize_bits: int
+         )
+     draft.bind(language_model)
+     mx.eval(draft.parameters())
++    # The head's output is normed already: its rows go straight to the LM head.
++    lm_head = language_model.lm_head if "lm_head" in language_model else language_model.model.embed_tokens
++    attach_short_pick(draft, lm_head, PICK_ROWS)
+     return draft
+ 
+ 
++def attach_short_pick(draft: Any, lm_head: Any, rows: int, tail: int = PICK_TAIL_ROWS) -> None:
++    """Give a Qwen3.5-family draft the short pick over ``lm_head`` (``pick_rows`` 0 without one)."""
++    pick = short_pick(lm_head, rows, tail)
++    draft.pick_rows = rows if pick is not None else 0
++    draft.pick_tail = lm_head["weight"].shape[0] - tail
++    if pick is not None:
++        draft._pick_short = pick.pick
++        draft._pick_gather = pick.gather
++        draft._pick_confidence = pick.top_probability
++
++
+ class QwenMtpContext:
+     """One request's head state: the head layer's cache through position
+     ``position - 1``, hidden states committed but not fed yet, and the count
+@@ -88,9 +191,12 @@ class QwenMtpContext:
      restartable = True
      # The runner keeps the context across a prompt's prefill chunks and feeds each.
      keeps_prompt = PROMPT_HISTORY
-+    # Rows of real history kept (0: all). Only a head whose cache counts rows bounds it
-+    # (``_cache_rows``); past the bound the cache is rebuilt from the newest half.
-+    history_rows = 0
- 
+-
++    # Rows of real history kept (0: all); past the bound the cache is rebuilt from the newest half.
++    history_rows = HISTORY_ROWS
      def __init__(self, draft: Any):
          self.draft = draft
-@@ -99,6 +109,10 @@ class QwenMtpContext:
++        # The pick reads token ids below ``pick_rows`` and from ``pick_tail`` up (0: every row).
++        self.pick_rows, self.pick_tail = draft.pick_rows, draft.pick_tail
+         self.fed = 0
+         self.cache = draft.make_cache()
+         # Next position the head cache takes (= positions fed since `start`).
+@@ -99,6 +205,19 @@ class QwenMtpContext:
          # Entries of the head cache written from its own guesses last round.
          self.guessed = 0
          self.last_hidden: mx.array | None = None
@@ -3378,10 +3704,19 @@ index 6556819a8c..dd96694a8b 100644
 +        # hidden rows), and their row count. A rebuild feeds a fresh cache from them.
 +        self.recent: list[tuple[list[int], mx.array]] = []
 +        self.recent_rows = 0
++        # With ``pick_rows``: token ids between the two ranges that the request has used
++        # and their gathered rows (None: to gather), then the tokens decode-time feeds
++        # brought and those of them no row was held for.
++        self.extra: set[int] = set()
++        self.extra_rows: tuple | None = None
++        self.seen = 0
++        self.outside = 0
++        # A list here takes the probability of every pick (a profile's ``conf``).
++        self.confidence: list[mx.array] | None = None
  
      def commit(self, taps: mx.array, start: int) -> None:
          """Add final hidden states ``[1, n, hidden]`` of positions ``start..``."""
-@@ -113,27 +127,88 @@ class QwenMtpContext:
+@@ -113,27 +232,113 @@ class QwenMtpContext:
          self.fed = start + taps.shape[1]
  
      def _feed(self, tokens: list[int], hidden: mx.array) -> mx.array:
@@ -3400,23 +3735,44 @@ index 6556819a8c..dd96694a8b 100644
  
 +    def _pick_lazy(self, hidden: mx.array) -> mx.array:
 +        """The greedy pick after ``hidden``'s last row, ``[1, 1]`` int32."""
-+        return mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).astype(mx.int32)
++        last = hidden[:, -1:]
++        if self.pick_rows and self.outside <= PICK_OUTSIDE_SHARE * max(self.seen, PICK_OUTSIDE_FLOOR):
++            if self.extra and self.extra_rows is None:
++                self.extra_rows = self.draft._pick_gather(sorted(self.extra))
++            if self.confidence is not None:
++                self.confidence.append(self.draft._pick_confidence(last, self.extra_rows))
++            return self.draft._pick_short(last, self.extra_rows)
++        logits = self.draft._lm_head_fn(last)
++        if self.confidence is not None:
++            self.confidence.append(mx.max(mx.softmax(logits.astype(mx.float32), axis=-1), axis=-1))
++        return mx.argmax(logits, axis=-1).astype(mx.int32)
++
++    def _note_tokens(self, fed: list[int]) -> None:
++        """Real tokens the head was fed: those between the pick's two ranges join its rows."""
++        new = {t for t in fed if self.pick_rows <= t < self.pick_tail} - self.extra
++        if len(fed) <= PICK_COUNTED_FEED:
++            self.seen += len(fed)
++            self.outside += sum(1 for t in fed if t in new)
++        if new:
++            self.extra |= new
++            self.extra_rows = None
++            if len(self.extra) > PICK_EXTRA_MAX:
++                self.pick_rows = 0
 +
      def _pick(self, hidden: mx.array) -> int:
 -        return int(mx.argmax(self.draft._lm_head_fn(hidden[:, -1:]), axis=-1).item())
 +        return int(self._pick_lazy(hidden).item())
 +
-+    def _cache_rows(self) -> int | None:
-+        """Rows in the head's attention cache, or None for a head that keeps none."""
-+        return None
++    def _cache_rows(self) -> int:
++        """Rows in the head's attention cache."""
++        return self.cache[0].offset
 +
 +    def _bound_history(self, incoming: int) -> None:
 +        """Before a real feed of ``incoming`` rows: past ``history_rows`` the head starts
-+        a fresh cache from the newest half of what it was fed. Its layer numbers rows by
-+        its own cache offset, so a shorter history only shortens what it attends over."""
++        a fresh cache from the newest half of what it was fed, each row at the position it
++        had, so a shorter history only shortens what the head attends over."""
 +        cap = self.history_rows
-+        held = self._cache_rows()
-+        if not cap or held is None or held + incoming <= cap:
++        if not cap or self._cache_rows() + incoming <= cap:
 +            return
 +        keep, picked = cap // 2, []
 +        for tokens, rows in reversed(self.recent):
@@ -3432,14 +3788,16 @@ index 6556819a8c..dd96694a8b 100644
 +        self.recent, self.recent_rows = [(tokens, rows)], len(tokens)
 +        draft = self.draft
 +        self.cache = draft.make_cache()
++        first = self.position - len(tokens)
 +        for lo in range(0, len(tokens), FEED_ROWS):
 +            ids = mx.array([tokens[lo : lo + FEED_ROWS]], dtype=mx.int32)
 +            embed = draft._input_embed(ids) * draft._input_embed_scale
++            positions = (mx.arange(ids.shape[1], dtype=mx.int32) + first + lo)[None, :]
 +            # Only the cache it writes is wanted; it is evaluated with the next step.
-+            draft._forward_hidden(embed, rows[:, lo : lo + FEED_ROWS], self.cache)
++            draft._forward_hidden(embed, rows[:, lo : lo + FEED_ROWS], self.cache, positions)
 +
 +    def _remember(self, tokens: list[int], rows: mx.array) -> None:
-+        if not self.history_rows or self._cache_rows() is None:
++        if not self.history_rows:
 +            return
 +        self.recent.append((list(tokens), rows))
 +        self.recent_rows += rows.shape[1]
@@ -3463,6 +3821,8 @@ index 6556819a8c..dd96694a8b 100644
 +            self._bound_history(rows.shape[1])
 +            self.last_hidden = self._feed(fed, rows)[:, -1:]
 +            self._remember(fed, rows)
++            if self.pick_rows:
++                self._note_tokens(fed)
 +            if sync or lo + FEED_ROWS < count:
 +                mx.eval(self.last_hidden, [entry.state for entry in self.cache])
 +
@@ -3477,7 +3837,7 @@ index 6556819a8c..dd96694a8b 100644
  
      def feed_prompt(self, tokens: list[int], start: int) -> None:
          """Feed held positions whose next token a prompt chunk (``tokens`` at
-@@ -153,13 +228,7 @@ class QwenMtpContext:
+@@ -153,13 +358,7 @@ class QwenMtpContext:
          position ``fed``; ``stream[i]`` is the token at position ``i``."""
          if self.position is None or count <= 0 or len(stream) != self.fed + 1:
              return []
@@ -3492,7 +3852,7 @@ index 6556819a8c..dd96694a8b 100644
          if self.held:
              self._feed_held(stream[self.position + 1 :])
          if self.last_hidden is None:
-@@ -172,5 +241,26 @@ class QwenMtpContext:
+@@ -172,5 +371,26 @@ class QwenMtpContext:
              drafts.append(self._pick(hidden))
          return drafts
  

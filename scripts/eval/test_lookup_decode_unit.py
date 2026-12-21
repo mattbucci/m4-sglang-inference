@@ -285,6 +285,10 @@ def test_index_and_policy():
     check("accept: keeps the matching drafts and the model's next token", kept == 2 and s.stream == [5, 6, 7, 8, 1] and s.level == 0)
     kept = s.accept(drafts=[4], picks=[4, 3])
     check("accept: a fully kept draft raises the ladder", kept == 1 and s.stream[-2:] == [4, 3] and s.level == 1)
+    s.accept(drafts=[8, 8], picks=[1, 2, 3])
+    check("accept: drafts kept of drafts tried, by position (a position after a wrong draft was not tried)",
+          (s.kept_by_position, s.tried_by_position) == ([2, 1, 0], [3, 1, 1])
+          and "by draft position 2/3 1/1 0/1" in s.summary(), (s.kept_by_position, s.tried_by_position, s.summary()))
 
     req = SimpleNamespace(
         sampling_params=SimpleNamespace(ignore_eos=False, stop_token_ids={9}, max_new_tokens=40),
