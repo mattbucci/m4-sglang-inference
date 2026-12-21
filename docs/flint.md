@@ -11,14 +11,16 @@ patch's checkpoint-layout adapter.
 
 The preset as it ships (radix cache on, `MAX_RUNNING=4`, `CHUNKED=1024`, 2 GB MLX buffer
 cache), display asleep, one cold request per depth with a 256-token reply at the
-checkpoint's own sampling, mean of two servers per checkpoint
+checkpoint's own sampling, mean of two servers per checkpoint. oQ8e and int4 are read at
+1,009 / 7,995 / 31,970 prompt tokens (`benchmarks/perf/2026-12-20/deep-refresh/`); oQ6e at
+959 / 7,601 / 30,422, without the expert kernels
 (`benchmarks/perf/2026-11-10/flint/quiet-settings/`):
 
-| Checkpoint | bpw | On disk | Wired peak | Decode tok/s @1K / 7.6K / 30.4K | Prefill tok/s @1K / 7.6K / 30.4K | TTFT @30.4K | Follow-up TTFT @3.8K | KL to oQ8e / same argmax |
+| Checkpoint | bpw | On disk | Wired peak | Decode tok/s @1K / 8K / 32K | Prefill tok/s @1K / 8K / 32K | TTFT @32K | Follow-up TTFT @3.8K | KL to oQ8e / same argmax |
 |------------|:---:|:-------:|:----------:|:-------------------------------:|:--------------------------------:|:-----------:|:--------------------:|:------------------------:|
-| **`mlx-community/flint-oQ8e`** (default) | 8.5 | 42.3 GB | 51.5 GB | 65.5 / 62.0 / 51.7 | 877 / 844 / 567 | 54 s | 0.21 s | reference |
+| **`mlx-community/flint-oQ8e`** (default) | 8.5 | 42.3 GB | 51.5 GB | 71.5 / 66.8 / 55.0 | 914 / 859 / 590 | 54 s | 0.21 s | reference |
 | `mlx-community/flint-oQ6e` | 6.6 | 32.8 GB | 42.0 GB | 69.7 / 64.9 / 53.6 | 868 / 837 / 569 | 54 s | 0.21 s | 0.051 / 93.7 % |
-| `RecursiveSI/flint-int4` | 4.54 | 22.6 GB | 31.8 GB | 101.9 / 93.2 / 72.3 | 945 / 878 / 606 | 50 s | 0.16 s | 0.218 / 83.0 % |
+| `RecursiveSI/flint-int4` | 4.54 | 22.6 GB | 31.8 GB | 109.6 / 98.9 / 74.9 | 968 / 881 / 600 | 53 s | 0.16 s | 0.218 / 83.0 % |
 
 - **Gates:** every checkpoint passes validator 3/3, codegen STRONG and thinking VERIFIED;
   receipts for int4 and oQ8e on the shipping flags are in
@@ -26,8 +28,8 @@ checkpoint's own sampling, mean of two servers per checkpoint
   identical to mlx-lm's. `mlx-community/flint-oQ4e` (4.7 bpw, 23.5 GB) passes the same
   gates and has no row on the shipping flags; int4 is the 4-bit checkpoint the published
   engines use.
-- **Choosing one:** `MODEL=RecursiveSI/flint-int4 scripts/launch.sh flint` decodes 56 %
-  faster than oQ8e at 1K and 40 % faster at 30K and wires 19.7 GB less. Teacher-forced NLL
+- **Choosing one:** `MODEL=RecursiveSI/flint-int4 scripts/launch.sh flint` decodes 53 %
+  faster than oQ8e at 1K and 36 % faster at 32K and wires 19.7 GB less. Teacher-forced NLL
   on held-out prose and code is equal on the three (2.133 to 2.146, inside one standard
   error). oQ6e is a close copy of oQ8e, inside the band of the 4-bit Qwen builds against
   their 8-bit references. int4 is a different quantization: it disagrees with oQ8e on 17 %
@@ -35,7 +37,7 @@ checkpoint's own sampling, mean of two servers per checkpoint
   which is closer do not fit in 64 GB. The agentic cell does not separate them either: on
   the 26 instances below int4 resolves 12, as oQ8e does (ten in common, two apart either
   way), in 350 min against 372
-  (`evals/swebench/runs/flint-int4-thinking-omp-26inst-2026-12-16/`). Its 56 % at 1K is
+  (`evals/swebench/runs/flint-int4-thinking-omp-26inst-2026-12-16/`). Its 53 % at 1K is
   17 % over a cell (36.1 output tokens per second of model time against 30.8): sessions
   peak near 48K of context and the ones at the cap run their 1200 s on either. The default
   stays oQ8e, the checkpoint this page's other rows are measured on; int4 is the one to

@@ -112,7 +112,7 @@ MODELS = {
                            streams=[f"{_RERUN}/nemotron.streams-p1.json", f"{_RERUN}/nemotron.streams-p2.json"]),
     "flint-oq8e": _model(
         "Flint oQ8e (MoE, SWA + sinks)", "moe", "8bit", "tan", ">",
-        cold=[f"{_FLINT}/quiet-settings/flint-oq8e-a.json", f"{_FLINT}/quiet-settings/flint-oq8e-b.json"],
+        cold=["perf/2026-12-20/deep-refresh/flint-oq8e-a.json", "perf/2026-12-20/deep-refresh/flint-oq8e-b.json"],
         streams=[f"{_RERUN}/flint.streams-p1.json", f"{_RERUN}/flint.streams-p2.json"]),
     "flint-int4": _model("Flint int4 (MoE, SWA + sinks)", "moe", "4bit", "yellow", "D",
                          cold=["perf/2026-12-20/deep-refresh/flint-int4.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),

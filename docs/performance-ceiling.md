@@ -38,7 +38,7 @@ The ceiling is for one token per pass over the weights: a preset that drafts (`q
 | coder-30b | 1.71 GB | 88.6 of 134.0 (66 %) | 33.0 of 49.2 (67 %) | 981 of 1,285 (76 %) | 333 of 411 (81 %) |
 | qwen3-moe | 1.71 GB | 89.1 of 134.0 (66 %) | 33.1 of 49.2 (67 %) | 969 of 1,285 (75 %) | 342 of 411 (83 %) |
 | nemotron-30b | 2.03 GB | 91.8 of 119.5 (77 %) | 78.8 of 109.8 (72 %) | 763 of 1,159 (66 %) | 632 of 948 (67 %) |
-| flint (oQ8e) | 2.67 GB | 65.5 of 88.8 (74 %) | 51.7 of 67.8 (76 %) | 877 of 1,570 (56 %) | 567 of 919 (62 %) |
+| flint (oQ8e) | 2.67 GB | 71.5 of 88.7 (81 %) | 55.0 of 67.0 (82 %) | 914 of 1,563 (58 %) | 590 of 900 (66 %) |
 | flint (int4) | 1.45 GB | 109.9 of 159.9 (69 %) | 76.6 of 100.0 (77 %) | 940 of 1,558 (60 %) | 596 of 889 (67 %) |
 | gemma4 | 2.16 GB | 74.7 of 100.9 (74 %) | 49.0 of 65.5 (75 %) | 695 of 1,174 (59 %) | 522 of 950 (55 %) |
 | qwen4 | 1.90 GB | 89.7 of 126.3 (71 %) | 70.1 of 124.9 (56 %) | 722 of 1,319 (55 %) | 623 of 1,263 (49 %) |
@@ -92,9 +92,9 @@ Detail: `benchmarks/perf/2026-12-15/qwen4-step/`, `benchmarks/perf/2026-12-19/qw
 48 full-attention layers with 4 KV heads read 98 KB per context token, five times qwen36,
 and the attention kernel reads the cache at a lower rate than a plain stream.
 
-**Prefill is arithmetic-bound and the presets reach 56 to 88 % of the best matmul rate.**
+**Prefill is arithmetic-bound and the presets reach 54 to 88 % of the best matmul rate.**
 Dense presets sit at 77 to 88 %; what is left is the quantized kernel (78 % of the bf16
-rate in isolation) and attention. qwen36 and Flint oQ8e sit lowest at 56 %: the recurrent
+rate in isolation) and attention. qwen36 and Flint oQ8e sit lowest at 54 and 58 %: the recurrent
 layers and routed experts run many small launches per chunk instead of a few large matmuls.
 
 **Several streams.** Decode is bound by reads of weights that streams share, so batching is
@@ -128,4 +128,4 @@ Kapitsa's deep decode shows the attention read can run at the bus rate. Prefill 
 | Single-query attention kernel reading KV at the bus rate | deep decode | up to 20 % at 128K on Flint, less on qwen36 |
 | Batched decode on by default for hybrid presets | shared weight reads | 2x aggregate at 8 streams on qwen36 |
 | Drafter for the dense 27B | bytes per token | the only route past 16.8 tok/s |
-| Larger fused launches in recurrent and expert prefill | arithmetic utilisation | qwen36 prefill from 56 % toward the 80 % the Qwen3 MoE pair reaches |
+| Larger fused launches in recurrent and expert prefill | arithmetic utilisation | qwen36 prefill from 54 % toward the 80 % the Qwen3 MoE pair reaches |

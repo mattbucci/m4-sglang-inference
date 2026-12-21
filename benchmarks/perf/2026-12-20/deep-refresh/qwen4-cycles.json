@@ -1,0 +1,154 @@
+{
+ "model": "mlx-community/Qwen4-35B-A3B-4bit",
+ "fusions": "moe_router,decode_linears,qwen4_hc,qwen4_gdn,qwen4_moe,qwen4_qsa",
+ "submit_parts": 5,
+ "mlx": "0.32.4",
+ "depths": [
+  {
+   "depth": 32768,
+   "plain": {
+    "pipelined_ms": 12.623,
+    "sync_ms": 13.693,
+    "build_ms": 6.194
+   },
+   "parts": {
+    "head_layer_ms": 0.558,
+    "pick_ms": 1.146,
+    "lm_head_argmax_ms": 1.117,
+    "lm_head_32k_argmax_ms": 0.161
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.468,
+     "verify_ms": 20.484,
+     "cycle_ms": 22.949
+    },
+    "k1-lazy": {
+     "propose_ms": 0.542,
+     "verify_ms": 21.247,
+     "cycle_ms": 21.774
+    },
+    "k2": {
+     "propose_ms": 5.007,
+     "verify_ms": 24.317,
+     "cycle_ms": 29.316
+    },
+    "k2-lazy": {
+     "propose_ms": 1.154,
+     "verify_ms": 25.984,
+     "cycle_ms": 27.08
+    },
+    "k3": {
+     "propose_ms": 7.036,
+     "verify_ms": 28.106,
+     "cycle_ms": 35.209
+    },
+    "k3-lazy": {
+     "propose_ms": 1.214,
+     "verify_ms": 31.488,
+     "cycle_ms": 32.819
+    }
+   }
+  },
+  {
+   "depth": 65536,
+   "plain": {
+    "pipelined_ms": 12.829,
+    "sync_ms": 13.91,
+    "build_ms": 6.234
+   },
+   "parts": {
+    "head_layer_ms": 0.559,
+    "pick_ms": 1.144,
+    "lm_head_argmax_ms": 1.114,
+    "lm_head_32k_argmax_ms": 0.16
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.537,
+     "verify_ms": 21.295,
+     "cycle_ms": 23.832
+    },
+    "k1-lazy": {
+     "propose_ms": 0.537,
+     "verify_ms": 21.842,
+     "cycle_ms": 22.372
+    },
+    "k2": {
+     "propose_ms": 4.636,
+     "verify_ms": 23.988,
+     "cycle_ms": 28.63
+    },
+    "k2-lazy": {
+     "propose_ms": 1.059,
+     "verify_ms": 26.863,
+     "cycle_ms": 27.896
+    },
+    "k3": {
+     "propose_ms": 7.764,
+     "verify_ms": 29.719,
+     "cycle_ms": 37.506
+    },
+    "k3-lazy": {
+     "propose_ms": 1.887,
+     "verify_ms": 32.194,
+     "cycle_ms": 34.209
+    }
+   }
+  },
+  {
+   "depth": 120000,
+   "plain": {
+    "pipelined_ms": 13.213,
+    "sync_ms": 14.269,
+    "build_ms": 7.208
+   },
+   "parts": {
+    "head_layer_ms": 0.563,
+    "pick_ms": 1.143,
+    "lm_head_argmax_ms": 1.11,
+    "lm_head_32k_argmax_ms": 0.16
+   },
+   "cycles": {
+    "k1": {
+     "propose_ms": 2.499,
+     "verify_ms": 22.435,
+     "cycle_ms": 24.931
+    },
+    "k1-lazy": {
+     "propose_ms": 0.581,
+     "verify_ms": 23.046,
+     "cycle_ms": 23.614
+    },
+    "k2": {
+     "propose_ms": 5.119,
+     "verify_ms": 26.694,
+     "cycle_ms": 31.865
+    },
+    "k2-lazy": {
+     "propose_ms": 1.127,
+     "verify_ms": 28.13,
+     "cycle_ms": 29.224
+    },
+    "k3": {
+     "propose_ms": 7.836,
+     "verify_ms": 31.034,
+     "cycle_ms": 38.822
+    },
+    "k3-lazy": {
+     "propose_ms": 1.858,
+     "verify_ms": 33.51,
+     "cycle_ms": 35.32
+    }
+   }
+  }
+ ],
+ "fused": {
+  "moe_router": "40",
+  "decode_linears": "80",
+  "qwen4_hc": "[80, 40]",
+  "qwen4_gdn": "30",
+  "qwen4_moe": "40",
+  "qwen4_qsa": "10"
+ }
+}
