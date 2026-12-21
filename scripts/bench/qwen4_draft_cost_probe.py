@@ -98,6 +98,38 @@ def lazy_propose(ctx, stream, count):
     return mx.concatenate(picks, axis=1)
 
 
+def reject_cycles(eng, tap, ctx, stream, k, n, capture, parts=("gdn", "attention")):
+    """n lazy drafting cycles of k drafts in which every draft is thrown away, as the server
+    rolls a wrong draft back (Qwen4StateCapture: recurrent states cut to the kept row, attention
+    caches shortened to it). ``parts`` leaves a piece of the rollback out, to find its cost: the
+    caches are then wrong, which changes no timing."""
+    tot = []
+    for _ in range(n):
+        t0 = time.perf_counter()
+        start = cache_offset(eng.cache)
+        drafts = lazy_propose(ctx, stream, k)
+        mx.async_eval(drafts)
+        rows = mx.concatenate([mx.array([[stream[-1]]], dtype=mx.int32), drafts], axis=1)
+        mark = capture.mark(eng.cache)
+        capture.arm()
+        with verify_rows():
+            picks = mx.argmax(eng.logits(rows)[0], axis=-1)
+        records = capture.take()
+        taps = tap.last
+        mx.async_eval(picks, taps)
+        got = picks.tolist()
+        if "gdn" in parts:
+            if not capture.accept(cache=eng.cache, records=records, kept=1, rows=k + 1):
+                raise SystemExit("the capture did not record every recurrent layer")
+        if "attention" in parts:
+            capture.set_offset(eng.cache, start + 1)
+        del mark
+        stream.append(got[0])
+        ctx.commit(taps[:, :1], len(stream) - 2)
+        tot.append((time.perf_counter() - t0) * 1e3)
+    return {"cycle_ms": med(tot)}
+
+
 def cycles(eng, tap, ctx, stream, k, n, lazy):
     """n drafting cycles of k drafts; per-cycle propose / verify / total ms."""
     prop, ver, tot = [], [], []
@@ -136,6 +168,12 @@ def main():
     ap.add_argument("--fuse", default=FUSIONS)
     ap.add_argument("--cycles", type=int, default=24)
     ap.add_argument("--lazy", action="store_true")
+    ap.add_argument("--head-history", action="store_true",
+                    help="the head holds the whole prompt, as in serving (QwenMtpContext.keeps_prompt): its cache "
+                         "is fed a row a prompt token (random hidden states) before the cycles")
+    ap.add_argument("--reject", action="store_true",
+                    help="add lazy cycles whose drafts are all rolled back (the server's rollback), whole and "
+                         "with the recurrent cut or the attention trim left out")
     ap.add_argument("--submit-parts", type=int, default=5,
                     help="SGLANG_MLX_DECODE_SUBMIT_PARTS as the preset sets it (patches 038, 075); 1 is off")
     ap.add_argument("--hc-rows", type=int, default=0, help="qwen4_hc_kernels.MAX_ROWS (0 keeps it)")
@@ -195,6 +233,12 @@ def main():
         last = mx.argmax(eng.logits(mx.array([[ids[offset]]], dtype=mx.int32))[0, -1]).item()
         stream = list(ids[: offset + 1]) + [last]
         ctx = ctx_cls(draft)
+        if a.head_history:
+            width = tap.last.shape[-1]
+            for lo in range(0, offset, 1024):
+                n = min(1024, offset - lo)
+                ctx.commit((mx.random.normal((1, n, width)) * 0.5).astype(tap.last.dtype), lo)
+                ctx._feed_held(ids[lo + 1 : lo + 1 + n])
         ctx.commit(tap.last, offset)
         mx.eval(tap.last)
 
@@ -245,6 +289,19 @@ def main():
                 row["cycles"][name] = r
                 print(f"{name}: propose {r['propose_ms']:.2f} ms, verify {r['verify_ms']:.2f}, "
                       f"cycle {r['cycle_ms']:.2f}", flush=True)
+        if a.reject:
+            from sglang.srt.hardware_backend.mlx.qwen4_draft_rollback import Qwen4StateCapture
+
+            capture = Qwen4StateCapture(eng.lm)
+            for k in (1, 2):
+                for name, parts in (("reject", ("gdn", "attention")), ("reject-no-gdn-cut", ("attention",)),
+                                    ("reject-no-trim", ("gdn",))):
+                    reject_cycles(eng, tap, ctx, stream, k, 4, capture, parts)
+                    r = reject_cycles(eng, tap, ctx, stream, k, a.cycles, capture, parts)
+                    row["cycles"][f"k{k}-{name}"] = r
+                    print(f"k{k}-{name}: cycle {r['cycle_ms']:.2f}", flush=True)
+                # Put the caches back in step with the stream before the next count.
+                stream[:] = stream[: cache_offset(eng.cache) + 1]
         res["depths"].append(row)
         mx.clear_cache()
     res["fused"] = {k: str(v) for k, v in fused.items()}
