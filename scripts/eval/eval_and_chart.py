@@ -616,6 +616,11 @@ def _current_run(path) -> bool:
     return not re.search(r"\.hardened-pre|\.pre-patch|-20\d\d-\d\d-\d\d|-v\d+\.\d+\.\d+$", path.stem)
 
 
+# The production model's row in the comparison chart, and its experiment arms left out of it.
+CHART_LABELS = {"Qwen4-35B-A3B-mtp": "Qwen4-35B-A3B \u00b7 production"}
+CHART_SKIP_TAGS = {"Qwen4-35B-A3B", "Qwen4-35B-A3B-loop-t2", "Qwen4-35B-A3B-loop-t3"}
+
+
 def generate_charts():
     try:
         import matplotlib
@@ -650,8 +655,11 @@ def generate_charts():
         chat = get_score(r, ["humaneval_chat"], "pass_rate")
         return chat if chat is not None else get_score(r, ["humaneval"], "pass_rate")
 
+    # Qwen4 is charted once, as served (with its MTP head); its experiment arms (the plain
+    # checkpoint, the loop variants) keep their receipts and stay out of the chart.
+    results = [r for r in results if r["tag"] not in CHART_SKIP_TAGS]
     results.sort(key=lambda r: (get_score(r, ["mmlu"], "accuracy") or 0, r["tag"]))
-    tags = [r["tag"] for r in results]
+    tags = [CHART_LABELS.get(r["tag"], r["tag"]) for r in results]
     mmlu = [get_score(r, ["mmlu"], "accuracy") for r in results]
     he = [he_score(r) for r in results]
     labbench = [get_score(r, ["labbench", "_overall"], "accuracy") for r in results]
@@ -678,6 +686,10 @@ def generate_charts():
         ax.set_xlim(0, 112)
         ax.set_yticks(list(ys))
         ax.set_yticklabels(tags, color=fg, fontsize=10)
+        for tick in ax.get_yticklabels():
+            if tick.get_text() in CHART_LABELS.values():
+                tick.set_fontweight("bold")
+                tick.set_color("white")
         ax.tick_params(colors=dim, length=0)
         ax.grid(axis="x", color="#2a303c", linewidth=0.6)
         ax.set_axisbelow(True)
@@ -686,8 +698,8 @@ def generate_charts():
     fig.text(0.01, 0.01,
              "Percent correct, sorted by MMLU. HumanEval is chat mode for Gemma 4 and Nemotron, base completion "
              "elsewhere. Unanswered questions count as wrong (Flint and Nemotron reason past the\n4,096-token "
-             "answer budget on LAB-Bench). A needle of 0 or 33 on Qwen4 is a refusal with thinking off, not a "
-             "retrieval miss. Source: benchmarks/quality/<tag>.json.",
+             "answer budget on LAB-Bench). Qwen4 is the production preset as served, with its MTP head. "
+             "Source: benchmarks/quality/<tag>.json.",
              color=dim, fontsize=8.5, va="bottom")
     plt.tight_layout(rect=(0, 0.07, 1, 0.97))
     outpath = RESULTS_DIR / "quality_comparison.png"

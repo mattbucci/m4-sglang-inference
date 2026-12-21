@@ -694,6 +694,12 @@ apply_preset() {
             # RecursiveSI/flint-int4
             # (benchmarks/perf/2026-11-10/flint/VERDICT.md).
             export SGLANG_MLX_FUSE_FLINT_MOE="${SGLANG_MLX_FUSE_FLINT_MOE:-1}"
+            # Change 098 (on by default for this preset, =0 restores 037's
+            # block): a one-row step's routed and shared experts run in two
+            # kernels, 4-bit and 8-bit, bit-identical: oQ8e 6 to 7.7 % faster
+            # from 0.5K to 30K, flint-int4 5.5 to 7.5 % to 8K
+            # (benchmarks/perf/2026-12-20/flint-expert-kernels/).
+            export SGLANG_MLX_FLINT_EXPERT_KERNELS="${SGLANG_MLX_FLINT_EXPERT_KERNELS:-1}"
             # Patch 038 (on by default for this preset, =1 restores the single
             # submission): a decode step reaches the GPU in five parts, so the
             # GPU runs the front of a step while the host builds the rest.

@@ -92,6 +92,9 @@ def _model(label, cls, quant, color, marker, baseline=None, cold=(), streams=(),
             "baseline": baseline, "cold": tuple(cold), "streams": tuple(streams), "results": results}
 
 
+# The production model: a heavier line, a larger marker and a bold label in every fleet chart.
+FEATURED_LABEL = "Qwen4-35B-A3B 4-bit · production (MoE + DeltaNet + sparse attention)"
+
 # Colour and marker are unique inside a class, and no two models share a marker.
 MODELS = {
     "qwen36": _model(
@@ -115,7 +118,7 @@ MODELS = {
                          cold=[f"{_FLINT}/quiet/ladder.json"], streams=[f"{_FLINT}/submit/sub5-b.streams.json"]),
     "inkling2": _model("Inkling-2-Mini 4-bit (MoE, looped, SWA)", "moe", "4bit", "purple", "H", baseline="inkling2"),
     "gemma4": _model("Gemma 4 26B-A4B 4-bit (MoE, SWA)", "moe", "4bit", "forest", "d", baseline="gemma4"),
-    "qwen4": _model("Qwen4-35B-A3B 4-bit (MoE + DeltaNet + sparse attention)", "moe", "4bit", "crimson", "x",
+    "qwen4": _model("Qwen4-35B-A3B 4-bit · production (MoE + DeltaNet + sparse attention)", "moe", "4bit", "crimson", r"$\bigstar$",
                     baseline="qwen4", cold=["perf/2026-12-05/qwen4-deep/cold.json"],
                     streams=["perf/2026-12-05/qwen4-streams/qwen4.streams-p1.json"]),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
@@ -382,16 +385,17 @@ def fleet_line_style(meta, rank=0):
     dash phases, so two curves that coincide show both colours.
     """
     dense = meta["cls"] == "dense"
+    featured = meta["label"] == FEATURED_LABEL
     return {
         "color": meta["color"],
-        "linewidth": 2.0,
+        "linewidth": 3.4 if featured else 2.0,
         "linestyle": "-" if meta["quant"] == "8bit" else (3.5 * (rank % 2), (5, 2)),
         "marker": meta["marker"],
-        "markersize": 9.5 if meta["marker"] in ("*", "P", "X", "h") else 7.5,
+        "markersize": 14 if featured else 9.5 if meta["marker"] in ("*", "P", "X", "h") else 7.5,
         "markerfacecolor": PANEL if dense else meta["color"],
         "markeredgecolor": meta["color"] if dense else PANEL,
         "markeredgewidth": 1.6 if dense else 0.8,
-        "zorder": 5 - 0.01 * rank,
+        "zorder": 6 if featured else 5 - 0.01 * rank,
     }
 
 
@@ -560,6 +564,10 @@ def make_decode_bar_chart(all_data, group_by=FLEET_DEFAULT_GROUPING, out_path=No
             y += 1.0
     ax.set_yticks(ticks)
     ax.set_yticklabels(labels, color=INK, fontsize=9.5)
+    for tick in ax.get_yticklabels():
+        if tick.get_text() == FEATURED_LABEL:
+            tick.set_fontweight("bold")
+            tick.set_color("white")
     ax.tick_params(axis="y", length=0)
     ax.set_ylim(y - 0.35, -0.75)
     ax.set_xlim(0, top * 1.16)
@@ -600,11 +608,17 @@ SWEBENCH_NOTE = (
     "is from sessions before the harness was sealed. Per-cell summaries: benchmarks/quality/bakeoff-*.json.")
 
 
+SWEBENCH_FEATURED = "Qwen4-35B-A3B"
+
+
 def swebench_cells(bench_dir=BENCH_DIR):
     quality = os.path.join(bench_dir, "quality")
     names = sorted(n for n in os.listdir(quality) if n.startswith("bakeoff-") and n.endswith(".json"))
     cells = [_read_json(os.path.join(quality, n)) for n in names]
-    return sorted((c for c in cells if c), key=lambda c: c["order"])
+    # The production model's cells lead (its served configuration, thinking on, first).
+    return sorted((c for c in cells if c),
+                  key=lambda c: (not c["label"].startswith(SWEBENCH_FEATURED), "thinking on" not in c["label"]
+                                 if c["label"].startswith(SWEBENCH_FEATURED) else False, c["order"]))
 
 
 def make_swebench_chart(out_path=None, bench_dir=BENCH_DIR):
@@ -623,9 +637,14 @@ def make_swebench_chart(out_path=None, bench_dir=BENCH_DIR):
             ax.barh(y, value, height * 0.86, color=color, zorder=5)
             ax.text(value + total * 0.008, y, f"{value}/{cell['total_predictions']}", va="center",
                     fontsize=9, color=INK)
-    labels = [c["label"] + (f"\n{c['wall_min']} min" if c.get("wall_min") else "") for c in cells]
+    labels = [c["label"] + (" \u00b7 production" if c["label"].startswith(SWEBENCH_FEATURED) else "")
+              + (f"\n{c['wall_min']} min" if c.get("wall_min") else "") for c in cells]
     ax.set_yticks(range(len(cells)))
     ax.set_yticklabels(labels, fontsize=10, color=INK)
+    for tick, cell in zip(ax.get_yticklabels(), cells):
+        if cell["label"].startswith(SWEBENCH_FEATURED):
+            tick.set_fontweight("bold")
+            tick.set_color("white")
     ax.set_ylim(len(cells) - 0.45, -0.55)
     ax.set_xlim(0, total * 1.07)
     ax.set_xticks(range(0, total + 1, 2 if total <= 30 else 50))

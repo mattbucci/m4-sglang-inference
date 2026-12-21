@@ -1,8 +1,14 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 6225b60640..679ed38a7a 100644
+index 6225b60640..cb4911a825 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1394,6 +1394,36 @@ class Envs:
+@@ -1391,9 +1391,42 @@ class Envs:
+     # One-launch router logits and expert combine for Flint's MoE block
+     # (moe/fused_flint_block.py), bit-equal to the stock ops.
+     SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
++    # Flint's routed and shared experts on a decode row in two kernels
++    # (moe/flint_expert_kernels.py), bit-equal to the block they replace.
++    SGLANG_MLX_FLINT_EXPERT_KERNELS = EnvBool(False)
      # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
      # float32 with one rounding, not bit-identical to mlx-lm's chain.
      SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
@@ -167,7 +173,7 @@ index 5caa0be087..1381f1e2fa 100644
      queued: bool = False
      # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 2587e383bd..c119dcf2d9 100644
+index 2587e383bd..e2ce0fc6a0 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -260,6 +260,23 @@ class _CompactCacheModel:
@@ -227,7 +233,23 @@ index 2587e383bd..c119dcf2d9 100644
          # Initial per-request attention-cache capacity. Requests whose known
          # total length exceeds it are pre-sized at acquisition (reserve());
          # anything else grows by doubling on overflow.
-@@ -1404,12 +1440,68 @@ class MlxModelRunner:
+@@ -1399,17 +1435,84 @@ class MlxModelRunner:
+             n_patched = patch_flint_moe_blocks(self.model)
+             logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
+ 
++        # Optional: Flint's routed and shared experts on a decode row in two kernels
++        # (SGLANG_MLX_FLINT_EXPERT_KERNELS=1, moe/flint_expert_kernels.py). After the
++        # fused block above: the swap keeps the call it finds for everything else.
++        if envs.SGLANG_MLX_FLINT_EXPERT_KERNELS.get():
++            from sglang.srt.hardware_backend.mlx.moe.flint_expert_kernels import (
++                patch_flint_expert_kernels,
++            )
++
++            n_patched = patch_flint_expert_kernels(self.model)
++            logger.info(f"MLX Flint expert kernels enabled: patched {n_patched} blocks")
++
+         # Optional: Qwen4's hyper-connection arithmetic in three kernels
+         # (SGLANG_MLX_FUSE_QWEN4_STEP=1, qwen4_step.py).
          if envs.SGLANG_MLX_FUSE_QWEN4_STEP.get():
              from sglang.srt.hardware_backend.mlx.qwen4_step import patch_qwen4_step
  
@@ -238,8 +260,8 @@ index 2587e383bd..c119dcf2d9 100644
                  f"MLX fused Qwen4 step enabled: patched {residuals} gated residuals "
                  f"and {layers} decoder layers"
 +                + ("; hyper-connection reads in two launches on decode rows" if hc_kernels else "")
-+            )
-+
+             )
+ 
 +        # Optional: Qwen4's GatedDeltaNet on a decode row in one kernel
 +        # (SGLANG_MLX_QWEN4_GDN_KERNEL=1, qwen4_gdn_kernels.py).
 +        if envs.SGLANG_MLX_QWEN4_GDN_KERNEL.get():
@@ -284,8 +306,8 @@ index 2587e383bd..c119dcf2d9 100644
 +                "hyper-connections %s",
 +                qwen4_gdn_kernels.VERIFY_ROWS,
 +                qwen4_hc_kernels.VERIFY_ROWS,
-             )
- 
++            )
++
 +        # Optional: Qwen4's sparse-attention selection on a decode row in three kernels
 +        # (SGLANG_MLX_QWEN4_QSA_KERNELS=1, qwen4_qsa_kernels.py).
 +        if envs.SGLANG_MLX_QWEN4_QSA_KERNELS.get():
@@ -297,7 +319,7 @@ index 2587e383bd..c119dcf2d9 100644
      def _attention_module_for_layer(self, layer_idx: int) -> Any:
          attn = getattr(
              self._cache_layout.layers[layer_idx],
-@@ -2576,12 +2668,8 @@ class MlxModelRunner:
+@@ -2576,12 +2679,8 @@ class MlxModelRunner:
          vocab = last_logits.shape[-1]
          adds = [row[0] if row else None for row in rows]
          scales = [row[1] if row else None for row in rows]
@@ -312,7 +334,7 @@ index 2587e383bd..c119dcf2d9 100644
          add = None
          if any(a is not None for a in adds):
              zero = mx.zeros((vocab,), dtype=mx.float32)
-@@ -2602,12 +2690,7 @@ class MlxModelRunner:
+@@ -2602,12 +2701,7 @@ class MlxModelRunner:
              # these logits come from the model's lm_head.  A model whose head
              # is padded past the tokenizer vocabulary would otherwise fail as
              # an opaque broadcast error deep in the lazy graph.
@@ -326,7 +348,7 @@ index 2587e383bd..c119dcf2d9 100644
              edited = edited.astype(mx.float32) + edit_rows
          if self._sanitize_nan:
              edited = sanitize_logits(edited.astype(mx.float32))
-@@ -2936,10 +3019,19 @@ class MlxModelRunner:
+@@ -2936,10 +3030,19 @@ class MlxModelRunner:
              if req_ids is not None:
                  self._restore_position_delta(req_ids[i])
              feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
@@ -347,7 +369,7 @@ index 2587e383bd..c119dcf2d9 100644
              logits = self._extract_logits(model_output)
              lazy_logits_list.append(logits[:, -1, :])
          return (
-@@ -3294,6 +3386,15 @@ class MlxModelRunner:
+@@ -3294,6 +3397,15 @@ class MlxModelRunner:
          logger.info(
              "MLX Qwen MTP head enabled: %s, %d drafts per step", draft_dir, self._dspark_drafts
          )
@@ -363,7 +385,7 @@ index 2587e383bd..c119dcf2d9 100644
  
      def _load_qwen4_mtp(self, draft_dir: str) -> None:
          """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
-@@ -3349,18 +3450,36 @@ class MlxModelRunner:
+@@ -3349,18 +3461,36 @@ class MlxModelRunner:
              "sliding_attention": cache[swa].get_kv(window),
          }
  
@@ -407,7 +429,7 @@ index 2587e383bd..c119dcf2d9 100644
  
      @staticmethod
      def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
-@@ -3609,6 +3728,10 @@ class MlxModelRunner:
+@@ -3609,6 +3739,10 @@ class MlxModelRunner:
                  self._dspark_policy.forget(req_id)
  
      def _lookup_close(self, req_id: str) -> LookupStream | None:
@@ -418,7 +440,7 @@ index 2587e383bd..c119dcf2d9 100644
          state = self._lookup_state.pop(req_id, None)
          if state is not None:
              logger.info("MLX lookup decode, request %s: %s", req_id, state.summary())
-@@ -3676,20 +3799,29 @@ class MlxModelRunner:
+@@ -3676,20 +3810,29 @@ class MlxModelRunner:
          self._lookup_set_offset(cache=cache, offset=offset)
  
      def _lookup_forward(
@@ -452,7 +474,7 @@ index 2587e383bd..c119dcf2d9 100644
          if not head and self._trunk_forward(input_ids, cache) is not None:
              return None
          with verify_rows():
-@@ -3720,12 +3852,11 @@ class MlxModelRunner:
+@@ -3720,12 +3863,11 @@ class MlxModelRunner:
          penalty = self._req_penalties.get(req_id)
          if penalty is not None:
              # _lookup_penalty_ok let this request in, so the rows carry a spec.
@@ -470,7 +492,7 @@ index 2587e383bd..c119dcf2d9 100644
              add, scale = draft_penalty_rows(
                  add=penalty[0],
                  scale=penalty[1],
-@@ -3800,29 +3931,39 @@ class MlxModelRunner:
+@@ -3800,29 +3942,39 @@ class MlxModelRunner:
          if not inputs:
              self._lookup_leave(rid)
              return None, None
@@ -495,9 +517,9 @@ index 2587e383bd..c119dcf2d9 100644
 -        if not drafts and len(inputs) == 1 and self._dspark is None:
 +        num_drafts = len(drafts) if lazy is None else lazy.shape[1]
 +        if not num_drafts and len(inputs) == 1 and self._dspark is None:
-+            return None, state
-+        if self._lookup_ordinary_step(rid, stream, num_drafts, inputs):
              return None, state
++        if self._lookup_ordinary_step(rid, stream, num_drafts, inputs):
++            return None, state
 +        if self._lookup_chain_on:
 +            self._lookup_feed.discard(rid)
          native_trim = (
@@ -517,7 +539,7 @@ index 2587e383bd..c119dcf2d9 100644
              # Recurrent layers cannot be shortened: keep the state this
              # forward starts from, to restart from it if a draft is wrong.
              state.mark = (
-@@ -3832,15 +3973,17 @@ class MlxModelRunner:
+@@ -3832,15 +3984,17 @@ class MlxModelRunner:
                      for layer_idx in self._snapshot_layer_indices
                  },
              )
@@ -538,7 +560,7 @@ index 2587e383bd..c119dcf2d9 100644
          base = len(inputs) - 1
          state.replay_row_ct += base
          lazy_rows = self._lookup_select(
-@@ -3856,34 +3999,94 @@ class MlxModelRunner:
+@@ -3856,34 +4010,94 @@ class MlxModelRunner:
                      state=state,
                      lazy_rows=lazy_rows,
                      drafts=tuple(drafts),
@@ -638,7 +660,7 @@ index 2587e383bd..c119dcf2d9 100644
              )
          if step.taps is not None:
              # The inputs and the kept drafts are final positions of the stream.
-@@ -4053,8 +4256,11 @@ class MlxModelRunner:
+@@ -4053,8 +4267,11 @@ class MlxModelRunner:
              lazy_logprobs=lazy_logprobs,
              logprob_spec=logprob_spec,
              edit_rows=edit_rows,
@@ -652,7 +674,7 @@ index 2587e383bd..c119dcf2d9 100644
          )
  
      def decode_batch_start_chained(
-@@ -4080,6 +4286,7 @@ class MlxModelRunner:
+@@ -4080,6 +4297,7 @@ class MlxModelRunner:
            before step N+1's bookkeeping.
          """
          caches = prev.caches
@@ -660,7 +682,7 @@ index 2587e383bd..c119dcf2d9 100644
  
          chain_seq = 0
          if self._has_snapshot_state and not self.disable_radix_cache:
-@@ -4123,6 +4330,8 @@ class MlxModelRunner:
+@@ -4123,6 +4341,8 @@ class MlxModelRunner:
              logprob_spec=prev.logprob_spec,
              edit_rows=prev.edit_rows,
              chain_seq=chain_seq,
@@ -669,7 +691,7 @@ index 2587e383bd..c119dcf2d9 100644
          )
  
      def decode_batch_finalize(
-@@ -4154,6 +4363,8 @@ class MlxModelRunner:
+@@ -4154,6 +4374,8 @@ class MlxModelRunner:
                  # An ordinary one-row step of a lookup request.
                  step.state.stream.append(next_tokens[0])
                  step.state.plain_forward_ct += 1
@@ -678,6 +700,392 @@ index 2587e383bd..c119dcf2d9 100644
  
          for i, rid in enumerate(pending.req_ids):
              self._req_token_ids[rid].append(next_tokens[i])
+diff --git a/python/sglang/srt/hardware_backend/mlx/moe/flint_expert_kernels.py b/python/sglang/srt/hardware_backend/mlx/moe/flint_expert_kernels.py
+new file mode 100644
+index 0000000000..54da199b8a
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/moe/flint_expert_kernels.py
+@@ -0,0 +1,380 @@
++"""Flint's routed and shared experts on a decode row in two kernels (patch 098).
++
++After patch 036's router kernel and mlx-lm's ``expert_routing``, a decode row of Flint's MoE block
++(``mlx_lm.models.flint.SparseMoeBlock``) still runs the three gathered expert matmuls and their
++SwiGLU, the shared expert's three matmuls and its SwiGLU, and 036's combine. Here:
++
++    experts_up    the gate and up rows of the routed experts and the shared expert, and their SwiGLU
++    experts_down  the down rows of all of them and 036's combine (float32 over the routed experts
++                  in order, rounded, then the shared expert added)
++
++Each dot product follows MLX 0.32's ``qmv_fast`` for the checkpoint's bits: 4 (flint-int4, 16 values
++a lane in blocks of 512, patch 090's ``mlx_load16`` / ``mlx_qdot16``) or 8 (flint-oQ8e, 8 values a
++lane in blocks of 256, a plain sum and ``scale * accum + sum * bias``), then one ``simd_sum``; the
++SwiGLU rounds where mlx-lm's compiled one does. ``patch_flint_expert_kernels`` runs every block both
++ways on random rows before it swaps the call and keeps the block's own call wherever the results
++differ, so the block is the 036 path bit for bit.
++
++One row, batch one, affine experts with the same bits throughout, in groups of 64 or 128
++(oQ8e's shared expert uses 128). Prefill and
++batched steps keep 036's block.
++"""
++
++from __future__ import annotations
++
++import logging
++
++import mlx.core as mx
++from mlx_lm.kernels import expert_routing
++
++try:  # mlx-lm with per-model packages (ml-explore/mlx-lm#2082)
++    from mlx_lm.models.flint.layers import SparseMoeBlock as FlintSparseMoeBlock
++    from mlx_lm.models.flint.model import FlintModel
++except ImportError:
++    from mlx_lm.models.flint import FlintModel
++    from mlx_lm.models.flint import SparseMoeBlock as FlintSparseMoeBlock
++
++from sglang.srt.hardware_backend.mlx.moe.fused_flint_block import router_logits
++
++logger = logging.getLogger(__name__)
++
++# Output rows a simdgroup; experts_up runs two simdgroups a threadgroup.
++_ROWS = 2
++_NSG = 2
++_CHECK_TRIALS = 3
++
++_HEADER = r"""
++// MLX 0.32's load_vector and qdot for 4 bits over a lane's 16 values (patch 090).
++template <typename T>
++inline float mlx_load16(const device T* x, thread float* xt) {
++  float sum = 0;
++  for (int i = 0; i < 16; i += 4) {
++    sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
++    xt[i] = x[i];
++    xt[i + 1] = x[i + 1] / 16.0f;
++    xt[i + 2] = x[i + 2] / 256.0f;
++    xt[i + 3] = x[i + 3] / 4096.0f;
++  }
++  return sum;
++}
++
++inline float mlx_qdot16(const device uint8_t* wb, thread const float* xt, float scale, float bias, float sum) {
++  const device uint16_t* ws = (const device uint16_t*)wb;
++  float accum = 0;
++  for (int i = 0; i < 4; i++) {
++    accum +=
++        (xt[4 * i] * (ws[i] & 0x000f) +
++         xt[4 * i + 1] * (ws[i] & 0x00f0) +
++         xt[4 * i + 2] * (ws[i] & 0x0f00) +
++         xt[4 * i + 3] * (ws[i] & 0xf000));
++  }
++  return scale * accum + sum * bias;
++}
++
++// MLX 0.32's load_vector and qdot for 8 bits over a lane's 8 values.
++template <typename T>
++inline float mlx_load8(const device T* x, thread float* xt) {
++  float sum = 0;
++  for (int i = 0; i < 8; i++) {
++    sum += x[i];
++    xt[i] = x[i];
++  }
++  return sum;
++}
++
++inline float mlx_qdot8(const device uint8_t* w, thread const float* xt, float scale, float bias, float sum) {
++  float accum = 0;
++  for (int i = 0; i < 8; i++) {
++    accum += xt[i] * w[i];
++  }
++  return scale * accum + sum * bias;
++}
++
++// MLX's Sigmoid op, as its compiled SwiGLU instantiates it on the model dtype.
++template <typename U>
++inline U mlx_sigmoid(U x) {
++  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
++  return (x < 0) ? y : 1 - y;
++}
++"""
++
++# Per bits: values a lane, block width, and the load and dot of qmv_fast.
++_BITS = {
++    4: dict(VPL="16", BLK="512", LOAD="mlx_load16", QDOT="mlx_qdot16"),
++    8: dict(VPL="8", BLK="256", LOAD="mlx_load8", QDOT="mlx_qdot8"),
++}
++
++_UP_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint sg = simdgroup_index_in_threadgroup;
++  constexpr int VPL = @VPL@;
++  constexpr int BLK = @BLK@;
++  constexpr size_t RB = size_t(K) * BITS / 8;   // bytes a weight row
++  constexpr int BPE = N / (NSG * ROWS);         // threadgroups a routed expert
++  const int b = int(threadgroup_position_in_grid.y);
++
++  const device uint8_t* w0;
++  const device uint8_t* w1;
++  const device T* s0;
++  const device T* b0;
++  const device T* s1;
++  const device T* b1;
++  size_t row;
++  int out;
++  int gs = GS;                                  // values a scale group
++  if (b < TOPK * BPE) {
++    const int slot = b / BPE;
++    const int local = (b % BPE) * (NSG * ROWS) + int(sg) * ROWS;
++    row = size_t(inds[slot]) * N + local;
++    out = slot * N + local;
++    w0 = (const device uint8_t*)g_w; s0 = g_s; b0 = g_b;
++    w1 = (const device uint8_t*)u_w; s1 = u_s; b1 = u_b;
++  } else {
++    const int local = (b - TOPK * BPE) * (NSG * ROWS) + int(sg) * ROWS;
++    row = size_t(local);
++    out = TOPK * N + local;
++    gs = GSS;
++    w0 = (const device uint8_t*)sg_w; s0 = sg_s; b0 = sg_b;
++    w1 = (const device uint8_t*)su_w; s1 = su_s; b1 = su_b;
++  }
++
++  const int KG = K / gs;                        // scale groups a row
++  float ag[ROWS] = {0.0f};
++  float au[ROWS] = {0.0f};
++  for (int k = 0; k < K; k += BLK) {
++    const int kk = k + int(lane) * VPL;
++    float xt[VPL];
++    const float sum = @LOAD@(x + kk, xt);
++    const int gi = kk / gs;
++    for (int r = 0; r < ROWS; ++r) {
++      const size_t rr = row + r;
++      ag[r] += @QDOT@(w0 + rr * RB + size_t(kk) * BITS / 8, xt, float(s0[rr * KG + gi]), float(b0[rr * KG + gi]), sum);
++      au[r] += @QDOT@(w1 + rr * RB + size_t(kk) * BITS / 8, xt, float(s1[rr * KG + gi]), float(b1[rr * KG + gi]), sum);
++    }
++  }
++  for (int r = 0; r < ROWS; ++r) {
++    const T g = static_cast<T>(simd_sum(ag[r]));
++    const T u = static_cast<T>(simd_sum(au[r]));
++    if (lane == 0) {
++      const T sig = mlx_sigmoid<T>(g);
++      const T silu = g * sig;
++      act[out + r] = silu * u;
++    }
++  }
++"""
++
++_DOWN_SOURCE = r"""
++  const uint lane = thread_index_in_simdgroup;
++  const uint slot = simdgroup_index_in_threadgroup;   // 0..TOPK-1 routed, TOPK shared
++  constexpr int VPL = @VPL@;
++  constexpr int BLK = @BLK@;
++  const int row0 = int(threadgroup_position_in_grid.y) * ROWS;
++  threadgroup T part[(TOPK + 1) * ROWS];
++
++  const bool routed = slot < TOPK;
++  const int width = routed ? N : NS;                  // the expert's intermediate width
++  const int gs = routed ? GS : GSS;
++  const int kg = width / gs;
++  const size_t rb = size_t(width) * BITS / 8;
++  const size_t row = routed ? size_t(inds[slot]) * H + row0 : size_t(row0);
++  const device uint8_t* w = (const device uint8_t*)(routed ? d_w : sd_w);
++  const device T* sc = routed ? d_s : sd_s;
++  const device T* bi = routed ? d_b : sd_b;
++  const device T* a = act + (routed ? size_t(slot) * N : size_t(TOPK) * N);
++
++  float acc[ROWS] = {0.0f};
++  for (int k = 0; k < width; k += BLK) {
++    const int kk = k + int(lane) * VPL;
++    float xt[VPL];
++    const float sum = @LOAD@(a + kk, xt);
++    const int gi = kk / gs;
++    for (int r = 0; r < ROWS; ++r) {
++      const size_t rr = row + r;
++      acc[r] += @QDOT@(w + rr * rb + size_t(kk) * BITS / 8, xt, float(sc[rr * kg + gi]), float(bi[rr * kg + gi]), sum);
++    }
++  }
++  for (int r = 0; r < ROWS; ++r) {
++    const T v = static_cast<T>(simd_sum(acc[r]));
++    if (lane == 0) part[slot * ROWS + r] = v;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  // Patch 036's combine: float32 products added in expert order, rounded, then the shared expert.
++  if (slot == 0 && int(lane) < ROWS) {
++    float tot = 0.0f;
++    for (int j = 0; j < TOPK; j++) {
++      float p = static_cast<float>(part[j * ROWS + lane]) * static_cast<float>(wts[j]);
++      tot = p + tot;
++    }
++    T r = static_cast<T>(tot);
++    y[row0 + lane] = static_cast<T>(static_cast<float>(r) + static_cast<float>(part[TOPK * ROWS + lane]));
++  }
++"""
++
++_kernel_cache: dict = {}
++
++
++def _kernels(bits: int):
++    if bits not in _kernel_cache:
++        def src(s):
++            for k, v in _BITS[bits].items():
++                s = s.replace(f"@{k}@", v)
++            return s
++
++        up = mx.fast.metal_kernel(
++            name=f"sglang_flint_experts_up_{bits}",
++            input_names=["x", "inds", "g_w", "g_s", "g_b", "u_w", "u_s", "u_b",
++                         "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b"],
++            output_names=["act"], header=_HEADER, source=src(_UP_SOURCE))
++        down = mx.fast.metal_kernel(
++            name=f"sglang_flint_experts_down_{bits}",
++            input_names=["act", "inds", "wts", "d_w", "d_s", "d_b", "sd_w", "sd_s", "sd_b"],
++            output_names=["y"], header=_HEADER, source=src(_DOWN_SOURCE))
++        _kernel_cache[bits] = (up, down)
++    return _kernel_cache[bits]
++
++
++def _quantized(p, shape, bits: int, group: int) -> bool:
++    out, inp = shape[:-1], shape[-1]
++    return (
++        "scales" in p and "biases" in p and "bias" not in p
++        and p.mode == "affine" and p.bits == bits and p.group_size == group
++        and p.weight.dtype == mx.uint32 and p.weight.shape == out + (inp * bits // 32,)
++        and p.scales.shape == out + (inp // group,) and p.biases.shape == p.scales.shape
++    )
++
++
++class _Launch:
++    """One block's launches, built once: the decode loop calls the same shapes every step."""
++
++    __slots__ = ("bits", "up", "down", "up_consts", "down_consts")
++
++
++def _build_launch(block, dtype, hidden: int):
++    sm, sh = block.switch_mlp, block.shared_expert
++    if "weight" not in sm.gate_proj or not hasattr(sm.gate_proj, "bits"):
++        return None
++    bits = sm.gate_proj.bits
++    if bits not in _BITS or dtype not in (mx.bfloat16, mx.float16):
++        return None
++    # Scale groups: the routed experts' and the shared expert's (oQ8e: 64 and 128). A lane's
++    # values must sit in one group, as in qmv_fast.
++    gs, gss = sm.gate_proj.group_size, getattr(sh.gate_proj, "group_size", 0)
++    vpl = int(_BITS[bits]["VPL"])
++    if gs not in (64, 128) or gss not in (64, 128) or gs % vpl or gss % vpl:
++        return None
++    e, n = sm.gate_proj.weight.shape[0], sm.gate_proj.weight.shape[1]
++    ns = sh.gate_proj.weight.shape[0]
++    blk = int(_BITS[bits]["BLK"])
++    top_k = block.top_k
++    if (
++        hidden % blk or n % blk or ns % blk or n % (_NSG * _ROWS) or ns % (_NSG * _ROWS) or hidden % _ROWS
++        or not all(_quantized(p, (e, n, hidden), bits, gs) for p in (sm.gate_proj, sm.up_proj))
++        or not _quantized(sm.down_proj, (e, hidden, n), bits, gs)
++        or not all(_quantized(p, (ns, hidden), bits, gss) for p in (sh.gate_proj, sh.up_proj))
++        or not _quantized(sh.down_proj, (hidden, ns), bits, gss)
++        or any(a.dtype != dtype for p in (sm.gate_proj, sm.up_proj, sm.down_proj, sh.gate_proj, sh.up_proj,
++                                           sh.down_proj) for a in (p.scales, p.biases))
++        or not 0 < top_k <= e
++        or (top_k + 1) * 32 > 1024
++    ):
++        return None
++    launch = _Launch()
++    launch.bits = bits
++    template = [("T", dtype), ("BITS", bits), ("GS", gs), ("GSS", gss), ("TOPK", top_k), ("ROWS", _ROWS)]
++    launch.up = dict(
++        template=template + [("K", hidden), ("N", n), ("NSG", _NSG)],
++        grid=(32, _NSG * (top_k * (n // (_NSG * _ROWS)) + ns // (_NSG * _ROWS)), 1),
++        threadgroup=(32, _NSG, 1),
++        output_shapes=[(top_k * n + ns,)],
++        output_dtypes=[dtype],
++    )
++    launch.down = dict(
++        template=template + [("H", hidden), ("N", n), ("NS", ns)],
++        grid=(32, (top_k + 1) * (hidden // _ROWS), 1),
++        threadgroup=(32, top_k + 1, 1),
++        output_shapes=[(1, 1, hidden)],
++        output_dtypes=[dtype],
++    )
++    q = lambda p: (p.weight, p.scales, p.biases)
++    launch.up_consts = (*q(sm.gate_proj), *q(sm.up_proj), *q(sh.gate_proj), *q(sh.up_proj))
++    launch.down_consts = (*q(sm.down_proj), *q(sh.down_proj))
++    return launch
++
++
++def _kernel_forward(block, launch, x: mx.array) -> mx.array:
++    if block.__dict__.get("_sglang_router_kernel", False):
++        logits = router_logits(weight=block.gate.weight, x=x)
++    else:
++        logits = block.gate(x.astype(mx.float32))
++    inds, weights = expert_routing(
++        logits, block._zero_bias, top_k=block.top_k, multiplier=1.0, score_eps=0.0, route_scale=1.0)
++    inds = inds.reshape(-1)
++    up, down = _kernels(launch.bits)
++    (act,) = up(inputs=[x, inds, *launch.up_consts], **launch.up)
++    (y,) = down(inputs=[act, inds, weights.reshape(-1), *launch.down_consts], **launch.down)
++    return y
++
++
++def _call(self, x: mx.array) -> mx.array:
++    launch = self.__dict__.get("_sglang_expert_launch")
++    if (
++        launch is not None and x.ndim == 3 and x.shape[:2] == (1, 1) and x.dtype == launch.up["output_dtypes"][0]
++        and not self.training and self.sharding_group is None
++    ):
++        return _kernel_forward(self, launch, x)
++    return self._sglang_expert_base_call(x)
++
++
++_swapped: dict = {}
++
++
++def _swap_class(base: type) -> type:
++    if base not in _swapped:
++        _swapped[base] = type(f"Kernel{base.__name__}", (base,),
++                              {"__call__": _call, "_sglang_expert_base_call": base.__call__})
++    return _swapped[base]
++
++
++def _exact(block, launch, hidden: int, dtype, seed: int) -> bool:
++    for key in mx.random.split(mx.random.key(seed), _CHECK_TRIALS):
++        x = (2 * mx.random.normal((1, 1, hidden), key=key)).astype(dtype)
++        got = _kernel_forward(block, launch, x)
++        want = block(x)
++        if got.shape != want.shape or got.dtype != want.dtype or not mx.array_equal(got, want).item():
++            return False
++    return True
++
++
++def patch_flint_expert_kernels(model) -> int:
++    """Swap every Flint MoE block's decode row for the two expert kernels (after patch 036 where it
++    is installed). Returns the number of blocks swapped: 0 for any other model; a block whose
++    kernel result is not its own call's bit for bit keeps its call. Idempotent."""
++    core = next((m for _, m in model.named_modules() if isinstance(m, FlintModel)), None)
++    if core is None or not mx.metal.is_available():
++        return 0
++    hidden = core.args.hidden_size
++    dtype = core.norm.weight.dtype
++    swapped = sum(type(layer.mlp) in _swapped.values() for layer in core.layers)
++    if swapped:
++        return swapped
++    for index, layer in enumerate(core.layers):
++        block = layer.mlp
++        if not isinstance(block, FlintSparseMoeBlock) or block.training or block.sharding_group is not None:
++            continue
++        launch = _build_launch(block, dtype, hidden)
++        if launch is None:
++            continue
++        try:
++            exact = _exact(block, launch, hidden, dtype, seed=2000 * (index + 1))
++        except Exception:
++            logger.warning("Flint expert kernels failed on block %d: its call kept", index, exc_info=True)
++            continue
++        if not exact:
++            logger.warning("Flint MoE block %d differs through the expert kernels: its call kept", index)
++            continue
++        object.__setattr__(block, "_sglang_expert_launch", launch)
++        block.__class__ = _swap_class(type(block))
++        swapped += 1
++    if swapped:
++        logger.info("Flint expert kernels: %d blocks", swapped)
++    return swapped
 diff --git a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py b/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
 index de64393221..967364d7b7 100644
 --- a/python/sglang/srt/hardware_backend/mlx/qwen4_draft_rollback.py
