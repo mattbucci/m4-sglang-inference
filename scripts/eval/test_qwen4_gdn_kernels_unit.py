@@ -17,7 +17,6 @@ qwen4_gdn_kernels.py). Random weights at Qwen4's head geometry (key and value he
   python scripts/eval/test_qwen4_gdn_kernels_unit.py   (sglang-101-qwen4 env)
 """
 import copy
-import importlib.util
 import sys
 from types import SimpleNamespace
 
@@ -29,9 +28,12 @@ import mlx.core as mx  # noqa: E402
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
-if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
-    raise SystemExit(0)
+import os  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qwen4_tiny_config import skip_without_qwen4  # noqa: E402
+
+skip_without_qwen4()
 
 from mlx_lm.models.cache import ArraysCache  # noqa: E402
 from mlx_lm.models.qwen4_exp.layers import GatedDeltaNet  # noqa: E402

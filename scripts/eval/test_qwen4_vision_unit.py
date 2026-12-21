@@ -64,11 +64,11 @@ check("rows = t*h*w per image", out["pixel_values"].shape[0] == int(grid.prod(ax
 check("image tokens = h*w/4 per image", ids.count(TOKEN) == int((grid[:, 1] * grid[:, 2] // 4).sum()))
 
 print("2. tower")
-import importlib.util  # noqa: E402
 
-if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
-    raise SystemExit(0)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qwen4_tiny_config import skip_without_qwen4  # noqa: E402
+
+skip_without_qwen4()
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs  # noqa: E402
 from mlx_lm.models.qwen4_exp.processor import Processor  # noqa: E402

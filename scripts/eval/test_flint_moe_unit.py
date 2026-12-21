@@ -30,6 +30,11 @@ import mlx.core as mx  # noqa: E402
 import mlx.nn as nn  # noqa: E402
 from mlx_lm.models import flint as fl  # noqa: E402
 
+if not hasattr(fl, "Attention"):
+    # The Qwen4 and Inkling envs carry an mlx-lm whose flint module is laid out differently.
+    print("SKIP: this env's mlx-lm flint has no Attention class (run in sglang-101)")
+    raise SystemExit(0)
+
 from sglang.srt.hardware_backend.mlx import model_runner  # noqa: E402
 from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (  # noqa: E402
     get_layer_window_sizes,

@@ -21,3 +21,26 @@ TEXT = {
 }
 CFG = {"model_type": "qwen4_moe", "text_config": TEXT, "image_token_id": 500, "video_token_id": 501,
        "vision_start_token_id": 502, "vision_end_token_id": 503, "tie_word_embeddings": False}
+
+
+def qwen4_gap():
+    """What this env's mlx-lm lacks for the Qwen4 unit tests, or None. The Inkling env
+    carries an older qwen4_exp: no sparse-attention path, no processor, no vision tower."""
+    import importlib.util
+
+    if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
+        return "no qwen4_exp"
+    from mlx_lm.models.qwen4_exp import layers
+
+    if (not hasattr(layers.Attention, "_sparse_attention")
+            or importlib.util.find_spec("mlx_lm.models.qwen4_exp.processor") is None):
+        return "an older qwen4_exp"
+    return None
+
+
+def skip_without_qwen4():
+    """Exit 0 with a SKIP line unless this env's mlx-lm is the Qwen4 build."""
+    gap = qwen4_gap()
+    if gap:
+        print(f"SKIP: this env's mlx-lm has {gap} (run in sglang-101-qwen4)")
+        raise SystemExit(0)

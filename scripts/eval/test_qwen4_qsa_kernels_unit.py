@@ -18,7 +18,6 @@ an indexer of 4 heads of 128 with a 2,048-token budget and blocks of 4), no down
   python scripts/eval/test_qwen4_qsa_kernels_unit.py   (sglang-101-qwen4 env)
 """
 import copy
-import importlib.util
 import math
 from types import SimpleNamespace
 
@@ -30,9 +29,13 @@ import mlx.core as mx  # noqa: E402
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
-if importlib.util.find_spec("mlx_lm.models.qwen4_exp") is None:
-    print("SKIP: this env's mlx-lm has no qwen4_exp (run in sglang-101-qwen4)")
-    raise SystemExit(0)
+import os  # noqa: E402
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qwen4_tiny_config import skip_without_qwen4  # noqa: E402
+
+skip_without_qwen4()
 
 from mlx_lm.models.cache import KVCache  # noqa: E402
 from mlx_lm.models.qwen4_exp.layers import Attention  # noqa: E402
