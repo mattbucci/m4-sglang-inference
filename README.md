@@ -10,9 +10,9 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 ## Results
 
-- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 92 tok/s
+- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 95 tok/s
   on a prompt mix with its MTP head (84 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
-  model: 118 tok/s on the mix with its MTP head (103 plain); codegen, vision, video STRONG.
+  model: 125 tok/s on the mix with its MTP head (103 plain); codegen, vision, video STRONG.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
   tokens, 45 tok/s decode at 130K ([docs/long-context.md](docs/long-context.md)).
 - **SWE-bench Lite**, 26 sealed instances: qwen36 patches 25 of 26 and resolves 12 in 96 min; the
@@ -34,13 +34,13 @@ draws them plus the cold receipts for deeper input; a hatched bar stops short of
 
 | Preset | Checkpoint (mlx-community) | Type | Wts | tok/s @1K / 8K / 32K | TTFT @32K | Context |
 |--------|---------------------------|------|:---:|:--------------------:|:---------:|:--------|
-| `qwen36` | `Qwen3.6-35B-A3B-4bit` + MTP head | MoE+DeltaNet+VL | 17 GB | 99.0 / 81.0 / 64.2 | 60 s | **256K validated** |
+| `qwen36` | `Qwen3.6-35B-A3B-4bit` + MTP head | MoE+DeltaNet+VL | 17 GB | 104.2 / 84.0 / 65.5 | 59 s | **256K validated** |
 | `coder-30b` | `Qwen3-Coder-30B-A3B-Instruct-4bit-DWQ` | MoE (3B active) | 16 GB | 88.6 / 57.7 / 33.0 | 98 s | 32K measured, 256K label |
 | `qwen3-moe` | `Qwen3-30B-A3B-4bit-DWQ` | MoE (3B active) | 16 GB | 89.1 / 58.6 / 33.1 | 96 s | 32K measured, 256K label |
 | `nemotron-30b` | `NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` | NemotronH (Mamba2+Attn+MoE) | 17 GB | 91.8 / 90.2 / 78.8‡ | 48 s | 32K measured |
 | `flint` | `flint-oQ8e` (`MODEL=RecursiveSI/flint-int4` for the fast 4-bit) | MoE 40B-A2.5B, SWA + sinks | 42 GB | 71.5 / 66.8 / 55.0 (int4: 109.6 / 98.9 / 74.9) | 54 s | 32K preset, 128K measured |
 | `inkling2` | `Inkling-2-Mini-4bit` + DSpark draft | looped MoE 26B-A3.4B, SWA | 17 GB | 51.3 / 56.0 / 42.6¶ | 84 s | 32K measured, 131K served |
-| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 89.7 / 75.2 / 70.1 | 53 s | 63 tok/s at 120K, 187K recall |
+| `qwen4` | `Qwen4-35B-A3B-4bit` + MTP head | MoE+DeltaNet+sparse attn+VL | 32 GB | 96.1 / 81.4 / 76.5 | 51 s | 63 tok/s at 120K, 187K recall |
 | `gemma4` | `gemma-4-26b-a4b-it-4bit` + draft | MoE 26B-A4B, SWA + VL | 14 GB | 74.7 / 62.2 / 49.0 | 63 s | 32K preset |
 | `qwen35-9b-8bit` | `Qwen3.5-9B-MLX-8bit` | DeltaNet hybrid+VL | 10 GB | 27.4 / 26.1 / 23.4 | 96 s | 32K measured |
 | `devstral` | `Devstral-Small-2-24B-Instruct-2512-4bit` | Dense+VL (Mistral3) | 14 GB | 16.5 / 15.3 / 12.1 | 277 s | 32K measured |
