@@ -23,3 +23,8 @@ is the next step on #72.
 ## What this decides
 
 `SGLANG_MLX_MTP_PICK_ROWS=65536` in the `qwen36` preset, as in `qwen4`.
+
+Gates on the preset with that default (`gates.sh`, `gates.out`, `gate-*.out`): validator 3/3, thinking
+VERIFIED, vision, video, codegen, default sampling and sessions STRONG, no tracebacks. (The vision and
+video lines of `gates.out` were filled in from their `gate-*.out` files: the script's first grep picked a
+note line instead of the verdict.)

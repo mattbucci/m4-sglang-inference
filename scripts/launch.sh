@@ -404,6 +404,10 @@ apply_preset() {
                 export SGLANG_MLX_DSPARK_ADAPTIVE="${SGLANG_MLX_DSPARK_ADAPTIVE:-1}"
                 export SGLANG_MLX_LOOKUP_CHAIN="${SGLANG_MLX_LOOKUP_CHAIN:-1}"
                 export SGLANG_MLX_LAZY_DRAFTS="${SGLANG_MLX_LAZY_DRAFTS:-1}"
+                # Change 101: drafts are picked among token ids below 65,536, the added tokens and
+                # the ids the request has used. Replayed omp turns +3.7 %, the prompt mix's greedy
+                # code +5.7 % (benchmarks/perf/2026-12-21/qwen36-draft-pick/). 0 picks over every row.
+                export SGLANG_MLX_MTP_PICK_ROWS="${SGLANG_MLX_MTP_PICK_ROWS:-65536}"
             fi
             CTX=32768; MAX_RUNNING=8; CHUNKED=4096
             REASONING="--reasoning-parser qwen3"
