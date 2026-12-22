@@ -10,7 +10,7 @@ priority (`P1`–`P3`); experiment specs are in [experiments/](experiments/READM
 
 ## Results
 
-- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, one request at a time, 95 tok/s
+- **`qwen4`** (Qwen4-35B-A3B) is the production model: images, 4 batched slots, 95 tok/s
   on a prompt mix with its MTP head (84 plain). **`qwen36`** (Qwen3.6-35B-A3B+VL) is the agentic and vision
   model: 125 tok/s on the mix with its MTP head (103 plain); codegen, vision, video STRONG.
 - **256K single-user context validated**: 6/6 multi-needle recall at every rung to 245K realized
@@ -144,7 +144,7 @@ Checkpoint audits and in-house builds: [docs/quality.md](docs/quality.md).
 | `gemma4-31b` [OK] | Gemma 4 31B dense+VL (`gemma-4-31b-it-mxfp4`) | 32K context, radix cache on; cold read about 85 tok/s, a follow-up turn on a cached 17K prefix in 5 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG |
 | `gemma4` [OK] | Gemma 4 26B-A4B MoE+VL (`gemma-4-26b-a4b-it-4bit`) | 32K context, radix cache on; a 32K cold read in 69 s, its radix hit in 2 s; validator 3/3, thinking VERIFIED, vision and codegen STRONG, depth recall 6/6 at 32K |
 | `inkling2` [OK] | Inkling-2-Mini 26B-A3.4B looped MoE | own env (`setup_inkling_env.sh`, mlx-lm PR 2086); native cache mode (045): four slots, one decode forward (056-058), follow-up prefix cache (048, 063), images (085); validator 3/3, thinking VERIFIED, codegen and defaults 8/8; DSpark draft on (046-047) |
-| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), one slot, images, MTP draft (081); every gate passes |
+| `qwen4` [OK] | Qwen4-35B-A3B MoE+DeltaNet+sparse attention | own env (`setup_qwen4_env.sh`, mlx-lm PR 2141); production; native cache mode + prefix cache (077), 4 slots, images, MTP draft (081); every gate passes |
 | `coder-next` | Qwen3-Coder-Next-80B | infeasible on 64 GB |
 | `smol-docling` | 256M VLM | smoke test only |
 

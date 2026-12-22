@@ -664,6 +664,16 @@ apply_preset() {
             # the omp lane it repeats tool calls more, not less (the presence penalty counts one
             # reply's tokens, the loops run across turns; evals/swebench/runs/qwen4-nothink-*).
             CTX=32768; MAX_RUNNING=1; CHUNKED=2048
+            # Four slots at the preset's context: requests decoding in the same step share one
+            # forward on merged native caches (patch 058's path; mlx-lm's Qwen4 reads each row's
+            # own positions and block keys). 1 / 2 / 4 streams: 90 / 109 / 149 tok/s in total
+            # against 91 / 87 / 89 with a forward a request; a request alone decodes and drafts
+            # as before (benchmarks/perf/2026-12-22/qwen4-batch/). Prefill is one request at a
+            # time. A longer context (the 256K recipe) and the loop adapter keep one slot.
+            if [[ -z "${QWEN4_LOOP:-}" && "${ENV_CTX:-0}" -le 65600 ]]; then
+                MAX_RUNNING=4
+                export SGLANG_MLX_INKLING_BATCH="${SGLANG_MLX_INKLING_BATCH:-1}"
+            fi
             # <think>, </think>, <tool_call> and </tool_call> are special tokens in
             # this tokenizer; patch 078 keeps them in the decoded text for the parsers.
             REASONING="--reasoning-parser qwen3"

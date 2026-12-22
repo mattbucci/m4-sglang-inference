@@ -121,7 +121,7 @@ MODELS = {
     "qwen4": _model("Qwen4-35B-A3B 4-bit · production (MoE + DeltaNet + sparse attention)", "moe", "4bit", "crimson", r"$\bigstar$",
                     baseline="qwen4", cold=["perf/2026-12-21/qwen4-draft-pick/qwen4-deep64-a.json",
                                             "perf/2026-12-21/qwen4-draft-pick/qwen4-deep64-b.json"],
-                    streams=["perf/2026-12-05/qwen4-streams/qwen4.streams-p1.json"]),
+                    streams=["perf/2026-12-22/qwen4-batch/preset.json"]),
     "qwen35-9b-8bit": _model("Qwen3.5-9B 8-bit (DeltaNet)", "dense", "8bit", "pink", "h",
                              baseline="qwen35-9b-8bit", results="qwen35-9b-8bit"),
     "devstral": _model("Devstral-24B 4-bit (Dense)", "dense", "4bit", "yellow", "X",
