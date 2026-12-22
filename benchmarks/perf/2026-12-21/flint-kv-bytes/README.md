@@ -39,9 +39,35 @@ bf16 values and one rescale a group of 8 against MLX's kernel, median ms:
 It is ahead on every allocation at 65K and 131K, and on 3 of 5 at 32K. int8 values as well are slower than
 int8 keys alone at every depth.
 
+## Fidelity on Flint's real cache (`fidelity.py`, `fidelity.txt`)
+
+RecursiveSI/flint-int4, repo source as text: 512 teacher-forced tokens over a prefilled cache whose
+full-attention prompt rows are rounded. KL in nats against the unrounded float32 cache, top-1 agreement in
+brackets:
+
+| arm | 16K, text 1 | 16K, text 2 | 64K, text 1 | 64K, text 2 | 120K, text 1 | mean NLL change |
+|---|--:|--:|--:|--:|--:|--:|
+| bf16 | 0.101 (92 %) | 0.808 (75 %) | 0.096 (93 %) | 0.346 (86 %) | 0.023 (98 %) | -0.004 |
+| grid | 0.078 (94 %) | 0.420 (77 %) | 0.072 (95 %) | 0.269 (89 %) | 0.000 (100 %) | -0.003 |
+| k8chan | 0.070 (95 %) | 0.509 (80 %) | 0.056 (96 %) | 0.209 (90 %) | 0.015 (99 %) | +0.010 |
+| k8first | 0.099 (94 %) | 0.551 (76 %) | 0.067 (94 %) | 0.354 (89 %) | 0.009 (98 %) | -0.000 |
+| k8row | 0.076 (95 %) | 0.434 (81 %) | 0.061 (95 %) | 0.127 (91 %) | 0.006 (99 %) | +0.002 |
+| kv8g64 | 0.103 (94 %) | 0.584 (78 %) | 0.071 (94 %) | 0.305 (88 %) | 0.014 (98 %) | +0.007 |
+| k4g64 | 0.327 (89 %) | 1.402 (66 %) | 0.177 (91 %) | 0.652 (82 %) | 0.044 (96 %) | -0.004 |
+
+bf16 (the cache as served) and grid (768-token prefill chunks) are the rounding noise the model already has.
+The grid control reads exactly 0 at 120K, where both chunk sizes divide the prompt; at the other depths its
+last chunk is 256 tokens. So at 120K only bf16 is a control.
+
+Every 8-bit arm is at or near bf16's own distance, on both sides of it, and 4-bit keys are 2 to 4 times
+further out, so the test can see damage. `k8first` is the one a server can run (its scales are fixed after
+1,024 tokens; up to 0.5 % of the later keys of the worst layer clip): KL level with bf16 or under it in four
+cells and 2 % over in one. This is five cells of 512 tokens, enough to build on and not a quality gate.
+
+The int4 checkpoint's `config.json` asks for an 8-bit cache itself (`kv_key_bits: 8`, `kv_value_bits: 8`,
+`kv_group_size: 64`); mlx-lm reads none of these fields.
+
 ## What it would take
 
-About 2.7 ms of a 26.2 ms step at 128K, 10 %, if it holds when served. Open, in order:
-1. Fidelity: 8-bit keys with one scale a channel on Flint's real cache (score error, then teacher-forced KL).
-   Scales have to be fixed before the later keys exist.
-2. Only then a cache that holds int8 keys beside or in place of the bf16 ones, and learned sinks in the kernel.
+About 2.7 ms of a 26.2 ms step at 128K, 10 %, if it holds when served: a cache that holds int8 keys beside or
+in place of the bf16 ones, the learned sinks in the kernel, then a served A/B and the preset's gates.
