@@ -76,3 +76,37 @@ and settle nothing. One fixed draft does not become the default: short code lose
 The adaptive policy with a floor of one draft replays level with one fixed draft on the turns (96.4,
 94.5, 96.1 and 93.8 tok/s against 96.3, 94.4, 96.3 and 93.8) and can still use two on code. `floor.sh`
 serves it (`SGLANG_MLX_QWEN36_DRAFT_POLICY={"probe_every":1}`) on the turns, the mix and `decode_ab` to 30K.
+
+Served, mirrored ship1, floora, floorb, ship2 (`floor.out`, `floor-compare-*.md`); no tracebacks, display
+asleep, no undrafted forwards in the floor arms. Median tok/s on the turns:
+
+| | shipped policy | at least one draft | change |
+|---|--:|--:|--:|
+| turns, greedy, thinking on (26) | 96.4, 96.4 | 99.0, 99.3 | +2.9 % |
+| turns, greedy, thinking off (26) | 99.8, 100.0 | 99.0, 99.1 | -0.9 % |
+| turns, sampled, thinking on (52) | 90.6, 91.9 | 93.9, 93.8 | +2.8 % |
+| turns, sampled, thinking off (52) | 95.2, 94.2 | 97.1, 95.8 | +1.8 % |
+| mix, greedy prose | 120.1, 120.2 | 120.1, 120.0 | 0 |
+| mix, greedy code | 142.8, 142.7 | 143.1, 142.6 | 0 |
+| mix, sampled prose | 110.5, 107.2 | 107.3, 109.2 | -0.6 % |
+| mix, sampled code | 128.0, 130.0 | 134.6, 131.9 | +3.3 % |
+| decode_ab, 479 tokens | 134.5, 133.5 | 136.8, 137.3 | +2.3 % |
+| decode_ab, 7,583 tokens | 123.1, 123.3 | 123.7, 123.4 | +0.3 % |
+| decode_ab, 27,823 tokens | 83.8, 83.8 | 91.9, 91.8 | other text |
+
+## 5. The same turns with the same text (`same_text.py`, `floor-same-text.txt`)
+
+qwen36's greedy text depends on which rows are decoded together, so a policy that drafts at other steps
+writes other text, and easier text decodes faster. The 27,823-token point compares two different texts:
+its +9.6 % says nothing about the policy. On the greedy turns whose text is one in all four arms:
+
+| | turns | speed over the turns | median turn | worst | best |
+|---|--:|--:|--:|--:|--:|
+| at least one draft, thinking on | 12 | +1.0 % | +0.6 % | -4.9 % | +10.1 % |
+| at least one draft, thinking off | 15 | -0.4 % | -0.3 % | -6.4 % | +13.1 % |
+| one draft every step (section 3), thinking on | 12 | +1.2 % | +0.1 % | -4.2 % | +11.2 % |
+| one draft every step (section 3), thinking off | 15 | -0.2 % | +0.5 % | -6.3 % | +14.0 % |
+
+So most of the greedy medians' gain on turns, here and in section 3, is text. The floor holds the
+short prompts that one fixed draft loses, but its gain on turns is not shown to be over 1 %.
+The turns here are 10K to 21K tokens; `deep.sh` runs 42 deeper ones to decide.

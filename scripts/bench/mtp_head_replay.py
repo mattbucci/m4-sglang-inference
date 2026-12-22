@@ -41,7 +41,7 @@ LOOKUP = re.compile(r"MLX lookup decode, request (\w+): (\d+) tokens from (\d+) 
                     r"(\d+) ordinary forwards, (\d+) of (\d+) drafted tokens kept")
 
 
-def turns_of(runs, per_session, max_chars):
+def turns_of(runs, per_session, max_chars, min_chars=0):
     """[(label, messages)]: per session, the cuts before `per_session` evenly spaced assistant turns."""
     out = []
     for run in runs:
@@ -57,7 +57,7 @@ def turns_of(runs, per_session, max_chars):
                                                       else [{"type": "text", "text": task["content"]}])
             head = [task] + pcb.flatten([{"assistant": None, "after": turns[0]["after"][1:]}])
             fits = [k for k in range(2, len(turns))
-                    if sum(len(json.dumps(m)) for m in head + pcb.flatten(turns[1:k])) <= max_chars]
+                    if min_chars <= sum(len(json.dumps(m)) for m in head + pcb.flatten(turns[1:k])) <= max_chars]
             if not fits:
                 continue
             picks = sorted({fits[int(len(fits) * (i + 1) / (per_session + 1))] for i in range(per_session)})
@@ -158,6 +158,7 @@ def main():
     ap.add_argument("--runs", nargs="+", default=[])
     ap.add_argument("--thinking", choices=("off", "on"), default="off")
     ap.add_argument("--per-session", type=int, default=2)
+    ap.add_argument("--min-chars", type=int, default=0, help="only prompts at least this long (deep turns)")
     ap.add_argument("--max-chars", type=int, default=60000, help="prompt size cap, in characters of message JSON")
     ap.add_argument("--max-tokens", type=int, default=192)
     ap.add_argument("--limit", type=int, default=0, help="at most this many turns (0: all)")
@@ -176,7 +177,7 @@ def main():
     if a.compare:
         compare(a.compare)
         return
-    turns = turns_of(a.runs, a.per_session, a.max_chars)
+    turns = turns_of(a.runs, a.per_session, a.max_chars, a.min_chars)
     if a.limit:
         turns = turns[:a.limit]
     if a.dry_run:
