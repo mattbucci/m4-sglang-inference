@@ -1,0 +1,34 @@
+queued 12-21 21:23
+--- ship1 21:23 display asleep: yes; input idle 17770 s; GPU busy 0 %
+  deep-ship1-on: rc=0 deep-ship1-on: 1.31 tokens a forward over 41 requests
+  deep-ship1-off: rc=0 deep-ship1-off: 1.25 tokens a forward over 41 requests
+  tracebacks: 0; end display asleep: yes; input idle 18908 s; GPU busy 0 %
+--- floora 21:42 display asleep: yes; input idle 18928 s; GPU busy 0 %
+  deep-floora-on: rc=0 deep-floora-on: 1.77 tokens a forward over 41 requests
+  deep-floora-off: rc=0 deep-floora-off: 1.73 tokens a forward over 41 requests
+  tracebacks: 0; end display asleep: yes; input idle 20061 s; GPU busy 0 %
+--- floorb 22:02 display asleep: yes; input idle 20086 s; GPU busy 0 %
+  deep-floorb-on: rc=0 deep-floorb-on: 1.77 tokens a forward over 41 requests
+  deep-floorb-off: rc=0 deep-floorb-off: 1.73 tokens a forward over 41 requests
+  tracebacks: 0; end display asleep: yes; input idle 21219 s; GPU busy 0 %
+--- ship2 22:21 display asleep: yes; input idle 21244 s; GPU busy 0 %
+  deep-ship2-on: rc=0 deep-ship2-on: 1.31 tokens a forward over 41 requests
+  deep-ship2-off: rc=0 deep-ship2-off: 1.25 tokens a forward over 41 requests
+  tracebacks: 0; end display asleep: yes; input idle 22381 s; GPU busy 0 %
+on
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| deep-ship1-on | 41 | 1.31 | 60 % | 77.9 % | 87.0 | 94.3 | 41 of 41 |
+| deep-floora-on | 41 | 1.77 | 0 % | 77.1 % | 90.8 | 94.7 | 18 of 41 |
+| deep-floorb-on | 41 | 1.77 | 0 % | 77.1 % | 90.8 | 94.8 | 18 of 41 |
+| deep-ship2-on | 41 | 1.31 | 60 % | 77.9 % | 87.0 | 94.2 | 41 of 41 |
+off
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| deep-ship1-off | 41 | 1.25 | 68 % | 78.1 % | 88.9 | 114.5 | 41 of 41 |
+| deep-floora-off | 41 | 1.73 | 0 % | 73.7 % | 88.4 | 110.9 | 25 of 41 |
+| deep-floorb-off | 41 | 1.73 | 0 % | 73.7 % | 88.2 | 110.5 | 25 of 41 |
+| deep-ship2-off | 41 | 1.25 | 68 % | 78.1 % | 89.3 | 114.7 | 41 of 41 |
+on: 17 of 41 turns with one text; per turn median +0.3 %, worst -9.2 %, best +6.4 %; decode time summed 27.2 -> 27.0 s (+0.6 % speed)
+off: 20 of 41 turns with one text; per turn median +0.5 %, worst -8.2 %, best +19.5 %; decode time summed 20.8 -> 20.6 s (+1.2 % speed)
+Q36-DEEP-DONE 12-21 22:40

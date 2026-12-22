@@ -109,4 +109,22 @@ its +9.6 % says nothing about the policy. On the greedy turns whose text is one 
 
 So most of the greedy medians' gain on turns, here and in section 3, is text. The floor holds the
 short prompts that one fixed draft loses, but its gain on turns is not shown to be over 1 %.
-The turns here are 10K to 21K tokens; `deep.sh` runs 42 deeper ones to decide.
+The turns here are 10K to 21K tokens; section 6 runs deeper ones.
+
+## 6. Deeper turns, and the decision (`deep.sh`, `deep.out`, `deep-compare-*.md`, `deep-same-text.txt`)
+
+41 deeper turns of the same sessions (a 42nd is past the 32K context and is refused), greedy, mirrored
+ship1, floora, floorb, ship2; no tracebacks, display asleep, GPU 0 % busy before every arm. Turns whose
+text is one in all four arms:
+
+| | turns | speed over the turns | median turn | worst | best |
+|---|--:|--:|--:|--:|--:|
+| at least one draft, thinking on | 17 of 41 | +0.6 % | +0.3 % | -9.2 % | +6.4 % |
+| at least one draft, thinking off | 20 of 41 | +1.2 % | +0.5 % | -8.2 % | +19.5 % |
+
+Over all 41 turns the medians are 87.0, 87.0 against 90.8, 90.8 tok/s with thinking on and 88.9, 89.3
+against 88.4, 88.2 off: other text, as in section 5.
+
+The gain is about the 1 % noise floor at both depths, so the shipped policy stays: adaptive, up to two
+drafts, no minimum. `SGLANG_MLX_QWEN36_DRAFT_POLICY` stays available for later arms. Sampled turns were
+not run at depth: their texts differ in every arm.
