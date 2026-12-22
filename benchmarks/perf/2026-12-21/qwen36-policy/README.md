@@ -51,3 +51,28 @@ So the replay gives the sign, not the size: 0.2 to 3.5 %, against an A/B noise f
 Short prompts favour two drafts (section 1), so `ab.sh` serves both on the turns and the six-prompt mix,
 and its result decides. (Its header comment and commit b7a2564 quote the lead as 2.4 to 3.6 %; the
 figures here are the right ones.)
+
+## 3. One draft every step, served (`ab.sh`, `ab.out`, `compare-*.md`)
+
+Mirrored arms ship1, fix1a, fix1b, ship2; no tracebacks, display asleep throughout. Median tok/s on the
+turns, the six-prompt mix below:
+
+| | shipped policy | one draft every step | change |
+|---|--:|--:|--:|
+| turns, greedy, thinking on (26) | 96.8, 96.2 | 99.4, 99.5 | +3.1 % |
+| turns, greedy, thinking off (26) | 100.1, 99.5 | 99.8, 99.8 | 0 |
+| turns, sampled, thinking on (52) | 91.8, 90.9 | 93.6, 93.5 | +2.4 % |
+| turns, sampled, thinking off (52) | 95.3, 94.9 | 96.9, 96.5 | +1.7 % |
+| mix, greedy prose | 119.5, 120.0 | 117.1, 117.2 | -2.2 % |
+| mix, greedy code | 143.3, 143.2 | 126.8, 126.8 | -11.5 % |
+| mix, sampled prose | 106.6, 107.1 | 108.3, 108.9 | +1.6 % |
+| mix, sampled code | 131.0, 133.4 | 122.6, 122.7 | -7.2 % |
+
+Pooled greedy turns gain 1.1 and 1.4 %. Pooled sampled turns move by up to 5 % between repeats of one arm
+and settle nothing. One fixed draft does not become the default: short code loses more than turns gain.
+
+## 4. At least one draft (`sim_floor.py`, `sim-floor.txt`, `floor.sh`)
+
+The adaptive policy with a floor of one draft replays level with one fixed draft on the turns (96.4,
+94.5, 96.1 and 93.8 tok/s against 96.3, 94.4, 96.3 and 93.8) and can still use two on code. `floor.sh`
+serves it (`SGLANG_MLX_QWEN36_DRAFT_POLICY={"probe_every":1}`) on the turns, the mix and `decode_ab` to 30K.

@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 6225b60640..4f3b4fb1f7 100644
+index 6225b60640..6af478d368 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1391,9 +1391,61 @@ class Envs:
+@@ -1391,9 +1391,63 @@ class Envs:
      # One-launch router logits and expert combine for Flint's MoE block
      # (moe/fused_flint_block.py), bit-equal to the stock ops.
      SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
@@ -46,6 +46,8 @@ index 6225b60640..4f3b4fb1f7 100644
 +    # Qwen4's draft-policy fields as JSON ({"optimism": 16, "backoff": 10, "burst": true})
 +    # over dspark_policy.QWEN4_POLICY: a measurement knob.
 +    SGLANG_MLX_QWEN4_DRAFT_POLICY = EnvStr(None)
++    # The same for Qwen3.6's MoE head ({"probe_every": 1}: at least one draft a step).
++    SGLANG_MLX_QWEN36_DRAFT_POLICY = EnvStr(None)
 +    # An MTP head's drafts stay on the GPU: it runs them while the host builds the
 +    # verify forward, and they are read back with that forward's picks.
 +    SGLANG_MLX_LAZY_DRAFTS = EnvBool(False)
@@ -53,7 +55,7 @@ index 6225b60640..4f3b4fb1f7 100644
 +    # whole prompt. Past the bound the head rebuilds its cache from the newest half.
 +    SGLANG_MLX_MTP_HISTORY_ROWS = EnvInt(0)
 +    # LM-head rows an MTP head picks its drafts among: the first this many and the
-+    # vocabulary's tail (the added tokens); 0 picks over every row. Qwen4's head only.
++    # vocabulary's tail (the added tokens); 0 picks over every row.
 +    SGLANG_MLX_MTP_PICK_ROWS = EnvInt(0)
 +    # With lazy drafts: the head's probability of each draft is read before the verify
 +    # forward is built, and the forward carries the leading drafts at or above it (0: off).
@@ -65,7 +67,7 @@ index 6225b60640..4f3b4fb1f7 100644
      # the GPU runs the front of a step while the host builds the rest.
      SGLANG_MLX_DECODE_SUBMIT_PARTS = EnvInt(1)
 diff --git a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
-index 5c0ac89d82..028d0d301c 100644
+index 5c0ac89d82..1678a4367e 100644
 --- a/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 +++ b/python/sglang/srt/hardware_backend/mlx/dspark_policy.py
 @@ -21,6 +21,7 @@ the same at every ``k``, and sampled decoding keeps its distribution.
@@ -216,16 +218,17 @@ index 5c0ac89d82..028d0d301c 100644
          for i in range(self.max_drafts):
              state.trials[i] *= self.decay
              state.accepts[i] *= self.decay
-@@ -257,9 +346,27 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
+@@ -257,9 +346,28 @@ def gemma4_moe_policy(max_drafts: int) -> DraftPolicy:
      )
  
  
 +def qwen36_moe_policy(max_drafts: int) -> DraftPolicy:
-+    return DraftPolicy(
-+        max_drafts=max_drafts,
-+        cost=CostTable(QWEN36_MOE_STEP_MS, 0.0),
-+        prior=conditional_rates(QWEN36_MOE_RUN_RATES),
-+    )
++    from sglang.srt.environ import envs
++
++    fields = {"prior": conditional_rates(QWEN36_MOE_RUN_RATES)}
++    fields.update(json.loads(envs.SGLANG_MLX_QWEN36_DRAFT_POLICY.get() or "{}"))
++    fields["prior"] = tuple(fields["prior"])
++    return DraftPolicy(max_drafts=max_drafts, cost=CostTable(QWEN36_MOE_STEP_MS, 0.0), **fields)
 +
 +
  def qwen4_policy(max_drafts: int) -> DraftPolicy:

@@ -388,6 +388,28 @@ class Explore(unittest.TestCase):
         finally:
             del os.environ["SGLANG_MLX_QWEN4_DRAFT_POLICY"]
 
+    def test_qwen36_floor(self):
+        """probe_every 1 never drops below one draft, whatever is rejected; room still caps it."""
+        from sglang.srt.hardware_backend.mlx.dspark_policy import qwen36_moe_policy
+
+        def counts(p):
+            out = []
+            for _ in range(60):
+                out.append(p.choose("r", 7583, 1, 2))
+                if out[-1]:
+                    p.observe("r", out[-1], 0)
+            return out
+
+        self.assertIn(0, counts(qwen36_moe_policy(2)))
+        os.environ["SGLANG_MLX_QWEN36_DRAFT_POLICY"] = '{"probe_every": 1}'
+        try:
+            p = qwen36_moe_policy(2)
+        finally:
+            del os.environ["SGLANG_MLX_QWEN36_DRAFT_POLICY"]
+        self.assertGreaterEqual(min(counts(p)), 1)
+        self.assertFalse(p.may_chain("r", 7583, 1, 2))
+        self.assertEqual(p.choose("r", 7583, 1, 0), 0)
+
 
 class RunnerPropose(unittest.TestCase):
     """_dspark_propose asks the policy for the count, capped by the room left

@@ -1,0 +1,58 @@
+queued 12-21 16:24
+--- ship1 16:32 display asleep: yes; input idle 331 s; GPU busy 0 %
+  ab-ship1-on: rc=0 ab-ship1-on: 1.50 tokens a forward over 26 requests
+  ab-ship1-off: rc=0 ab-ship1-off: 1.40 tokens a forward over 26 requests
+  ab-ship1-sampled-on: rc=0 ab-ship1-sampled-on: 1.32 tokens a forward over 52 requests
+  ab-ship1-sampled-off: rc=0 ab-ship1-sampled-off: 1.28 tokens a forward over 52 requests
+  mix: rc=0 greedy prose 119.51|greedy code 143.3|defaults prose 106.61|defaults code 131.04|
+  tracebacks: 0; end display asleep: yes; input idle 2036 s; GPU busy 0 %
+--- fix1a 17:01 display asleep: yes; input idle 2059 s; GPU busy 0 %
+  ab-fix1a-on: rc=0 ab-fix1a-on: 1.77 tokens a forward over 26 requests
+  ab-fix1a-off: rc=0 ab-fix1a-off: 1.75 tokens a forward over 26 requests
+  ab-fix1a-sampled-on: rc=0 ab-fix1a-sampled-on: 1.73 tokens a forward over 52 requests
+  ab-fix1a-sampled-off: rc=0 ab-fix1a-sampled-off: 1.74 tokens a forward over 52 requests
+  mix: rc=0 greedy prose 117.06|greedy code 126.76|defaults prose 108.28|defaults code 122.62|
+  tracebacks: 0; end display asleep: yes; input idle 3739 s; GPU busy 0 %
+--- fix1b 17:30 display asleep: yes; input idle 3762 s; GPU busy 0 %
+  ab-fix1b-on: rc=0 ab-fix1b-on: 1.77 tokens a forward over 26 requests
+  ab-fix1b-off: rc=0 ab-fix1b-off: 1.75 tokens a forward over 26 requests
+  ab-fix1b-sampled-on: rc=0 ab-fix1b-sampled-on: 1.73 tokens a forward over 52 requests
+  ab-fix1b-sampled-off: rc=0 ab-fix1b-sampled-off: 1.71 tokens a forward over 52 requests
+  mix: rc=0 greedy prose 117.16|greedy code 126.77|defaults prose 108.88|defaults code 122.68|
+  tracebacks: 0; end display asleep: yes; input idle 5456 s; GPU busy 0 %
+--- ship2 17:58 display asleep: yes; input idle 5480 s; GPU busy 0 %
+  ab-ship2-on: rc=0 ab-ship2-on: 1.50 tokens a forward over 26 requests
+  ab-ship2-off: rc=0 ab-ship2-off: 1.40 tokens a forward over 26 requests
+  ab-ship2-sampled-on: rc=0 ab-ship2-sampled-on: 1.34 tokens a forward over 52 requests
+  ab-ship2-sampled-off: rc=0 ab-ship2-sampled-off: 1.31 tokens a forward over 52 requests
+  mix: rc=0 greedy prose 119.98|greedy code 143.24|defaults prose 107.06|defaults code 133.44|
+  tracebacks: 0; end display asleep: yes; input idle 7191 s; GPU busy 0 %
+on
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ab-ship1-on | 26 | 1.50 | 40 % | 78.9 % | 96.8 | 103.1 | 26 of 26 |
+| ab-fix1a-on | 26 | 1.77 | 0 % | 77.5 % | 99.4 | 104.2 | 13 of 26 |
+| ab-fix1b-on | 26 | 1.77 | 0 % | 77.5 % | 99.5 | 104.1 | 13 of 26 |
+| ab-ship2-on | 26 | 1.50 | 40 % | 78.9 % | 96.2 | 103.0 | 26 of 26 |
+off
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ab-ship1-off | 26 | 1.40 | 53 % | 79.1 % | 100.1 | 107.5 | 26 of 26 |
+| ab-fix1a-off | 26 | 1.75 | 0 % | 76.1 % | 99.8 | 108.9 | 16 of 26 |
+| ab-fix1b-off | 26 | 1.75 | 0 % | 76.1 % | 99.8 | 109.0 | 16 of 26 |
+| ab-ship2-off | 26 | 1.40 | 53 % | 79.1 % | 99.5 | 107.4 | 26 of 26 |
+sampled-on
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ab-ship1-sampled-on | 52 | 1.32 | 60 % | 75.5 % | 91.8 | 102.9 | 52 of 52 |
+| ab-fix1a-sampled-on | 52 | 1.73 | 0 % | 73.4 % | 93.6 | 95.9 | 0 of 52 |
+| ab-fix1b-sampled-on | 52 | 1.73 | 0 % | 73.2 % | 93.5 | 98.0 | 0 of 52 |
+| ab-ship2-sampled-on | 52 | 1.34 | 57 % | 75.2 % | 90.9 | 98.5 | 0 of 52 |
+sampled-off
+| Arm | requests | tokens a forward | undrafted forwards | drafted kept | decode tok/s, median | pooled | same text as the first arm |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ab-ship1-sampled-off | 52 | 1.28 | 65 % | 74.6 % | 95.3 | 114.4 | 52 of 52 |
+| ab-fix1a-sampled-off | 52 | 1.74 | 0 % | 74.5 % | 96.9 | 108.6 | 3 of 52 |
+| ab-fix1b-sampled-off | 52 | 1.71 | 0 % | 71.9 % | 96.5 | 114.3 | 2 of 52 |
+| ab-ship2-sampled-off | 52 | 1.31 | 64 % | 75.9 % | 94.9 | 108.8 | 2 of 52 |
+Q36-AB-DONE 12-21 18:27
