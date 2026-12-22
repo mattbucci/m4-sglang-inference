@@ -67,7 +67,18 @@ cells and 3 % over in one. This is five cells of 512 tokens, enough to build on 
 The int4 checkpoint's `config.json` asks for an 8-bit cache itself (`kv_key_bits: 8`, `kv_value_bits: 8`,
 `kv_group_size: 64`); mlx-lm reads none of these fields.
 
-## What it would take
+## Served (`served/deep.sh`, `served/deep.out`), first half
 
-About 2.7 ms of a 26.2 ms step at 128K, 10 %, if it holds when served: a cache that holds int8 keys beside or
-in place of the bf16 ones, the learned sinks in the kernel, then a served A/B and the preset's gates.
+Change 103 (`SGLANG_MLX_INT8_KEYS`), RecursiveSI/flint-int4, one cold request a depth, 256 sampled tokens,
+one boot an arm. The driver was stopped after two of its four boots (production was needed), so there are no
+repeats yet. Decode tok/s:
+
+| prompt tokens | off | on | |
+|--:|--:|--:|--:|
+| 1,035 (control, below the kernel's range) | 110.1 | 110.4 | 0 % |
+| 32,811 | 76.1 | 77.8 | +2 % |
+| 64,993 | 58.0 | 63.9 | +10 % |
+| 129,873 | 38.4 | 41.6 | +8 % |
+
+Someone was back at the machine at the end of the second boot (display awake), so its 129,873 point may read low.
+Open: the two mirrored boots, then the preset's gates with the switch on.
