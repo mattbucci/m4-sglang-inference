@@ -59,10 +59,10 @@ bf16 (the cache as served) and grid (768-token prefill chunks) are the rounding 
 The grid control reads exactly 0 at 120K, where both chunk sizes divide the prompt; at the other depths its
 last chunk is 256 tokens. So at 120K only bf16 is a control.
 
-Every 8-bit arm is at or near bf16's own distance, on both sides of it, and 4-bit keys are 2 to 4 times
+Every 8-bit arm is at or near bf16's own distance, on both sides of it, and 4-bit keys are 1.7 to 3.2 times
 further out, so the test can see damage. `k8first` is the one a server can run (its scales are fixed after
 1,024 tokens; up to 0.5 % of the later keys of the worst layer clip): KL level with bf16 or under it in four
-cells and 2 % over in one. This is five cells of 512 tokens, enough to build on and not a quality gate.
+cells and 3 % over in one. This is five cells of 512 tokens, enough to build on and not a quality gate.
 
 The int4 checkpoint's `config.json` asks for an 8-bit cache itself (`kv_key_bits: 8`, `kv_value_bits: 8`,
 `kv_group_size: 64`); mlx-lm reads none of these fields.

@@ -1,14 +1,17 @@
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 6225b60640..6af478d368 100644
+index 6225b60640..dabb4697af 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -1391,9 +1391,63 @@ class Envs:
+@@ -1391,9 +1391,66 @@ class Envs:
      # One-launch router logits and expert combine for Flint's MoE block
      # (moe/fused_flint_block.py), bit-equal to the stock ops.
      SGLANG_MLX_FUSE_FLINT_MOE = EnvBool(False)
 +    # Flint's routed and shared experts on a decode row in two kernels
 +    # (moe/flint_expert_kernels.py), bit-equal to the block they replace.
 +    SGLANG_MLX_FLINT_EXPERT_KERNELS = EnvBool(False)
++    # A one-row decode step past 32K keys reads an int8 copy of a narrow-headed
++    # full-attention cache's keys (int8_keys.py, Flint); not bit-identical.
++    SGLANG_MLX_INT8_KEYS = EnvBool(False)
      # Qwen4's hyper-connection arithmetic in three kernels (qwen4_step.py):
      # float32 with one rounding, not bit-identical to mlx-lm's chain.
      SGLANG_MLX_FUSE_QWEN4_STEP = EnvBool(False)
@@ -265,6 +268,352 @@ index e2cc1b5489..34fbcf1904 100644
  _draft_query = False
  
  
+diff --git a/python/sglang/srt/hardware_backend/mlx/int8_keys.py b/python/sglang/srt/hardware_backend/mlx/int8_keys.py
+new file mode 100644
+index 0000000000..60d08f9f1a
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/mlx/int8_keys.py
+@@ -0,0 +1,204 @@
++"""One-row attention over an int8 copy of a deep full-attention cache's keys.
++
++On Flint's full-attention layers (32 query heads on 4 KV heads of width 128)
++MLX's two-pass kernel sits against two limits at once past 32K keys: the bus
++time of the keys and values, and the arithmetic its loop does for each key.
++This kernel lowers both. The keys are read as int8, so a visit moves three
++quarters of the bytes, and the eight rows a simdgroup loads together are
++scored first and move the running maximum once, where MLX rescales the output
++for every key (the same sum up to rounding).
++
++The copy lives beside the bf16 keys on ``ContiguousAttentionKVCache.keys8``.
++It is built at the first decode step past ``MIN_KEYS`` and every
++``write_token`` rounds its row into it; any other write drops it, so prefill,
++the prefix cache and the shared pool only ever see the bf16 keys. A channel of
++a KV head has one scale, fixed when the copy is built from the largest key in
++it plus ``MARGIN``; a later key past that range clips. It costs a quarter of
++the full-attention cache: 512 bytes a token and layer on Flint.
++
++The output is not bit-identical to MLX's. On Flint's own caches the rounded
++keys move the logits no more than the bf16 cache is from a float32 one
++(benchmarks/perf/2026-12-21/flint-kv-bytes/).
++
++``SGLANG_MLX_INT8_KEYS=1`` turns it on, for full-attention layers with narrow
++heads in large groups (``sdpa_blocks.is_narrow``).
++"""
++
++from __future__ import annotations
++
++from functools import cache
++from typing import Optional
++
++import mlx.core as mx
++
++MIN_KEYS = 32_768
++# Rows a simdgroup loads before it scores any of them.
++ROWS_PER_LOAD = 8
++MARGIN = 1.25
++# Interleaved slices of the keys, one threadgroup each: 128 is best from 32K
++# to 65K keys and 192 at 131K.
++MIN_BLOCKS = 128
++KEYS_PER_STEP = 43_690
++BLOCK_STEP = 64
++
++
++def blocks_for(n_keys: int) -> int:
++    return max(MIN_BLOCKS, BLOCK_STEP * round(n_keys / KEYS_PER_STEP))
++
++
++class Int8Keys:
++    """The int8 rows ``[1, Hkv, capacity, D]`` and each channel's range ``[Hkv, D]``."""
++
++    __slots__ = ("rows", "span")
++
++    def __init__(self, keys: mx.array, n_keys: int):
++        live = keys[0, :, :n_keys, :]
++        largest = mx.maximum(live.max(axis=1), -live.min(axis=1)).astype(mx.float32)
++        self.span = mx.maximum(largest * MARGIN, 1e-6)
++        # Rows past n_keys are the buffer's zeros and are rounded with it.
++        self.rows = self._round(keys)
++
++    def _round(self, keys: mx.array) -> mx.array:
++        scaled = keys.astype(mx.float32) * (127.0 / self.span)[None, :, None, :]
++        return mx.clip(mx.round(scaled), -127, 127).astype(mx.int8)
++
++    def write(self, at: int, key: mx.array) -> None:
++        self.rows[:, :, at : at + 1, :] = self._round(key)
++
++
++# A threadgroup is the query heads of one KV head; it walks every BLOCKS-th row.
++_FOLD = """
++    uint kv = threadgroup_position_in_grid.x, block = threadgroup_position_in_grid.z;
++    uint head = kv * GQA + thread_position_in_threadgroup.y, lane = thread_index_in_simdgroup;
++    const int n = sizes[0], cap = sizes[1], step = BLOCKS * LANES;
++    float4 q = ((const device float4*)(queries + head * D))[lane];
++    const device uint* k = (const device uint*)(keys + (size_t(kv) * cap + block) * D) + lane;
++    const device vec<T, 4>* v = (const device vec<T, 4>*)(values + (size_t(kv) * cap + block) * D) + lane;
++    float4 o = 0;
++    float top = -INFINITY, sum = 0;
++    int i = block;
++    for (; i + (ROWS - 1) * BLOCKS < n; i += ROWS * BLOCKS) {
++        uint kr[ROWS];
++        vec<T, 4> vr[ROWS];
++        for (int t = 0; t < ROWS; t++) kr[t] = k[t * step];
++        for (int t = 0; t < ROWS; t++) vr[t] = v[t * step];
++        float s[ROWS];
++        float m = top;
++        for (int t = 0; t < ROWS; t++) {
++            s[t] = simd_sum(dot(q, unpack_snorm4x8_to_float(kr[t])));
++            m = max(m, s[t]);
++        }
++        float f = fast::exp(top - m);
++        top = m;
++        sum *= f;
++        o *= f;
++        for (int t = 0; t < ROWS; t++) {
++            float e = fast::exp(s[t] - m);
++            sum += e;
++            o = fma(float4(e), float4(vr[t]), o);
++        }
++        k += ROWS * step;
++        v += ROWS * step;
++    }
++    for (; i < n; i += BLOCKS) {
++        float s = simd_sum(dot(q, unpack_snorm4x8_to_float(*k)));
++        float m = max(top, s);
++        float f = fast::exp(top - m), e = fast::exp(s - m);
++        top = m;
++        sum = sum * f + e;
++        o = o * f + e * float4(*v);
++        k += step;
++        v += step;
++    }
++    size_t at = size_t(head) * BLOCKS + block;
++    ((device float4*)(partials + at * D))[lane] = o;
++    if (lane == 0) {
++        tops[at] = top;
++        sums[at] = sum;
++    }
++"""
++
++# One simdgroup a query head; the learned sink is a key with a zero value.
++_MERGE = """
++    uint head = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;
++    const device float* t = tops + head * BLOCKS;
++    const device float* s = sums + head * BLOCKS;
++    const device float4* p = (const device float4*)(partials + size_t(head) * BLOCKS * D) + lane;
++    float m = SINK ? float(sinks[head]) : -INFINITY;
++    for (int b = 0; b < BLOCKS; b++) m = max(m, t[b]);
++    float sum = SINK ? fast::exp(float(sinks[head]) - m) : 0.0f;
++    float4 o = 0;
++    for (int b = 0; b < BLOCKS; b++) {
++        float f = fast::exp(t[b] - m);
++        sum += s[b] * f;
++        o = fma(float4(f), p[b * LANES], o);
++    }
++    ((device vec<T, 4>*)(out + head * D))[lane] = vec<T, 4>(o / sum);
++"""
++
++_HEADER = "#include <metal_simdgroup>\nusing namespace metal;\nconstant int LANES = 32;\n"
++
++
++@cache
++def _fold():
++    return mx.fast.metal_kernel(
++        name="int8_keys_fold",
++        input_names=["queries", "keys", "values", "sizes"],
++        output_names=["partials", "tops", "sums"],
++        source=_FOLD,
++        header=_HEADER,
++    )
++
++
++@cache
++def _merge():
++    return mx.fast.metal_kernel(
++        name="int8_keys_merge",
++        input_names=["partials", "tops", "sums", "sinks"],
++        output_names=["out"],
++        source=_MERGE,
++        header=_HEADER,
++    )
++
++
++def one_row_attention(
++    q: mx.array,
++    keys8: Int8Keys,
++    values: mx.array,
++    n_keys: int,
++    *,
++    scale: float,
++    sinks: Optional[mx.array] = None,
++) -> mx.array:
++    """Attention of one query row ``[1, Hq, 1, D]`` over the first ``n_keys`` rows.
++
++    ``values`` is the cache's whole buffer ``[1, Hkv, capacity, D]``: a slice of
++    it is not contiguous and would be copied on the way into the kernel.
++    """
++    _, hq, _, d = q.shape
++    hkv, capacity = values.shape[1], values.shape[2]
++    gqa, blocks = hq // hkv, blocks_for(n_keys)
++    # The kernel reads a key as rows / 127, so the query carries the ranges.
++    queries = q.reshape(hkv, gqa, d).astype(mx.float32) * (keys8.span * scale)[:, None, :]
++    partials, tops, sums = _fold()(
++        inputs=[queries.reshape(hq, d), keys8.rows, values, mx.array([n_keys, capacity], dtype=mx.int32)],
++        template=[("T", values.dtype), ("D", d), ("GQA", gqa), ("BLOCKS", blocks), ("ROWS", ROWS_PER_LOAD)],
++        grid=(32 * hkv, gqa, blocks),
++        threadgroup=(32, gqa, 1),
++        output_shapes=[(hq, blocks, d), (hq, blocks), (hq, blocks)],
++        output_dtypes=[mx.float32] * 3,
++    )
++    has_sink = sinks is not None
++    return _merge()(
++        inputs=[partials, tops, sums, sinks if has_sink else mx.zeros((hq,), dtype=mx.float32)],
++        template=[("T", q.dtype), ("D", d), ("BLOCKS", blocks), ("SINK", has_sink)],
++        grid=(32 * hq, 1, 1),
++        threadgroup=(32, 1, 1),
++        output_shapes=[(1, hq, 1, d)],
++        output_dtypes=[q.dtype],
++    )[0]
++
++
++def takes(head_dim: int, n_keys: int) -> bool:
++    """Whether the kernel is worth its launch: a head is one float4 a lane."""
++    return head_dim == 128 and n_keys >= MIN_KEYS
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+index 2f755f07e2..ac4bba24f9 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_kv_cache.py
+@@ -10,6 +10,8 @@ try:  # mlx-lm with per-model packages (ml-explore/mlx-lm#2082)
+ except ImportError:
+     from mlx_lm.models.base import create_causal_mask
+ 
++from sglang.srt.hardware_backend.mlx.int8_keys import Int8Keys
++
+ if TYPE_CHECKING:
+     from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_pool import (
+         MlxAttentionKVPool,
+@@ -72,7 +74,9 @@ class ContiguousAttentionKVCache:
+     instead of ``mx.concatenate``.  Lazy-allocated on first write.
+     """
+ 
+-    __slots__ = ("keys", "values", "offset", "max_seq_len")
++    # keys8: the int8 copy a deep one-row decode reads (int8_keys.py), or None.
++    # Only write_token keeps it in step; every other write drops it.
++    __slots__ = ("keys", "values", "offset", "max_seq_len", "keys8")
+ 
+     def __init__(
+         self,
+@@ -89,6 +93,7 @@ class ContiguousAttentionKVCache:
+             self.values = None
+         self.offset = 0
+         self.max_seq_len = max_seq_len
++        self.keys8: Int8Keys | None = None
+ 
+     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
+         return make_attention_mask(
+@@ -127,6 +132,7 @@ class ContiguousAttentionKVCache:
+         self.max_seq_len = required
+         self.keys = None
+         self.values = None
++        self.keys8 = None
+ 
+     def _grow(self, required: int) -> None:
+         """Double the buffer until it can hold *required* tokens."""
+@@ -142,11 +148,13 @@ class ContiguousAttentionKVCache:
+         self.keys = new_k
+         self.values = new_v
+         self.max_seq_len = new_max
++        self.keys8 = None
+ 
+     def update_and_fetch(
+         self, keys: mx.array, values: mx.array
+     ) -> tuple[mx.array, mx.array]:
+         """Append K/V and return all valid K/V up to current offset."""
++        self.keys8 = None
+         if self.keys is None:
+             self._allocate(keys)
+         S = keys.shape[2]
+@@ -165,8 +173,16 @@ class ContiguousAttentionKVCache:
+             self._grow(end)
+         self.keys[:, :, self.offset : end, :] = k
+         self.values[:, :, self.offset : end, :] = v
++        if self.keys8 is not None:
++            self.keys8.write(self.offset, k)
+         self.offset = end
+ 
++    def int8_keys(self) -> Int8Keys:
++        """The int8 copy of the valid keys, built on first use."""
++        if self.keys8 is None or self.keys8.rows.shape != self.keys.shape:
++            self.keys8 = Int8Keys(self.keys, self.offset)
++        return self.keys8
++
+     def get_kv(self, window: int | None = None) -> tuple[mx.array, mx.array]:
+         """Return valid K/V: (1, n_kv_heads, min(offset, window), head_dim).
+ 
+@@ -182,6 +198,7 @@ class ContiguousAttentionKVCache:
+     def reset(self) -> None:
+         """Reset for reuse, keeping allocated buffers."""
+         self.offset = 0
++        self.keys8 = None
+ 
+ 
+ class WindowedAttentionKVCache:
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 36264eaaec..4d6cbc2e96 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -21,6 +21,8 @@ from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+     get_num_kv_heads,
+     shares_key_value_projection,
+ )
++from sglang.srt.environ import envs
++from sglang.srt.hardware_backend.mlx import int8_keys, sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import shared_rows_attention
+ from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_cache import (
+     ContiguousAttentionKVCache,
+@@ -267,6 +269,17 @@ class MLXAttentionWrapper(nn.Module):
+         object.__setattr__(
+             self, "_sink_kwargs", {} if sinks is None else {"sinks": sinks}
+         )
++        # A deep one-row step of a narrow-headed full-attention layer reads
++        # int8 keys (int8_keys.py).
++        object.__setattr__(
++            self,
++            "_int8_keys",
++            envs.SGLANG_MLX_INT8_KEYS.get()
++            and window_size is None
++            and self._mrope is None
++            and self._head_dim is not None
++            and sdpa_blocks.is_narrow(self._head_dim, n_heads, n_kv_heads),
++        )
+ 
+     def __getattr__(self, name: str):
+         # Delegate attribute reads the wrapper doesn't own to the wrapped
+@@ -385,7 +398,24 @@ class MLXAttentionWrapper(nn.Module):
+             all_v.append(v_all)
+ 
+         output = None
+-        if window is None and not self._sink_kwargs:
++        if self._int8_keys and all(
++            int8_keys.takes(head_dim, c.offset) for c in layer_caches
++        ):
++            output = mx.concatenate(
++                [
++                    int8_keys.one_row_attention(
++                        queries[i : i + 1],
++                        layer_caches[i].int8_keys(),
++                        layer_caches[i].values,
++                        layer_caches[i].offset,
++                        scale=self._scale,
++                        sinks=self._sinks,
++                    )
++                    for i in range(B)
++                ],
++                axis=0,
++            )
++        elif window is None and not self._sink_kwargs:
+             # Grouped-query heads share each key load (gqa_shared_attention.py),
+             # one launch per request over its own keys, so nothing is padded.
+             rows = [
 diff --git a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py b/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
 index 5caa0be087..fdc39e127a 100644
 --- a/python/sglang/srt/hardware_backend/mlx/lookup_decode.py
@@ -388,7 +737,7 @@ index 5caa0be087..fdc39e127a 100644
      queued: bool = False
      # DSpark: the forward's draft taps (lazy) and the cache position of its first row.
 diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
-index 2587e383bd..846607ed3b 100644
+index 2587e383bd..9b4372c700 100644
 --- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
 +++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
 @@ -70,6 +70,7 @@ from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
@@ -399,6 +748,15 @@ index 2587e383bd..846607ed3b 100644
      LookupStep,
      LookupStream,
      request_limits,
+@@ -79,7 +80,7 @@ from sglang.srt.hardware_backend.mlx.remote_code_gate import (
+     resolve_model_directory,
+ )
+ from sglang.srt.hardware_backend.mlx.gqa_shared_attention import verify_rows
+-from sglang.srt.hardware_backend.mlx import sdpa_blocks
++from sglang.srt.hardware_backend.mlx import int8_keys, sdpa_blocks
+ from sglang.srt.hardware_backend.mlx.sdpa_blocks import SdpaBlockLadder
+ from sglang.srt.hardware_backend.mlx.text_checkpoint import load_text_model
+ from sglang.srt.hardware_backend.mlx import inkling2_vision, qwen4_loop, qwen4_vision
 @@ -260,6 +261,23 @@ class _CompactCacheModel:
  NATIVE_PREFIX_TAIL = 16
  
@@ -438,7 +796,21 @@ index 2587e383bd..846607ed3b 100644
      # Native-cache requests decoded as one batch (SGLANG_MLX_INKLING_BATCH).
      _native_batch = None
      # Native cache mode's prefix cache (see _native_prefill_start).
-@@ -618,6 +644,27 @@ class MlxModelRunner:
+@@ -482,6 +508,13 @@ class MlxModelRunner:
+             ),
+             narrow=self._full_attention_is_narrow(),
+         )
++        if envs.SGLANG_MLX_INT8_KEYS.get() and self._full_attention_is_narrow():
++            logger.info(
++                "MLX int8 keys: one-row decode past %d keys reads int8 copies on "
++                "%d full-attention layers",
++                int8_keys.MIN_KEYS,
++                len(self._cache_layout.full_attention_layer_indices),
++            )
+         # Optional: a decode step reaches the GPU in parts
+         # (SGLANG_MLX_DECODE_SUBMIT_PARTS, decode_submit.py).
+         submit_parts = envs.SGLANG_MLX_DECODE_SUBMIT_PARTS.get()
+@@ -618,6 +651,27 @@ class MlxModelRunner:
          self._lookup_state: dict[str, LookupStream] = {}
          # Requests that decode with the ordinary loop until they end.
          self._lookup_off: set[str] = set()
@@ -466,7 +838,15 @@ index 2587e383bd..846607ed3b 100644
          # Initial per-request attention-cache capacity. Requests whose known
          # total length exceeds it are pre-sized at acquisition (reserve());
          # anything else grows by doubling on overflow.
-@@ -1399,15 +1446,87 @@ class MlxModelRunner:
+@@ -906,6 +960,7 @@ class MlxModelRunner:
+                     c.max_seq_len = self._max_seq_len
+                     c.keys = None
+                     c.values = None
++                    c.keys8 = None
+             self._cache_pool.append(cache)
+ 
+     def _first_attention_cache(self, cache: list[Any]) -> Any:
+@@ -1399,15 +1454,87 @@ class MlxModelRunner:
              n_patched = patch_flint_moe_blocks(self.model)
              logger.info(f"MLX fused Flint MoE enabled: patched {n_patched} blocks")
  
@@ -555,7 +935,7 @@ index 2587e383bd..846607ed3b 100644
              )
  
      def _attention_module_for_layer(self, layer_idx: int) -> Any:
-@@ -2576,12 +2695,8 @@ class MlxModelRunner:
+@@ -2576,12 +2703,8 @@ class MlxModelRunner:
          vocab = last_logits.shape[-1]
          adds = [row[0] if row else None for row in rows]
          scales = [row[1] if row else None for row in rows]
@@ -570,7 +950,7 @@ index 2587e383bd..846607ed3b 100644
          add = None
          if any(a is not None for a in adds):
              zero = mx.zeros((vocab,), dtype=mx.float32)
-@@ -2602,12 +2717,7 @@ class MlxModelRunner:
+@@ -2602,12 +2725,7 @@ class MlxModelRunner:
              # these logits come from the model's lm_head.  A model whose head
              # is padded past the tokenizer vocabulary would otherwise fail as
              # an opaque broadcast error deep in the lazy graph.
@@ -584,7 +964,7 @@ index 2587e383bd..846607ed3b 100644
              edited = edited.astype(mx.float32) + edit_rows
          if self._sanitize_nan:
              edited = sanitize_logits(edited.astype(mx.float32))
-@@ -2936,10 +3046,19 @@ class MlxModelRunner:
+@@ -2936,10 +3054,19 @@ class MlxModelRunner:
              if req_ids is not None:
                  self._restore_position_delta(req_ids[i])
              feed_draft = self._dspark is not None and req_ids is not None and len(caches) > 1
@@ -605,7 +985,7 @@ index 2587e383bd..846607ed3b 100644
              logits = self._extract_logits(model_output)
              lazy_logits_list.append(logits[:, -1, :])
          return (
-@@ -3292,8 +3411,22 @@ class MlxModelRunner:
+@@ -3292,8 +3419,22 @@ class MlxModelRunner:
          self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
          self._lookup_rows = self._dspark_drafts + 1
          logger.info(
@@ -629,7 +1009,7 @@ index 2587e383bd..846607ed3b 100644
  
      def _load_qwen4_mtp(self, draft_dir: str) -> None:
          """Qwen4's multi-token-prediction head (qwen4_mtp_draft.py), fed the
-@@ -3322,12 +3455,18 @@ class MlxModelRunner:
+@@ -3322,12 +3463,18 @@ class MlxModelRunner:
          self._gdn_capture = self._qwen4_rollback
          self._dspark_drafts = max(1, int(os.environ.get("SGLANG_MLX_DSPARK_DRAFTS", 2)))
          self._lookup_rows = self._dspark_drafts + 1
@@ -649,7 +1029,7 @@ index 2587e383bd..846607ed3b 100644
          )
          if os.environ.get("SGLANG_MLX_DSPARK_ADAPTIVE") == "1":
              from sglang.srt.hardware_backend.mlx.dspark_policy import qwen4_policy
-@@ -3349,18 +3488,61 @@ class MlxModelRunner:
+@@ -3349,18 +3496,61 @@ class MlxModelRunner:
              "sliding_attention": cache[swa].get_kv(window),
          }
  
@@ -718,7 +1098,7 @@ index 2587e383bd..846607ed3b 100644
  
      @staticmethod
      def _dspark_ask(ctx: Any, stream: list[int], count: int) -> list[int]:
-@@ -3609,6 +3791,10 @@ class MlxModelRunner:
+@@ -3609,6 +3799,10 @@ class MlxModelRunner:
                  self._dspark_policy.forget(req_id)
  
      def _lookup_close(self, req_id: str) -> LookupStream | None:
@@ -729,7 +1109,7 @@ index 2587e383bd..846607ed3b 100644
          state = self._lookup_state.pop(req_id, None)
          if state is not None:
              logger.info("MLX lookup decode, request %s: %s", req_id, state.summary())
-@@ -3676,20 +3862,29 @@ class MlxModelRunner:
+@@ -3676,20 +3870,29 @@ class MlxModelRunner:
          self._lookup_set_offset(cache=cache, offset=offset)
  
      def _lookup_forward(
@@ -763,7 +1143,7 @@ index 2587e383bd..846607ed3b 100644
          if not head and self._trunk_forward(input_ids, cache) is not None:
              return None
          with verify_rows():
-@@ -3720,12 +3915,11 @@ class MlxModelRunner:
+@@ -3720,12 +3923,11 @@ class MlxModelRunner:
          penalty = self._req_penalties.get(req_id)
          if penalty is not None:
              # _lookup_penalty_ok let this request in, so the rows carry a spec.
@@ -781,7 +1161,7 @@ index 2587e383bd..846607ed3b 100644
              add, scale = draft_penalty_rows(
                  add=penalty[0],
                  scale=penalty[1],
-@@ -3735,6 +3929,11 @@ class MlxModelRunner:
+@@ -3735,6 +3937,11 @@ class MlxModelRunner:
                  vocab_size=rows.shape[-1],
              )
              rows = apply_penalties(rows.astype(mx.float32), add, scale)
@@ -793,7 +1173,7 @@ index 2587e383bd..846607ed3b 100644
          params = self._req_sampling[req_id] if self._enable_sampling else None
          if params is None or params.is_greedy:
              return mx.argmax(rows, axis=-1)
-@@ -3800,29 +3999,39 @@ class MlxModelRunner:
+@@ -3800,29 +4007,39 @@ class MlxModelRunner:
          if not inputs:
              self._lookup_leave(rid)
              return None, None
@@ -840,7 +1220,7 @@ index 2587e383bd..846607ed3b 100644
              # Recurrent layers cannot be shortened: keep the state this
              # forward starts from, to restart from it if a draft is wrong.
              state.mark = (
-@@ -3832,15 +4041,17 @@ class MlxModelRunner:
+@@ -3832,15 +4049,17 @@ class MlxModelRunner:
                      for layer_idx in self._snapshot_layer_indices
                  },
              )
@@ -861,7 +1241,7 @@ index 2587e383bd..846607ed3b 100644
          base = len(inputs) - 1
          state.replay_row_ct += base
          lazy_rows = self._lookup_select(
-@@ -3856,34 +4067,97 @@ class MlxModelRunner:
+@@ -3856,34 +4075,97 @@ class MlxModelRunner:
                      state=state,
                      lazy_rows=lazy_rows,
                      drafts=tuple(drafts),
@@ -964,7 +1344,7 @@ index 2587e383bd..846607ed3b 100644
              )
          if step.taps is not None:
              # The inputs and the kept drafts are final positions of the stream.
-@@ -4053,8 +4327,11 @@ class MlxModelRunner:
+@@ -4053,8 +4335,11 @@ class MlxModelRunner:
              lazy_logprobs=lazy_logprobs,
              logprob_spec=logprob_spec,
              edit_rows=edit_rows,
@@ -978,7 +1358,7 @@ index 2587e383bd..846607ed3b 100644
          )
  
      def decode_batch_start_chained(
-@@ -4080,6 +4357,7 @@ class MlxModelRunner:
+@@ -4080,6 +4365,7 @@ class MlxModelRunner:
            before step N+1's bookkeeping.
          """
          caches = prev.caches
@@ -986,7 +1366,7 @@ index 2587e383bd..846607ed3b 100644
  
          chain_seq = 0
          if self._has_snapshot_state and not self.disable_radix_cache:
-@@ -4123,6 +4401,8 @@ class MlxModelRunner:
+@@ -4123,6 +4409,8 @@ class MlxModelRunner:
              logprob_spec=prev.logprob_spec,
              edit_rows=prev.edit_rows,
              chain_seq=chain_seq,
@@ -995,7 +1375,7 @@ index 2587e383bd..846607ed3b 100644
          )
  
      def decode_batch_finalize(
-@@ -4154,6 +4434,8 @@ class MlxModelRunner:
+@@ -4154,6 +4442,8 @@ class MlxModelRunner:
                  # An ordinary one-row step of a lookup request.
                  step.state.stream.append(next_tokens[0])
                  step.state.plain_forward_ct += 1
