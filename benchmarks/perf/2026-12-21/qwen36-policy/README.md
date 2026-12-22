@@ -20,8 +20,8 @@ The display was awake (input idle, GPU 0 % busy) for the first two arms.
 
 Three fixed drafts, `SGLANG_MLX_LOOKUP_PROFILE`, on qwen36's own omp turns (one a session, 256 tokens,
 15K-token prompts; thinking on and off, greedy once and the way omp sends them twice): 24,452 positions.
-A draft is kept 78 % of the time, the second after a kept first 73 %, the third 72 %: well under the
-mix's prior (0.85, 0.65 cumulative) the shipped policy starts from.
+The first draft is kept 78 % of the time, the second after a kept first 73 %, the third 72 %; the
+shipped policy starts from the mix's 85 % and 76 %.
 
 Replayed with the fitted costs (`draft_policy_sim.py`'s break cost included), against no drafts:
 
@@ -34,7 +34,20 @@ Replayed with the fitted costs (`draft_policy_sim.py`'s break cost included), ag
 | best fixed count a request | +8.7 % | +6.5 % | +9.2 % | +6.8 % |
 | drafting exactly what is kept | +32.6 % | +31.1 % | +33.3 % | +30.5 % |
 
-Refitting the table or the prior moves the adaptive policy by 1 point at most. On these prompts two
-drafts barely pay over one, and every undrafted step the policy leaves breaks the chain; one draft every
-step is 2.4 to 3.6 % ahead. Short prompts favour two drafts (section 1), so `ab.sh` serves both on the
-turns and the six-prompt mix.
+One draft every step is 1.6 to 3.5 % faster than the shipped policy here (tok/s ratio, `sim.txt`);
+refitting the table and prior moves the adaptive policy by up to 2 points.
+
+The break cost (what a drafting forward costs extra after undrafted steps) was measured on Qwen4, not on
+qwen36, and one fixed draft never pays it. `sim-break.txt` scales it; the lead of one fixed draft over
+the shipped policy:
+
+| break cost | greedy on | sampled on | greedy off | sampled off |
+|---|--:|--:|--:|--:|
+| as on Qwen4 | 2.3 % | 3.5 % | 2.1 % | 1.6 % |
+| half | 1.9 % | 2.8 % | 1.7 % | 1.0 % |
+| none | 1.5 % | 2.2 % | 1.2 % | 0.2 % |
+
+So the replay gives the sign, not the size: 0.2 to 3.5 %, against an A/B noise floor of about 1 %.
+Short prompts favour two drafts (section 1), so `ab.sh` serves both on the turns and the six-prompt mix,
+and its result decides. (Its header comment and commit b7a2564 quote the lead as 2.4 to 3.6 %; the
+figures here are the right ones.)
