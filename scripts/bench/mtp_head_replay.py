@@ -190,7 +190,14 @@ def main():
     rows = []
     for i, (label, msgs) in enumerate(turns):
         for rep in range(a.repeats):
-            r = stream(base_url, body_for(fixture, msgs, a.max_tokens, a.thinking, a.sampling), a.timeout)
+            try:
+                r = stream(base_url, body_for(fixture, msgs, a.max_tokens, a.thinking, a.sampling), a.timeout)
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                # A prompt past the context: the same turn is refused in every arm, the others count.
+                print(f"[{i + 1}/{len(turns)}] {label}: refused, {e.read()[:200]!r}", flush=True)
+                break
             r["turn"] = label if a.repeats == 1 else f"{label}#{rep}"
             rows.append(r)
             print(f"[{i + 1}/{len(turns)}] {r['turn']}: {r['completion_tokens']} tokens, {r['decode_tok_s']} tok/s",
