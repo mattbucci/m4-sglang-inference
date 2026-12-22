@@ -112,3 +112,18 @@ is within noise. On the long agent turns 32,768 was 1 to 2 % ahead of 65,536.
 `SGLANG_MLX_MTP_PICK_ROWS=65536` is the `qwen4` preset's default: it wins on short prompts and gives up
 1 to 2 % on agent turns against 32,768. `gates.out` (gates, tripwire, deep points, sampled turns) ran on
 32,768 before the mix settled the size.
+
+## Deep points on the shipped size (`deep.sh`, `deep.out`, `qwen4-deep64-*.json`)
+
+The 256K recipe, one cold request a depth, 256 sampled tokens, decode tok/s; pass a and b are two servers:
+
+| prompt tokens | 32,768 (one pass) | 65,536, a | 65,536, b |
+|--:|--:|--:|--:|
+| 1,036 | 77.8 | 112.7 | 77.5 |
+| 32,743 | 75.3 | 71.7 | 75.5 |
+| 60,255 | 70.9 | 70.9 | 67.8 |
+| 120,479 | 64.9 | 71.8 | 66.4 |
+
+Every request sampled its own text and drafts follow the text (pass a's first point drafted unusually
+well), so these place the curve and do not compare the two sizes. The README and the charts take the mean
+of a and b: 69 tok/s at 120K.
