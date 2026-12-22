@@ -9,7 +9,7 @@ for g in groups:
     load = lambda arms: [json.load(open(H / f"{prefix}-{a}-{g}.json"))["rows"] for a in arms]
     A, B = load(ship), load(new)
     # A streamed rate over 300 tok/s is a tool call sent as one piece: no decode time to read.
-    keep = [k for k in range(len(A[0])) if len({x[k]["text"] for x in A + B}) == 1 and A[0][k]["decode_tok_s"] < 300]
+    keep = [k for k in range(len(A[0])) if len({x[k]["text"] for x in A + B}) == 1 and all(x[k]["decode_tok_s"] for x in A + B) and A[0][k]["decode_tok_s"] < 300]
     ratio = [st.mean(x[k]["decode_tok_s"] for x in B) / st.mean(x[k]["decode_tok_s"] for x in A) - 1 for k in keep]
     total = [sum(st.mean(x[k]["decode_s"] for x in X) for k in keep) for X in (A, B)]
     print(f"{g}: {len(keep)} of {len(A[0])} turns with one text; per turn median {100 * st.median(ratio):+.1f} %, "
